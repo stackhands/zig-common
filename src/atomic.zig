@@ -184,6 +184,10 @@ pub fn failOs(a: Allocator, why: *Why, err: sys.Error, path: ?[]const u8, path2:
 pub const Why = struct {
     /// The reason for the failure; empty until there is one.
     msg: []const u8 = "",
+    /// Set when `open` of this path failed. Python's `os.open` names that
+    /// path; a later call on the descriptor does not. Borrowed from the
+    /// caller, so `deinit` does not free it.
+    open_path: []const u8 = "",
 
     /// Free the message when it was allocated from `a`, and empty it. An
     /// empty `Why` may be passed, and `deinit` may be called again.
@@ -204,6 +208,19 @@ const unallocated_refusal: []const u8 = "refused";
 fn refuse(a: Allocator, why: *Why, comptime f: []const u8, args: anytype) Error {
     why.msg = a.print(f, args) catch unallocated_refusal;
     return error.Refused;
+}
+
+/// The refusal Python raises around `read_metadata`. A failed `open` is an
+/// `OSError` whose text names the path. A `Refused` from the inspection is
+/// its own sentence. A later call on the descriptor names no file.
+fn refuseAccess(a: Allocator, why: *Why, comptime sentence: []const u8, path: []const u8, err: Error, inner: Why) Error {
+    if (err == error.Refused) return refuse(a, why, sentence, .{ path, inner.msg });
+    if (inner.open_path.len != 0) {
+        const text = pytext.osError(a, err, inner.open_path) catch return error.OutOfMemory;
+        defer a.free(text);
+        return refuse(a, why, sentence, .{ path, text });
+    }
+    return refuse(a, why, sentence, .{ path, describe(err) });
 }
 
 /// The value of each ACL attribute present, keyed by its name.
@@ -336,7 +353,10 @@ pub fn readMetadataFd(a: Allocator, fd: sys.fd_t, label: []const u8, why: *Why) 
 /// The stat and ACLs of the regular file at `path`; `Metadata.deinit` frees
 /// the ACLs, allocated from `a`.
 pub fn readMetadata(a: Allocator, path: []const u8, why: *Why) Error!Metadata {
-    const fd = try sys.openat(fsx.cwd, path, .{ .NOFOLLOW = true, .NONBLOCK = true }, 0);
+    const fd = sys.openat(fsx.cwd, path, .{ .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| {
+        why.open_path = path;
+        return err;
+    };
     defer sys.close(fd);
     return readMetadataFd(a, fd, path, why);
 }
@@ -647,7 +667,8 @@ pub fn atomicWrite(a: Allocator, path: []const u8, data: []const u8, opts: Write
     if (metadata_path) |mp| {
         var inner: Why = .{};
         defer inner.deinit(a);
-        metadata = readMetadata(a, mp, &inner) catch |err| return refuse(a, why, "cannot read access metadata for {s}: {s}", .{ mp, if (err == error.Refused) inner.msg else describe(err) });
+        metadata = readMetadata(a, mp, &inner) catch |err|
+            return refuseAccess(a, why, "cannot read access metadata for {s}: {s}", mp, err, inner);
     }
     const mode: u32 = opts.mode orelse (if (metadata) |m| m.info.perm() else fileMode(path));
     const tmp = try a.print("{s}/.{s}.new", .{ parent, std.fs.path.basename(path) });
@@ -703,7 +724,8 @@ pub fn atomicWrite(a: Allocator, path: []const u8, data: []const u8, opts: Write
     if (metadata) |m| {
         var inner: Why = .{};
         defer inner.deinit(a);
-        const current = readMetadata(a, metadata_path.?, &inner) catch |err| return refuse(a, why, "cannot recheck access metadata for {s}: {s}", .{ metadata_path.?, if (err == error.Refused) inner.msg else describe(err) });
+        const current = readMetadata(a, metadata_path.?, &inner) catch |err|
+            return refuseAccess(a, why, "cannot recheck access metadata for {s}: {s}", metadata_path.?, err, inner);
         defer current.deinit(a);
         if (!sameMetadata(current, m)) return refuse(a, why, "access metadata of {s} changed before {s} was replaced", .{ metadata_path.?, path });
     }
@@ -1275,4 +1297,85 @@ test "the umask is read without changing it" {
     try std.testing.expectEqual(@as(?u32, 0o027), umaskFromProc());
     try std.testing.expectEqual(@as(u32, 0o027), currentUmask());
     try std.testing.expectEqual(@as(u32, 0o640), fileMode("/nonexistent/zig-common-umask-test"));
+}
+
+fn chmodAt(path: []const u8, mode: u32) void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = sys.z(&zb, path) catch return;
+    _ = linux.fchmodat(linux.AT.FDCWD, z.ptr, mode);
+}
+
+const MetaDir = struct { dir: []const u8 };
+
+fn blockMetadataDir(ctx: ?*anyopaque, step: []const u8) void {
+    if (!std.mem.endsWith(u8, step, ".fsync")) return;
+    const box: *const MetaDir = @ptrCast(@alignCast(ctx.?));
+    chmodAt(box.dir, 0);
+}
+
+/// The refusal `atomicWrite` owes for a failed open of `path`. `label` is
+/// the read or recheck sentence. Python 3.14.10's text for that open, when
+/// the directory mode denies search, is `[Errno 13] Permission denied`
+/// followed by `repr` of `path`.
+fn metadataOpenRefusal(a: Allocator, label: []const u8, path: []const u8) ![]u8 {
+    const quoted = try pytext.reprStrAlloc(a, path);
+    defer a.free(quoted);
+    return std.fmt.allocPrint(a, "{s} {s}: [Errno 13] Permission denied: {s}", .{ label, path, quoted });
+}
+
+test "a failed metadata open quotes the path the way Python does" {
+    if (linux.geteuid() == 0) return;
+    const gpa = std.testing.allocator;
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const base = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/atomic-meta-read-{d}", .{ cwd, linux.getpid() });
+    defer gpa.free(base);
+    const meta_dir = try std.fmt.allocPrint(gpa, "{s}/meta", .{base});
+    defer gpa.free(meta_dir);
+    const source = try std.fmt.allocPrint(gpa, "{s}/policy", .{meta_dir});
+    defer gpa.free(source);
+    const dest = try std.fmt.allocPrint(gpa, "{s}/out", .{base});
+    defer gpa.free(dest);
+    try makedirs(meta_dir);
+    defer fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+    defer chmodAt(meta_dir, 0o700);
+    const created = try sys.openat(fsx.cwd, source, .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+    sys.close(created);
+    chmodAt(meta_dir, 0);
+    const expected = try metadataOpenRefusal(gpa, "cannot read access metadata for", source);
+    defer gpa.free(expected);
+    var why: Why = .{};
+    defer why.deinit(gpa);
+    try std.testing.expectError(error.Refused, atomicWrite(gpa, dest, "x", .{ .metadata_from = source }, &why));
+    try std.testing.expectEqualStrings(expected, why.msg);
+}
+
+test "a failed metadata recheck quotes the path the way Python does" {
+    if (linux.geteuid() == 0) return;
+    const gpa = std.testing.allocator;
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const base = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/atomic-meta-recheck-{d}", .{ cwd, linux.getpid() });
+    defer gpa.free(base);
+    const meta_dir = try std.fmt.allocPrint(gpa, "{s}/meta", .{base});
+    defer gpa.free(meta_dir);
+    const source = try std.fmt.allocPrint(gpa, "{s}/policy", .{meta_dir});
+    defer gpa.free(source);
+    const dest = try std.fmt.allocPrint(gpa, "{s}/out", .{base});
+    defer gpa.free(dest);
+    try makedirs(meta_dir);
+    defer fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+    defer chmodAt(meta_dir, 0o700);
+    const created = try sys.openat(fsx.cwd, source, .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+    sys.close(created);
+    const expected = try metadataOpenRefusal(gpa, "cannot recheck access metadata for", source);
+    defer gpa.free(expected);
+    var box: MetaDir = .{ .dir = meta_dir };
+    var why: Why = .{};
+    defer why.deinit(gpa);
+    try std.testing.expectError(error.Refused, atomicWrite(gpa, dest, "x", .{
+        .metadata_from = source,
+        .faults = .{ .ctx = @ptrCast(&box), .reach_fn = blockMetadataDir },
+    }, &why));
+    try std.testing.expectEqualStrings(expected, why.msg);
 }
