@@ -468,6 +468,30 @@ test "types.parsePyFloat and types.parseNonNegativeU128 edge cases" {
     try std.testing.expectError(error.NotAnInteger, argparse.types.parseNonNegativeU128("abc"));
 }
 
+test "parsePyFloat accepts an underscored value longer than 512 bytes" {
+    // "1" + ("_0" * 520) + "e-400" is 1e120. Dropping the underscores
+    // leaves 526 bytes, which the fixed scratch buffer used to refuse.
+    var grouped: [1 + 520 * 2 + 5]u8 = undefined;
+    grouped[0] = '1';
+    var n: usize = 1;
+    for (0..520) |_| {
+        grouped[n] = '_';
+        grouped[n + 1] = '0';
+        n += 2;
+    }
+    @memcpy(grouped[n..][0.."e-400".len], "e-400");
+    n += "e-400".len;
+
+    var plain: [1 + 520 + 5]u8 = undefined;
+    plain[0] = '1';
+    @memset(plain[1 .. 1 + 520], '0');
+    @memcpy(plain[1 + 520 ..][0.."e-400".len], "e-400");
+
+    const want = argparse.types.parsePyFloat(plain[0 .. 1 + 520 + 5]) orelse return error.TestUnexpectedResult;
+    const got = argparse.types.parsePyFloat(grouped[0..n]) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(want, got);
+}
+
 test "differential regressions: registered short option with spaces and non-adjacent -- separator" {
     const gpa = std.testing.allocator;
 

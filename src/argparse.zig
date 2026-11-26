@@ -506,19 +506,9 @@ pub const types = struct {
             if (!exp_part.ok or exp_part.digits == 0) return null;
         }
         if (p != s.len) return null;
-
-        if (std.mem.findScalar(u8, s, '_') == null) {
-            return std.fmt.parseFloat(f64, s) catch null;
-        }
-        var buf: [512]u8 = undefined;
-        var len: usize = 0;
-        for (s) |c| {
-            if (c == '_') continue;
-            if (len >= buf.len) return null;
-            buf[len] = c;
-            len += 1;
-        }
-        return std.fmt.parseFloat(f64, buf[0..len]) catch null;
+        // parseFloat skips one underscore between digits, including a value
+        // that does not fit in a fixed scratch buffer.
+        return std.fmt.parseFloat(f64, s) catch null;
     }
 
     /// Eager validator matching Python `argparse(..., type=float)`.
