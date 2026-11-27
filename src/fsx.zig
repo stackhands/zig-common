@@ -1672,23 +1672,59 @@ pub fn entryType(dir: fd_t, e: Entry) Error!u8 {
     };
 }
 
-/// rm -rf of `dir/name`. Symbolic links are removed, never followed. Stops
-/// at the first error.
+/// rm -rf of `dir/name`. Symbolic links are removed, never followed. An
+/// empty directory is removed without opening it, so a mode that denies
+/// search does not leave it behind. On `error.AccessDenied`, the mode
+/// is set to `0o700` and the removal is tried once more, as
+/// `tempfile.TemporaryDirectory` does. Stops at the first error after
+/// that try.
 pub fn deleteTree(gpa: Allocator, dir: fd_t, name: []const u8) (Error || Allocator.Error)!void {
+    return removeTree(gpa, dir, name, false);
+}
+
+/// `retried` is set for the one repeat after a directory mode was widened.
+fn removeTree(gpa: Allocator, dir: fd_t, name: []const u8, retried: bool) (Error || Allocator.Error)!void {
     sys.unlinkat(dir, name, 0) catch |err| switch (err) {
         error.IsDir, error.AccessDenied => {
             const st = try statAt(dir, name, false);
             if (!st.isDir()) return err;
-            const fd = try openDir(dir, name, false);
+            // The parent's write and search permissions remove an empty
+            // directory. Opening it needs search on the directory itself.
+            if (sys.unlinkat(dir, name, linux.AT.REMOVEDIR)) |_| {
+                return;
+            } else |rmerr| switch (rmerr) {
+                error.NotEmpty, error.AccessDenied => {},
+                else => return rmerr,
+            }
+            const fd = openDir(dir, name, false) catch |oerr| switch (oerr) {
+                error.AccessDenied => {
+                    if (retried) return oerr;
+                    chmodOwned(dir, name);
+                    return removeTree(gpa, dir, name, true);
+                },
+                else => return oerr,
+            };
             {
                 defer sys.close(fd);
                 var it = try DirIter.init(gpa, fd);
                 defer it.deinit(gpa);
                 while (try it.next()) |e| {
                     if (try entryType(fd, e) == DT.DIR) {
-                        try deleteTree(gpa, fd, e.name);
+                        removeTree(gpa, fd, e.name, false) catch |cerr| switch (cerr) {
+                            error.AccessDenied => {
+                                try sys.fchmod(fd, 0o700);
+                                try removeTree(gpa, fd, e.name, false);
+                            },
+                            else => return cerr,
+                        };
                     } else {
-                        try sys.unlinkat(fd, e.name, 0);
+                        sys.unlinkat(fd, e.name, 0) catch |uerr| switch (uerr) {
+                            error.AccessDenied => {
+                                try sys.fchmod(fd, 0o700);
+                                try sys.unlinkat(fd, e.name, 0);
+                            },
+                            else => return uerr,
+                        };
                     }
                 }
             }
@@ -1696,6 +1732,93 @@ pub fn deleteTree(gpa: Allocator, dir: fd_t, name: []const u8) (Error || Allocat
         },
         else => return err,
     };
+}
+
+/// Set mode `0o700` on `dir/name` without following a symbolic link.
+/// A failure is ignored. The removal that needed the mode reports its
+/// own error if the directory is still unreachable.
+fn chmodOwned(dir: fd_t, name: []const u8) void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = sys.z(&zb, name) catch return;
+    const rc = linux.fchmodat2(dir, z.ptr, 0o700, linux.AT.SYMLINK_NOFOLLOW);
+    switch (linux.errno(rc)) {
+        .SUCCESS => return,
+        .NOSYS => {},
+        else => return,
+    }
+    const st = statAt(dir, name, false) catch return;
+    if (st.isLink()) return;
+    _ = linux.fchmodat(dir, z.ptr, 0o700);
+}
+
+/// Set the mode of the directory `dir/name` with `fchmodat`, which every
+/// kernel has. It follows a symbolic link, so pass only real directories.
+fn setDirMode(dir: fd_t, name: []const u8, mode: linux.mode_t) !void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = try sys.call(linux.fchmodat, .{ dir, (try sys.z(&zb, name)).ptr, mode });
+}
+
+test "deleteTree removes a temporary directory that denies search" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-delete-unsearchable");
+    defer scratch.deinit();
+    // A failed removal leaves the mode in place. Restore it so the scratch
+    // directory can still be removed.
+    defer {
+        setDirMode(scratch.fd, "locked", 0o700) catch {};
+        setDirMode(scratch.fd, "half", 0o700) catch {};
+        setDirMode(scratch.fd, "empty", 0o700) catch {};
+    }
+
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const here = try realpath(cwd, ".", &cwd_buf);
+    const outside = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/zig-common-delete-outside-{d}", .{ here, linux.getpid() });
+    defer gpa.free(outside);
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = try sys.call(linux.mkdirat, .{ cwd, (try sys.z(&zb, outside)).ptr, @as(linux.mode_t, 0o700) });
+    defer deleteTree(gpa, cwd, outside) catch {};
+    const secret = try std.fmt.allocPrint(gpa, "{s}/secret", .{outside});
+    defer gpa.free(secret);
+    const sfd = try sys.openat(cwd, secret, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(sfd, "keep\n");
+    sys.close(sfd);
+    _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zb, outside)).ptr, scratch.fd, "link" });
+
+    try mkdirAt(scratch.fd, "plain");
+    try mkdirAt(scratch.fd, "plain/sub");
+    try putBytes(scratch.fd, "plain/sub/f", "z\n");
+    try deleteTree(gpa, scratch.fd, "plain");
+    try std.testing.expectError(error.NotFound, statAt(scratch.fd, "plain", false));
+
+    // Mode 000 hides the file inside from a walk that has to open the
+    // directory. tempfile.TemporaryDirectory still removes that tree.
+    try mkdirAt(scratch.fd, "locked");
+    try putBytes(scratch.fd, "locked/file", "x\n");
+    try setDirMode(scratch.fd, "locked", 0);
+    try deleteTree(gpa, scratch.fd, "locked");
+    try std.testing.expectError(error.NotFound, statAt(scratch.fd, "locked", false));
+
+    // Mode 0500 can be opened. Removal of the file and the subdirectory
+    // inside is refused until the directory itself is writable.
+    try mkdirAt(scratch.fd, "half");
+    try mkdirAt(scratch.fd, "half/sub");
+    try putBytes(scratch.fd, "half/file", "y\n");
+    try setDirMode(scratch.fd, "half", 0o500);
+    try deleteTree(gpa, scratch.fd, "half");
+    try std.testing.expectError(error.NotFound, statAt(scratch.fd, "half", false));
+
+    try mkdirAt(scratch.fd, "empty");
+    try setDirMode(scratch.fd, "empty", 0);
+    try deleteTree(gpa, scratch.fd, "empty");
+    try std.testing.expectError(error.NotFound, statAt(scratch.fd, "empty", false));
+
+    try deleteTree(gpa, scratch.fd, "link");
+    try std.testing.expectError(error.NotFound, statAt(scratch.fd, "link", false));
+    const kept = try openRegular(cwd, secret, false);
+    defer sys.close(kept.fd);
+    const text = try readAll(gpa, kept.fd, 16);
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings("keep\n", text);
 }
 
 test "DirIter starts from the first entry on a reused descriptor" {
