@@ -506,9 +506,31 @@ pub const types = struct {
             if (!exp_part.ok or exp_part.digits == 0) return null;
         }
         if (p != s.len) return null;
-        // parseFloat skips one underscore between digits, including a value
-        // that does not fit in a fixed scratch buffer.
-        return std.fmt.parseFloat(f64, s) catch null;
+        // The long-digit path counts trailing zeros from a position that
+        // ignores underscores, then stops when it sees one. The zeros stay
+        // in the digit buffer. Past the digit limit they count as extra
+        // nonzero digits, so an exact tie rounds up. The text is already
+        // checked: drop "_" and parse the plain digits.
+        return parseCheckedPyFloat(s);
+    }
+
+    fn parseCheckedPyFloat(s: []const u8) ?f64 {
+        if (std.mem.findScalar(u8, s, '_') == null) {
+            return std.fmt.parseFloat(f64, s) catch null;
+        }
+        const need = s.len - std.mem.count(u8, s, "_");
+        var stack: [128]u8 = undefined;
+        var first = std.heap.BufferFirstAllocator.init(&stack, std.heap.page_allocator);
+        const ally = first.allocator();
+        const buf = ally.alloc(u8, need) catch return null;
+        defer ally.free(buf);
+        var n: usize = 0;
+        for (s) |c| {
+            if (c == '_') continue;
+            buf[n] = c;
+            n += 1;
+        }
+        return std.fmt.parseFloat(f64, buf[0..n]) catch null;
     }
 
     /// Eager validator matching Python `argparse(..., type=float)`.

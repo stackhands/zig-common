@@ -492,6 +492,41 @@ test "parsePyFloat accepts an underscored value longer than 512 bytes" {
     try std.testing.expectEqual(want, got);
 }
 
+fn withDigitUnderscores(dst: []u8, src: []const u8) usize {
+    var n: usize = 0;
+    var prev_digit = false;
+    for (src) |c| {
+        const digit = c >= '0' and c <= '9';
+        if (digit and prev_digit) {
+            dst[n] = '_';
+            n += 1;
+        }
+        dst[n] = c;
+        n += 1;
+        prev_digit = digit;
+    }
+    return n;
+}
+
+test "parsePyFloat rounds a long underscored halfway value to even" {
+    const head = "1.00000000000000011102230246251565404236316680908203125";
+    var bare: [head.len + 900]u8 = undefined;
+    @memcpy(bare[0..head.len], head);
+    @memset(bare[head.len..], '0');
+
+    var grouped: [bare.len * 2]u8 = undefined;
+    const n = withDigitUnderscores(&grouped, &bare);
+    try std.testing.expectEqual(@as(usize, 1907), n);
+    const tie = argparse.types.parsePyFloat(grouped[0..n]) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 0x3ff0000000000000), @as(u64, @bitCast(tie)));
+
+    bare[bare.len - 1] = '1';
+    const n_above = withDigitUnderscores(&grouped, &bare);
+    try std.testing.expectEqual(@as(usize, 1907), n_above);
+    const above = argparse.types.parsePyFloat(grouped[0..n_above]) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 0x3ff0000000000001), @as(u64, @bitCast(above)));
+}
+
 test "differential regressions: registered short option with spaces and non-adjacent -- separator" {
     const gpa = std.testing.allocator;
 
