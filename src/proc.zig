@@ -195,9 +195,27 @@ fn candidatePath(gpa: Allocator, dir_raw: []const u8, name: []const u8, opts: Wh
 fn toAbsoluteAt(gpa: Allocator, cwd_dir: fsx.fd_t, candidate: []const u8, dir_raw: []const u8, opts: WhichOptions) Allocator.Error!?[]u8 {
     if (candidate[0] == '/') return try gpa.dupe(u8, candidate);
     const base_dir = if (dir_raw.len == 0 and opts.empty_path == .search_cwd) "." else dir_raw;
+    // An empty PATH entry that is not the working directory has no name
+    // to join.
+    if (base_dir.len == 0) return null;
     var rb: [sys.path_max]u8 = undefined;
-    const dir_abs = fsx.realpath(cwd_dir, base_dir, &rb) catch return null;
-    return try std.fs.path.join(gpa, &.{ dir_abs, std.fs.path.basename(candidate) });
+    // `realpath` of the entry would follow a symlink and drop it. Join
+    // this directory with the entry. Normalize lexically when that still
+    // names the file that was checked. A `..` that crosses a symlink stays,
+    // so the absolute path is that file and the symlink remains.
+    const dir_abs = fsx.realpath(cwd_dir, ".", &rb) catch return null;
+    const joined = try std.fs.path.join(gpa, &.{ dir_abs, base_dir, std.fs.path.basename(candidate) });
+    defer gpa.free(joined);
+    const lexical = try fsx.normPath(gpa, joined);
+    if (sameCheckedFile(cwd_dir, candidate, lexical)) return lexical;
+    gpa.free(lexical);
+    return try gpa.dupe(u8, joined);
+}
+
+fn sameCheckedFile(cwd_dir: fsx.fd_t, checked: []const u8, lexical: []const u8) bool {
+    const a = fsx.statAt(cwd_dir, checked, true) catch return false;
+    const b = fsx.statAt(cwd_dir, lexical, true) catch return false;
+    return a.dev == b.dev and a.ino == b.ino;
 }
 
 fn whichWithOptions(gpa: Allocator, cwd_dir: fsx.fd_t, name: []const u8, path_env: ?[]const u8, opts: WhichOptions) Allocator.Error!?[]u8 {
@@ -1071,6 +1089,88 @@ test "whichShutil covers an empty PATH, an empty entry, and slash paths" {
             },
         }
     }
+}
+
+test "which keeps a symlink in a relative PATH entry" {
+    const gpa = std.testing.allocator;
+    const fixture = try makeExecFixture(gpa, "which-link");
+    defer fixture.deinit(gpa);
+    var zb: [sys.path_max:0]u8 = undefined;
+    const real = try std.fmt.allocPrint(gpa, "{s}/real", .{fixture.base});
+    defer gpa.free(real);
+    _ = try sys.call(linux.mkdirat, .{ fsx.cwd, (try sys.z(&zb, real)).ptr, @as(linux.mode_t, 0o755) });
+    const tool = try std.fmt.allocPrint(gpa, "{s}/tool.sh", .{real});
+    defer gpa.free(tool);
+    const tool_fd = try sys.openat(fsx.cwd, tool, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o755);
+    try sys.writeAll(tool_fd, "#!/bin/sh\nexit 0\n");
+    sys.close(tool_fd);
+    const link = try std.fmt.allocPrint(gpa, "{s}/link", .{fixture.base});
+    defer gpa.free(link);
+    var target: [sys.path_max:0]u8 = undefined;
+    _ = try sys.call(linux.symlinkat, .{ (try sys.z(&target, real)).ptr, fsx.cwd, (try sys.z(&zb, link)).ptr });
+
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const here = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const prefix = here.len + 1;
+    try std.testing.expect(std.mem.startsWith(u8, link, here));
+    try std.testing.expectEqual(@as(u8, '/'), link[here.len]);
+    const rel_real = real[prefix..];
+    const plain = (try which(gpa, "tool.sh", rel_real)).?;
+    defer gpa.free(plain);
+    try std.testing.expectEqualStrings(tool, plain);
+
+    const rel = link[prefix..];
+    const found = (try which(gpa, "tool.sh", rel)).?;
+    defer gpa.free(found);
+    const want = try std.fmt.allocPrint(gpa, "{s}/tool.sh", .{link});
+    defer gpa.free(want);
+    try std.testing.expectEqualStrings(want, found);
+}
+
+test "which names the file checked when .. crosses a symlink" {
+    const gpa = std.testing.allocator;
+    const fixture = try makeExecFixture(gpa, "which-dotdot");
+    defer fixture.deinit(gpa);
+    var zb: [sys.path_max:0]u8 = undefined;
+    const far = try std.fmt.allocPrint(gpa, "{s}/far", .{fixture.base});
+    defer gpa.free(far);
+    _ = try sys.call(linux.mkdirat, .{ fsx.cwd, (try sys.z(&zb, far)).ptr, @as(linux.mode_t, 0o755) });
+    const nested = try std.fmt.allocPrint(gpa, "{s}/nested", .{far});
+    defer gpa.free(nested);
+    _ = try sys.call(linux.mkdirat, .{ fsx.cwd, (try sys.z(&zb, nested)).ptr, @as(linux.mode_t, 0o755) });
+    const tool = try std.fmt.allocPrint(gpa, "{s}/tool.sh", .{far});
+    defer gpa.free(tool);
+    const tool_fd = try sys.openat(fsx.cwd, tool, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o755);
+    try sys.writeAll(tool_fd, "#!/bin/sh\nexit 0\n");
+    sys.close(tool_fd);
+    const farlink = try std.fmt.allocPrint(gpa, "{s}/farlink", .{fixture.base});
+    defer gpa.free(farlink);
+    var target: [sys.path_max:0]u8 = undefined;
+    _ = try sys.call(linux.symlinkat, .{ (try sys.z(&target, "far/nested")).ptr, fsx.cwd, (try sys.z(&zb, farlink)).ptr });
+
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const here = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const prefix = here.len + 1;
+    const rel_base = fixture.base[prefix..];
+
+    const through = try std.fmt.allocPrint(gpa, "{s}/farlink/..", .{rel_base});
+    defer gpa.free(through);
+    const found = (try which(gpa, "tool.sh", through)).?;
+    defer gpa.free(found);
+    const want = try std.fmt.allocPrint(gpa, "{s}/farlink/../tool.sh", .{fixture.base});
+    defer gpa.free(want);
+    try std.testing.expectEqualStrings(want, found);
+    const found_st = try fsx.statAt(fsx.cwd, found, true);
+    const tool_st = try fsx.statAt(fsx.cwd, tool, true);
+    try std.testing.expectEqual(tool_st.dev, found_st.dev);
+    try std.testing.expectEqual(tool_st.ino, found_st.ino);
+    try std.testing.expect(!std.mem.eql(u8, found, fixture.exe_path));
+
+    const inside = try std.fmt.allocPrint(gpa, "{s}/far/nested/..", .{rel_base});
+    defer gpa.free(inside);
+    const collapsed = (try which(gpa, "tool.sh", inside)).?;
+    defer gpa.free(collapsed);
+    try std.testing.expectEqualStrings(tool, collapsed);
 }
 
 test "which, groupAlive, and run cover error and boundary paths" {
