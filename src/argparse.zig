@@ -976,6 +976,58 @@ fn checkUnrecognized(
     return try makeUnrecognizedError(gpa, top_spec, joined, first_tok.?.len, first_is_pos);
 }
 
+const DashEqualsMatch = union(enum) {
+    none,
+    ambiguous,
+    version,
+    option: usize,
+};
+
+/// Python 3.14 splits a single-dash token on the first `=`.
+/// The prefix of `-=value` is `-`, which matches every option string.
+fn matchDashEquals(spec: *const CommandSpec) DashEqualsMatch {
+    var count: usize = 0;
+    var found: DashEqualsMatch = .none;
+    if (spec.add_help) {
+        count += 1;
+        count += 1;
+    }
+    if (spec.version != null) {
+        count += 1;
+        if (count == 1) found = .version;
+    }
+    for (spec.options, 0..) |o, idx| {
+        if (o.short != null) {
+            count += 1;
+            if (count == 1) found = .{ .option = idx };
+        }
+        count += 1;
+        if (count == 1) found = .{ .option = idx };
+    }
+    if (count > 1) return .ambiguous;
+    if (count == 0) return .none;
+    return found;
+}
+
+fn formatDashEqualsList(gpa: Allocator, spec: *const CommandSpec) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    if (spec.add_help) try out.appendSlice(gpa, "-h, --help");
+    if (spec.version != null) {
+        if (out.items.len > 0) try out.appendSlice(gpa, ", ");
+        try out.appendSlice(gpa, "--version");
+    }
+    for (spec.options) |o| {
+        if (o.short) |s| {
+            if (out.items.len > 0) try out.appendSlice(gpa, ", ");
+            try out.print(gpa, "-{c}", .{s});
+        }
+        if (out.items.len > 0) try out.appendSlice(gpa, ", ");
+        try out.print(gpa, "--{s}", .{o.name});
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 fn buildParsedState(
     gpa: Allocator,
     spec: *const CommandSpec,
@@ -1078,6 +1130,75 @@ fn parseCommand(
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
         const arg = argv[i];
+
+        // `-=value` is an abbreviation of every option string when abbreviations
+        // are enabled. Several matches are an ambiguous-option error. One value
+        // option stores the text after `=`.
+        if (spec.policy.allow_abbrev and arg.len >= 2 and arg[0] == '-' and arg[1] == '=') {
+            const explicit = arg[2..];
+            switch (matchDashEquals(spec)) {
+                .none => {},
+                .ambiguous => {
+                    const list = try formatDashEqualsList(gpa, spec);
+                    defer gpa.free(list);
+                    gpa.free(opt_seen);
+                    gpa.free(opt_values);
+                    own_state = false;
+                    return try makeError(gpa, spec, .{ .ambiguous_option = arg }, "ambiguous option: {s} could match {s}", .{ arg, list });
+                },
+                .version => if (!spec.policy.flag_explicit_as_unknown) {
+                    if (spec.policy.unknown == .ignore) continue;
+                    const q = try reprToken(gpa, explicit);
+                    defer gpa.free(q);
+                    gpa.free(opt_seen);
+                    gpa.free(opt_values);
+                    own_state = false;
+                    return try makeError(gpa, spec, .{ .unexpected_value = .{ .option = "version", .value = explicit } }, "argument --version: ignored explicit argument {s}", .{q});
+                },
+                .option => |k| {
+                    const o = spec.options[k];
+                    if (o.kind == .flag) {
+                        if (!spec.policy.flag_explicit_as_unknown) {
+                            if (spec.policy.unknown == .ignore) continue;
+                            const disp = try formatOptionDisplay(gpa, o);
+                            defer gpa.free(disp);
+                            const q = try reprToken(gpa, explicit);
+                            defer gpa.free(q);
+                            gpa.free(opt_seen);
+                            gpa.free(opt_values);
+                            own_state = false;
+                            return try makeError(gpa, spec, .{ .unexpected_value = .{ .option = o.name, .value = explicit } }, "argument {s}: ignored explicit argument {s}", .{ disp, q });
+                        }
+                    } else {
+                        if (try checkOptionValueAllowed(gpa, spec, o, explicit)) |err_out| {
+                            gpa.free(opt_seen);
+                            gpa.free(opt_values);
+                            own_state = false;
+                            return err_out;
+                        }
+                        if (try validateOptionValue(gpa, spec, o, explicit)) |err_out| {
+                            gpa.free(opt_seen);
+                            gpa.free(opt_values);
+                            own_state = false;
+                            return err_out;
+                        }
+                        if (findMutexConflict(spec, opt_seen, k)) |conflict_idx| {
+                            gpa.free(opt_seen);
+                            gpa.free(opt_values);
+                            own_state = false;
+                            return try makeMutexError(gpa, spec, k, conflict_idx);
+                        }
+                        opt_seen[k] = true;
+                        if (o.kind == .append) {
+                            try opt_lists[k].append(gpa, explicit);
+                        } else {
+                            opt_values[k] = explicit;
+                        }
+                        continue;
+                    }
+                },
+            }
+        }
 
         // 1. Handle "--" separator when policy terminates on "--".
         if (spec.policy.double_dash == .terminate and std.mem.eql(u8, arg, "--")) {

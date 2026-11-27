@@ -969,3 +969,156 @@ test "UsageError.deinit and freeing message directly do not leak under std.testi
         gpa.free(out.usage_error.message);
     }
 }
+
+test "-= is an abbreviated explicit value when abbreviations are enabled" {
+    const gpa = std.testing.allocator;
+
+    // Python 3.14 treats the prefix before '=' as the option string. For a
+    // token such as `-=a` that prefix is `-`, which matches every option
+    // string. Several matches are an ambiguous-option error (exit 2), and
+    // that error is reported ahead of a missing required argument.
+    {
+        var out = try argparse.parse(gpa, &top_spec, &.{"-=a"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), out.usage_error.exit_code);
+        try std.testing.expectEqualStrings(
+            "ambiguous option: -=a could match -h, --help, --version",
+            out.usage_error.message,
+        );
+        try std.testing.expectEqualStrings("-=a", out.usage_error.kind.ambiguous_option);
+    }
+    {
+        var out = try argparse.parse(gpa, &top_spec, &.{ "probe", "-=a" });
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), out.usage_error.exit_code);
+        try std.testing.expectEqualStrings(
+            "ambiguous option: -=a could match -h, --help, --path, --json",
+            out.usage_error.message,
+        );
+    }
+    {
+        const required_spec: argparse.CommandSpec = .{
+            .prog = "tool",
+            .usage = "usage: tool\n",
+            .help = "usage: tool\n",
+            .options = &.{.{ .name = "file", .short = 'f', .kind = .value, .required = true }},
+        };
+        var out = try argparse.parse(gpa, &required_spec, &.{"-=a"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), out.usage_error.exit_code);
+        try std.testing.expectEqualStrings(
+            "ambiguous option: -=a could match -h, --help, -f, --file",
+            out.usage_error.message,
+        );
+    }
+
+    // One option string: the text after '=' is the explicit value, so
+    // parse returns that value instead of an exit 2 usage error.
+    const file_spec: argparse.CommandSpec = .{
+        .prog = "tool",
+        .usage = "usage: tool\n",
+        .help = "usage: tool\n",
+        .add_help = false,
+        .options = &.{.{ .name = "file", .kind = .value }},
+    };
+    {
+        var out = try argparse.parse(gpa, &file_spec, &.{"-=hello"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("hello", out.ok.value("file").?);
+    }
+    {
+        var out = try argparse.parse(gpa, &file_spec, &.{"-="});
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("", out.ok.value("file").?);
+    }
+    {
+        var out = try argparse.parse(gpa, &file_spec, &.{"-=--"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("--", out.ok.value("file").?);
+    }
+    {
+        var out = try argparse.parse(gpa, &file_spec, &.{"-=a b"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("a b", out.ok.value("file").?);
+    }
+    {
+        var out = try argparse.parse(gpa, &file_spec, &.{ "-=a", "--file=b", "-=c" });
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("c", out.ok.value("file").?);
+    }
+
+    const choice_spec: argparse.CommandSpec = .{
+        .prog = "tool",
+        .usage = "usage: tool\n",
+        .help = "usage: tool\n",
+        .add_help = false,
+        .options = &.{.{ .name = "file", .kind = .value, .choices = &.{ "a", "b" } }},
+    };
+    {
+        var out = try argparse.parse(gpa, &choice_spec, &.{"-=c"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), out.usage_error.exit_code);
+        try std.testing.expectEqualStrings(
+            "argument --file: invalid choice: 'c' (choose from 'a', 'b')",
+            out.usage_error.message,
+        );
+    }
+
+    const flag_spec: argparse.CommandSpec = .{
+        .prog = "tool",
+        .usage = "usage: tool\n",
+        .help = "usage: tool\n",
+        .add_help = false,
+        .options = &.{.{ .name = "json", .kind = .flag }},
+    };
+    {
+        var out = try argparse.parse(gpa, &flag_spec, &.{"-=1"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), out.usage_error.exit_code);
+        try std.testing.expectEqualStrings(
+            "argument --json: ignored explicit argument '1'",
+            out.usage_error.message,
+        );
+    }
+    {
+        var out = try argparse.parse(gpa, &flag_spec, &.{"-="});
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), out.usage_error.exit_code);
+        try std.testing.expectEqualStrings(
+            "argument --json: ignored explicit argument ''",
+            out.usage_error.message,
+        );
+    }
+
+    const append_spec: argparse.CommandSpec = .{
+        .prog = "tool",
+        .usage = "usage: tool\n",
+        .help = "usage: tool\n",
+        .add_help = false,
+        .options = &.{.{ .name = "tag", .kind = .append }},
+    };
+    {
+        var out = try argparse.parse(gpa, &append_spec, &.{ "-=a", "-=b", "-=c" });
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 3), out.ok.values("tag").len);
+        try std.testing.expectEqualStrings("a", out.ok.values("tag")[0]);
+        try std.testing.expectEqualStrings("b", out.ok.values("tag")[1]);
+        try std.testing.expectEqualStrings("c", out.ok.values("tag")[2]);
+    }
+
+    // Abbreviations off: `-=hello` stays an unrecognized option and exits 2.
+    const exact_spec: argparse.CommandSpec = .{
+        .prog = "tool",
+        .usage = "usage: tool\n",
+        .help = "usage: tool\n",
+        .add_help = false,
+        .policy = .{ .allow_abbrev = false },
+        .options = &.{.{ .name = "file", .kind = .value }},
+    };
+    {
+        var out = try argparse.parse(gpa, &exact_spec, &.{"-=hello"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), out.usage_error.exit_code);
+        try std.testing.expectEqualStrings("unrecognized arguments: -=hello", out.usage_error.message);
+    }
+}
