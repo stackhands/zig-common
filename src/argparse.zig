@@ -465,10 +465,18 @@ pub const types = struct {
         return .{ .digits = digits, .ok = true };
     }
 
-    /// Parse a Python-syntax float (surrounding Python whitespace, optional sign,
-    /// case-insensitive `inf`/`infinity`/`nan`, or decimal digits with Python
-    /// single-underscore rules). Returns `null` on invalid syntax.
+    /// File, group, record and unit separators. `str.strip()` removes them.
+    /// `float()` and `int()` do not, so they stay invalid in numeric text.
+    fn hasAsciiSeparator(s: []const u8) bool {
+        return std.mem.findAny(u8, s, "\x1c\x1d\x1e\x1f") != null;
+    }
+
+    /// Parse a Python-syntax float (surrounding whitespace as `float()` skips
+    /// it, optional sign, case-insensitive `inf`/`infinity`/`nan`, or decimal
+    /// digits with Python single-underscore rules). U+001C through U+001F are
+    /// invalid. Returns `null` on invalid syntax.
     pub fn parsePyFloat(raw: []const u8) ?f64 {
+        if (hasAsciiSeparator(raw)) return null;
         const s = pytext.pyStrip(raw);
         if (s.len == 0) return null;
         var i: usize = 0;
@@ -560,9 +568,10 @@ pub const types = struct {
     pub const IntError = error{ NotAnInteger, BelowZero, Overflow };
 
     /// Parse a Python-syntax decimal integer `>= 0` (including `-0` as `0`,
-    /// surrounding Python whitespace, optional `+`, and single underscores
-    /// between digits).
+    /// surrounding whitespace as `int()` skips it, optional `+`, and single
+    /// underscores between digits). U+001C through U+001F are invalid.
     pub fn parseNonNegativeU128(raw: []const u8) IntError!u128 {
+        if (hasAsciiSeparator(raw)) return error.NotAnInteger;
         const s = pytext.pyStrip(raw);
         if (s.len == 0) return error.NotAnInteger;
         var i: usize = 0;
