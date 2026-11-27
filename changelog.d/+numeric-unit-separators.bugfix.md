@@ -1,0 +1,1 @@
+Padding with U+001C through U+001F now makes a timeout, grace period, or byte count invalid. Python's `float()` and `int()` refuse those bytes. The Zig parsers used to drop them, as `str.strip()` does, and now refuse them too.

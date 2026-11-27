@@ -466,6 +466,39 @@ test "types.parsePyFloat and types.parseNonNegativeU128 edge cases" {
     try std.testing.expectError(error.BelowZero, argparse.types.parseNonNegativeU128("-1"));
     try std.testing.expectError(error.NotAnInteger, argparse.types.parseNonNegativeU128("1__0"));
     try std.testing.expectError(error.NotAnInteger, argparse.types.parseNonNegativeU128("abc"));
+
+    // float() and int() keep U+001C..U+001F. str.strip() removes them, so a
+    // padded zero must not become 0 or -0.
+    try std.testing.expectEqual(@as(?f64, null), argparse.types.parsePyFloat("\x1c5"));
+    try std.testing.expectEqual(@as(?f64, null), argparse.types.parsePyFloat("5\x1f"));
+    try std.testing.expectEqual(@as(?f64, null), argparse.types.parsePyFloat("\x1f-0"));
+    try std.testing.expectEqual(@as(?f64, null), argparse.types.parsePyFloat(" \x1e5"));
+    try std.testing.expectEqual(@as(?f64, 5.0), argparse.types.parsePyFloat("\x0b5"));
+    try std.testing.expect(std.math.signbit(argparse.types.parsePyFloat("\x0b-0").?));
+    try std.testing.expectError(error.NotAnInteger, argparse.types.parseNonNegativeU128("\x1c0"));
+    try std.testing.expectError(error.NotAnInteger, argparse.types.parseNonNegativeU128("\x1c-0"));
+    try std.testing.expectError(error.NotAnInteger, argparse.types.parseNonNegativeU128("1\x1d"));
+    try std.testing.expectEqual(@as(u128, 0), try argparse.types.parseNonNegativeU128("\x0b-0"));
+    try std.testing.expectEqual(@as(u128, 0), try argparse.types.parseNonNegativeU128("\u{00a0}-0"));
+}
+
+test "an information separator does not pad a timeout or a byte count" {
+    const gpa = std.testing.allocator;
+    {
+        var out = try argparse.parse(gpa, &validated_spec, &.{ "--grace-hours", "\x1f0" });
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("argument --grace-hours: invalid float value: '\\x1f0'", out.usage_error.message);
+    }
+    {
+        var out = try argparse.parse(gpa, &validated_spec, &.{ "--lock-timeout", "\x1e-0" });
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("argument -f/--lock-timeout: invalid float value: '\\x1e-0'", out.usage_error.message);
+    }
+    {
+        var out = try argparse.parse(gpa, &validated_spec, &.{ "--min-free-bytes", "\x1c0" });
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("argument --min-free-bytes: invalid integer value: '\\x1c0'", out.usage_error.message);
+    }
 }
 
 test "differential regressions: registered short option with spaces and non-adjacent -- separator" {
