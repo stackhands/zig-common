@@ -696,6 +696,14 @@ fn sameNameParent(a_dir: fd_t, a_name: []const u8, b_dir: fd_t, b_name: []const 
 /// use. ext4, xfs, btrfs and tmpfs all share this limit.
 const name_component_max = 255;
 
+/// A process id and six random bytes, formatted `{pid}.{hex}` for
+/// `tempBeside`. The caller frees the result.
+pub fn tempTag(gpa: Allocator) (Allocator.Error || Error)![]u8 {
+    var rnd: [6]u8 = undefined;
+    _ = try sys.call(linux.getrandom, .{ &rnd, rnd.len, 0 });
+    return gpa.print("{d}.{x}", .{ linux.getpid(), rnd });
+}
+
 /// A temporary path in the same directory as `name`. `tag` is a pid and
 /// a random suffix, already formatted. The result is
 /// `{parent}/.{base}.{tag}.tmp` when that component fits in

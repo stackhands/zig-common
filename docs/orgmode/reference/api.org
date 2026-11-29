@@ -66,6 +66,7 @@ Error set: [[zig:zig_common.fsx.Error]] (alias of [[zig:zig_common.sys.Error]]).
 | [[zig:zig_common.fsx.replaceContents]]      | [[zig:zig_common.fsx.Error]], =Allocator.Error=                   |
 | [[zig:zig_common.fsx.entryType]]            | [[zig:zig_common.fsx.Error]]                                      |
 | [[zig:zig_common.fsx.deleteTree]]           | [[zig:zig_common.fsx.Error]], =Allocator.Error=                   |
+| [[zig:zig_common.fsx.tempTag]]              | [[zig:zig_common.fsx.Error]], =Allocator.Error=                   |
 
 *** =zig_common.proc=
 
@@ -193,6 +194,44 @@ Error set: [[zig:zig_common.atomic.Error]].
 | [[zig:zig_common.atomic.fsyncDir]]        | [[zig:zig_common.sys.Error]]    |
 | [[zig:zig_common.atomic.makedirs]]        | [[zig:zig_common.sys.Error]]    |
 | [[zig:zig_common.atomic.atomicWrite]]     | [[zig:zig_common.atomic.Error]] |
+
+*** =zig_common.anchor=
+
+Error set: [[zig:zig_common.anchor.Error]] (=error{Changed, Torn}= and [[zig:zig_common.atomic.Error]]).
+
+| Function                                         | Error set                            |
+|--------------------------------------------------+--------------------------------------|
+| [[zig:zig_common.anchor.Id.eql]]                 | none                                 |
+| [[zig:zig_common.anchor.idOf]]                   | none                                 |
+| [[zig:zig_common.anchor.Slot.eql]]               | none                                 |
+| [[zig:zig_common.anchor.setOpenat2Hook]]         | none                                 |
+| [[zig:zig_common.anchor.setRenameHook]]          | none                                 |
+| [[zig:zig_common.anchor.setBeforeCommit]]        | none                                 |
+| [[zig:zig_common.anchor.setAfterExchange]]       | none                                 |
+| [[zig:zig_common.anchor.setFstatHook]]           | none                                 |
+| [[zig:zig_common.anchor.Root.deinit]]            | none                                 |
+| [[zig:zig_common.anchor.open]]                   | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.slotAt]]                 | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.statAt]]                 | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.requireSlot]]            | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.fsyncDir]]               | [[zig:zig_common.sys.Error]]         |
+| [[zig:zig_common.anchor.fchmodAt]]               | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.readLink]]               | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.symlinkAt]]              | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.mkdirAt]]                | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.unlinkAt]]               | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.parentOf]]               | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.Log.init]]               | none                                 |
+| [[zig:zig_common.anchor.Log.deinit]]             | none                                 |
+| [[zig:zig_common.anchor.Log.undo]]               | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.commitRename]]           | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.writeAt]]                | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.list]]                   | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.openRead]]               | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.child]]                  | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.identical]]              | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.openDir]]                | [[zig:zig_common.anchor.Error]]      |
+| [[zig:zig_common.anchor.write]]                  | [[zig:zig_common.anchor.Error]]      |
 
 #+begin_export rst
 .. toctree::

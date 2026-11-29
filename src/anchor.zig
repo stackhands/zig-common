@@ -11,6 +11,7 @@ const atomic = @import("atomic.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// A file descriptor, as `sys.fd_t`.
 pub const fd_t = sys.fd_t;
 
 /// Device and inode. A descriptor and a directory entry are the same file
@@ -19,11 +20,13 @@ pub const Id = struct {
     dev: u64,
     ino: u64,
 
+    /// True when the device and the inode are the same.
     pub fn eql(a: Id, b: Id) bool {
         return a.dev == b.dev and a.ino == b.ino;
     }
 };
 
+/// Device and inode of `st`.
 pub fn idOf(st: fsx.Stat) Id {
     return .{ .dev = st.dev, .ino = st.ino };
 }
@@ -33,6 +36,7 @@ pub const Slot = union(enum) {
     absent,
     present: Id,
 
+    /// True when both are absent, or both name the same file.
     pub fn eql(a: Slot, b: Slot) bool {
         if (a == .absent and b == .absent) return true;
         if (a == .present and b == .present) return a.present.eql(b.present);
@@ -40,6 +44,9 @@ pub const Slot = union(enum) {
     }
 };
 
+/// `Changed` means a name moved before the call finished. `Torn` means
+/// an exchange returned and the inodes were not the ones recorded.
+/// Other errors are `atomic.Error`.
 pub const Error = error{ Changed, Torn } || atomic.Error;
 
 const replaceable = builtin.is_test or @import("zig_common_options").test_ops;
@@ -50,6 +57,7 @@ pub const Openat2Hook = enum { real, enosys, einval, eopnotsupp, eperm, eacces, 
 
 threadlocal var openat2_hook: if (replaceable) Openat2Hook else void = if (replaceable) .real else {};
 
+/// Set what a test build makes `openat2` return. A release build ignores `hook`.
 pub fn setOpenat2Hook(hook: Openat2Hook) void {
     if (comptime !replaceable) return;
     openat2_hook = hook;
@@ -75,6 +83,7 @@ threadlocal var after_exchange_hook: if (replaceable) ?NameHook else void = if (
 const FstatHook = *const fn (fd_t) sys.Error!void;
 threadlocal var fstat_hook: if (replaceable) ?FstatHook else void = if (replaceable) null else {};
 
+/// Set what a test build makes `renameat2` return. A release build ignores `hook`.
 pub fn setRenameHook(hook: RenameHook) void {
     if (comptime !replaceable) return;
     rename_hook = hook;
@@ -114,6 +123,7 @@ const OpenHow = extern struct {
     resolve: u64,
 };
 
+/// Options for `open`. `create` makes missing directories on the way.
 pub const OpenOptions = struct {
     /// Create missing directories on the way to the root. A symlink is
     /// still refused, and a file where a directory is required is `Exists`
@@ -128,9 +138,11 @@ pub const Root = struct {
     id: Id,
     lexical: []u8,
     /// Inodes of the directories above this root, root of the filesystem
-    /// first, this root not included. Checked once, at `open`.
+    /// first, this root not included. The filesystem root's own list is
+    /// empty. Recorded when the directory is opened.
     ancestors: []Id,
 
+    /// Close the descriptor and free the path and the ancestor list.
     pub fn deinit(self: *Root) void {
         sys.close(self.fd);
         self.a.free(self.lexical);
@@ -147,6 +159,12 @@ fn changed(a: Allocator, why: *atomic.Why, path: []const u8) Error {
 fn notePath(a: Allocator, note: *[]u8, path: []const u8) void {
     if (note.len != 0) a.free(note.*);
     note.* = a.dupe(u8, path) catch "";
+}
+
+fn onlySlashes(path: []const u8) bool {
+    if (path.len == 0) return false;
+    for (path) |c| if (c != '/') return false;
+    return true;
 }
 
 fn oneComponent(name: []const u8) sys.Error!void {
@@ -288,16 +306,22 @@ fn openLeaf(parent: fd_t, name: []const u8) Error!fd_t {
 /// fails on a symlink or another named component, and is empty otherwise.
 /// The caller frees `note` when it is not empty.
 pub fn open(a: Allocator, path: []const u8, opts: OpenOptions, note: *[]u8) Error!Root {
-    const lexical = fsx.absPath(a, path) catch |err| switch (err) {
+    var lexical = fsx.absPath(a, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |e| return e,
     };
     errdefer a.free(lexical);
     if (lexical.len == 0 or lexical[0] != '/' or lexical.len >= sys.path_max) return error.NameTooLong;
+    // normPath keeps a pair of leading slashes, so "//" and "//tmp/.." stay
+    // "//". A path of only slashes is the filesystem root, as "/" is.
+    if (onlySlashes(lexical) and lexical.len != 1) {
+        const one = try a.dupe(u8, "/");
+        a.free(lexical);
+        lexical = one;
+    }
     var dir = try openSlash();
     errdefer sys.close(dir);
-    // "/", "/.", "/.." and "///" are the filesystem root. It has no ancestor.
-    if (std.mem.eql(u8, lexical, "/")) {
+    if (lexical.len == 1) {
         return .{
             .a = a,
             .fd = dir,
@@ -308,6 +332,7 @@ pub fn open(a: Allocator, path: []const u8, opts: OpenOptions, note: *[]u8) Erro
     }
     var ancestors: std.ArrayList(Id) = .empty;
     errdefer ancestors.deinit(a);
+    ancestors.append(a, idOf(try fsx.fstat(dir))) catch |err| return err;
     var i: usize = 0;
     while (i < lexical.len and lexical[i] == '/') i += 1;
     while (i < lexical.len) {
@@ -362,6 +387,7 @@ pub fn slotAt(dir: fd_t, name: []const u8) Error!Slot {
     return .{ .present = idOf(st) };
 }
 
+/// Stat `dir/name` without following a symlink. The name is one component.
 pub fn statAt(dir: fd_t, name: []const u8) Error!fsx.Stat {
     try oneComponent(name);
     return fsx.statAt(dir, name, false);
@@ -372,6 +398,7 @@ pub fn requireSlot(dir: fd_t, name: []const u8, want: Slot) Error!void {
     if (!(try slotAt(dir, name)).eql(want)) return error.Changed;
 }
 
+/// `fsync` the directory descriptor.
 pub fn fsyncDir(dir: fd_t) sys.Error!void {
     try sys.fsync(dir);
 }
@@ -438,6 +465,7 @@ fn openChmod(dir: fd_t, name: []const u8) sys.Error!fd_t {
     }
 }
 
+/// The target of the symlink `dir/name`. The caller frees the result.
 pub fn readLink(a: Allocator, dir: fd_t, name: []const u8) Error![]u8 {
     try oneComponent(name);
     var buf: [sys.path_max]u8 = undefined;
@@ -447,6 +475,7 @@ pub fn readLink(a: Allocator, dir: fd_t, name: []const u8) Error![]u8 {
     return a.dupe(u8, buf[0..n]);
 }
 
+/// Create the symlink `dir/name` pointing at `target`.
 pub fn symlinkAt(dir: fd_t, target: []const u8, name: []const u8) Error!void {
     try oneComponent(name);
     if (target.len >= sys.path_max) return error.NameTooLong;
@@ -455,11 +484,13 @@ pub fn symlinkAt(dir: fd_t, target: []const u8, name: []const u8) Error!void {
     _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zt, target)).ptr, dir, (try sys.z(&zn, name)).ptr });
 }
 
+/// Create the directory `dir/name`. The name is one component.
 pub fn mkdirAt(dir: fd_t, name: []const u8) Error!void {
     try oneComponent(name);
     try mkdirOne(dir, name);
 }
 
+/// Remove `dir/name` when its slot is still `want`. `directory` passes `AT_REMOVEDIR`.
 pub fn unlinkAt(dir: fd_t, name: []const u8, want: Slot, directory: bool) Error!void {
     try requireSlot(dir, name, want);
     const flags: u32 = if (directory) linux.AT.REMOVEDIR else 0;
@@ -524,6 +555,7 @@ fn renameFlag(src_dir: fd_t, src_name: []const u8, dst_dir: fd_t, dst_name: []co
     });
 }
 
+/// `noreplace` requires an absent destination. `exchange` swaps two names that exist.
 pub const How = enum { noreplace, exchange };
 
 /// A rename that has landed. The directory descriptors are duplicates and
@@ -538,14 +570,17 @@ pub const Landed = struct {
     how: How,
 };
 
+/// Landed renames, undone last first.
 pub const Log = struct {
     a: Allocator,
     items: std.ArrayList(Landed) = .empty,
 
+    /// An empty log. `a` frees the recorded names.
     pub fn init(a: Allocator) Log {
         return .{ .a = a };
     }
 
+    /// Free recorded names and close their directory descriptors.
     pub fn deinit(self: *Log) void {
         for (self.items.items) |item| destroy(self.a, item);
         self.items.deinit(self.a);
@@ -788,17 +823,15 @@ fn nonRegular(dir: fd_t, name: []const u8, slot: Slot) Error!bool {
     return !st.isReg();
 }
 
-/// One path component for `writeAt`'s temporary file. The tag is this
-/// process and a fresh random value, as `state.writePrivate` builds it.
+/// One path component for `writeAt`'s temporary file. The tag comes from
+/// `fsx.tempTag`, the same pid and random bytes `state.writePrivate` uses.
 /// `fsx.tempBeside` keeps the component inside `NAME_MAX`: the destination
 /// is part of the name when that fits, and a short name when a 255-byte
 /// destination would not. The result can equal `name` when that short
 /// form collides with the destination; the caller draws another tag.
 /// The caller frees the result.
 fn tempComponent(a: Allocator, name: []const u8) (Allocator.Error || sys.Error)![]u8 {
-    var rnd: [6]u8 = undefined;
-    _ = try sys.call(linux.getrandom, .{ &rnd, rnd.len, 0 });
-    const tag = try a.print("{d}.{x}", .{ linux.getpid(), rnd });
+    const tag = try fsx.tempTag(a);
     defer a.free(tag);
     const beside = try fsx.tempBeside(a, name, tag);
     defer a.free(beside);
@@ -988,8 +1021,10 @@ fn mapSys(err: Error) sys.Error {
     };
 }
 
+/// What `list` reports for one name.
 pub const Kind = enum { dir, file, symlink, other };
 
+/// One name from `list`, and what that name is. The caller frees `name`.
 pub const Entry = struct {
     name: []u8,
     kind: Kind,
@@ -1040,23 +1075,72 @@ pub fn openRead(root: *Root, rel: []const u8) Error!fd_t {
     return sys.openat(parent.dir, parent.name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0);
 }
 
-/// A directory under `root`, opened from `root`'s descriptor. Ancestors
-/// are not walked again. The caller `deinit`s the result.
-pub fn child(root: *Root, rel: []const u8, create: bool) Error!Root {
-    const fd = try openDir(root, rel, create);
+const Opened = struct { fd: fd_t, id: Id };
+
+fn openFinal(fd: *fd_t, name: []const u8, create: bool) Error!Opened {
+    const next = try openChild(fd.*, name, create);
+    const st = fsx.fstat(next) catch |err| {
+        sys.close(next);
+        return err;
+    };
+    sys.close(fd.*);
+    fd.* = next;
+    return .{ .fd = next, .id = idOf(st) };
+}
+
+/// Walk `rel` from `root`. Ancestors copied from `root` gain `root` itself
+/// and each directory opened before the last component. The caller closes
+/// the returned descriptor and frees `ancestors` on error.
+fn descend(root: *Root, rel: []const u8, create: bool, ancestors: *std.ArrayList(Id)) Error!Opened {
+    try ancestors.appendSlice(root.a, root.ancestors);
+    var fd = try dupFd(root.fd);
     errdefer sys.close(fd);
-    const id = idOf(try fsx.fstat(fd));
-    const lexical = try std.fmt.allocPrint(root.a, "{s}/{s}", .{ root.lexical, rel });
+    if (rel.len == 0) return .{ .fd = fd, .id = idOf(try fsx.fstat(fd)) };
+    var rest = rel;
+    while (rest.len > 0 and rest[0] == '/') rest = rest[1..];
+    if (rest.len == 0) return error.InvalidArgument;
+    try ancestors.append(root.a, root.id);
+    while (true) {
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse {
+            try oneComponent(rest);
+            return openFinal(&fd, rest, create);
+        };
+        const comp = rest[0..slash];
+        try oneComponent(comp);
+        var next_rel = rest[slash + 1 ..];
+        while (next_rel.len > 0 and next_rel[0] == '/') next_rel = next_rel[1..];
+        if (next_rel.len == 0) return openFinal(&fd, comp, create);
+        const next = try openChild(fd, comp, create);
+        const st = fsx.fstat(next) catch |err| {
+            sys.close(next);
+            return err;
+        };
+        sys.close(fd);
+        fd = next;
+        try ancestors.append(root.a, idOf(st));
+        rest = next_rel;
+    }
+}
+
+/// A directory under `root`, opened from `root`'s descriptor. Ancestors
+/// already stored on `root` are not walked again. A multi-component `rel`
+/// records each directory the walk opens. The caller `deinit`s the result.
+pub fn child(root: *Root, rel: []const u8, create: bool) Error!Root {
+    var ancestors: std.ArrayList(Id) = .empty;
+    errdefer ancestors.deinit(root.a);
+    const opened = try descend(root, rel, create, &ancestors);
+    errdefer sys.close(opened.fd);
+    const lexical = if (root.lexical.len > 0 and root.lexical[root.lexical.len - 1] == '/')
+        try std.fmt.allocPrint(root.a, "{s}{s}", .{ root.lexical, rel })
+    else
+        try std.fmt.allocPrint(root.a, "{s}/{s}", .{ root.lexical, rel });
     errdefer root.a.free(lexical);
-    const ancestors = try root.a.alloc(Id, root.ancestors.len + 1);
-    @memcpy(ancestors[0..root.ancestors.len], root.ancestors);
-    ancestors[root.ancestors.len] = root.id;
     return .{
         .a = root.a,
-        .fd = fd,
-        .id = id,
+        .fd = opened.fd,
+        .id = opened.id,
         .lexical = lexical,
-        .ancestors = ancestors,
+        .ancestors = try ancestors.toOwnedSlice(root.a),
     };
 }
 
@@ -1082,6 +1166,8 @@ pub fn openDir(root: *Root, rel: []const u8, create: bool) Error!fd_t {
     return openChild(parent.dir, parent.name, create);
 }
 
+/// Write `data` to `rel` under `root`, creating missing parent directories.
+/// `why` holds the text when the call refuses the name.
 pub fn write(root: *Root, rel: []const u8, data: []const u8, metadata: ?atomic.Metadata, opts: atomic.WriteOptions, why: *atomic.Why) Error!void {
     const parent = try parentOf(root, rel, true);
     defer sys.close(parent.dir);
@@ -1277,6 +1363,11 @@ test "an injected EINVAL or EBADF does not plain-rename a noreplace" {
     setRenameHook(.ebadf);
     try std.testing.expectError(error.InvalidArgument, commitRename(gpa, root.fd, "src", src_id, root.fd, "dst", .absent, .noreplace, null));
     try std.testing.expect(try slotAt(root.fd, "dst") == .absent);
+}
+
+fn expectIds(got: []const Id, want: []const Id) !void {
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expect(w.eql(g));
 }
 
 fn scratch(gpa: Allocator, label: []const u8) !struct { base: []u8, root: Root } {
@@ -1548,7 +1639,7 @@ test "open accepts the filesystem root" {
     const slash = try openSlash();
     defer sys.close(slash);
     const want = idOf(try fsx.fstat(slash));
-    for ([_][]const u8{ "/", "/.", "/..", "///" }) |spelling| {
+    for ([_][]const u8{ "/", "/.", "/..", "//", "///", "//tmp/.." }) |spelling| {
         var note: []u8 = "";
         var root = try open(gpa, spelling, .{}, &note);
         defer root.deinit();
@@ -1557,6 +1648,67 @@ test "open accepts the filesystem root" {
         try std.testing.expect(root.id.eql(want));
         try std.testing.expectEqualStrings("/", root.lexical);
     }
+}
+
+test "open stores the filesystem root at the start of ancestors" {
+    const gpa = std.testing.allocator;
+    const slash_fd = try openSlash();
+    defer sys.close(slash_fd);
+    const slash_id = idOf(try fsx.fstat(slash_fd));
+    var note: []u8 = "";
+    defer if (note.len != 0) gpa.free(note);
+
+    var fs = try open(gpa, "/", .{}, &note);
+    defer fs.deinit();
+    const proc_st = try statAt(fs.fd, "proc");
+    try std.testing.expect(proc_st.isDir());
+    var proc = try child(&fs, "proc", false);
+    defer proc.deinit();
+    var proc_open = try open(gpa, "/proc", .{}, &note);
+    defer proc_open.deinit();
+    try std.testing.expectEqual(@as(usize, 1), proc_open.ancestors.len);
+    try std.testing.expect(proc_open.ancestors[0].eql(slash_id));
+    try expectIds(proc.ancestors, proc_open.ancestors);
+    try std.testing.expect(proc.id.eql(proc_open.id));
+    try std.testing.expectEqualStrings("/proc", proc.lexical);
+
+    var box = try scratch(gpa, "root-id");
+    defer gpa.free(box.base);
+    defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
+    defer box.root.deinit();
+    try std.testing.expect(box.root.ancestors[0].eql(slash_id));
+}
+
+test "child records every directory a multi-component path opens" {
+    const gpa = std.testing.allocator;
+    var note: []u8 = "";
+    defer if (note.len != 0) gpa.free(note);
+    var box = try scratch(gpa, "child-chain");
+    defer gpa.free(box.base);
+    defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
+    defer box.root.deinit();
+
+    var deep = try child(&box.root, "p/q/r", true);
+    defer deep.deinit();
+    const p_id = idOf(try statAt(box.root.fd, "p"));
+    var pdir = try child(&box.root, "p", false);
+    defer pdir.deinit();
+    const q_id = idOf(try statAt(pdir.fd, "q"));
+    var want: std.ArrayList(Id) = .empty;
+    defer want.deinit(gpa);
+    try want.appendSlice(gpa, box.root.ancestors);
+    try want.append(gpa, box.root.id);
+    try want.append(gpa, p_id);
+    try want.append(gpa, q_id);
+    try expectIds(deep.ancestors, want.items);
+    const full = try std.fmt.allocPrint(gpa, "{s}/p/q/r", .{box.base});
+    defer gpa.free(full);
+    var opened = try open(gpa, full, .{}, &note);
+    defer opened.deinit();
+    try expectIds(deep.ancestors, opened.ancestors);
+    try std.testing.expect(deep.id.eql(opened.id));
+    try std.testing.expectEqualStrings(full, deep.lexical);
+    try std.testing.expectEqualStrings(full, opened.lexical);
 }
 
 test "list leaves the caller's directory offset" {
@@ -2006,6 +2158,46 @@ test "an allocation failure does not leave an unlogged rename" {
         const body = try readFileAt(gpa, box.root.fd, "src");
         defer gpa.free(body);
         try std.testing.expectEqualStrings("SRC\n", body);
+        try std.testing.expectEqual(before, try test_support.fdCount(gpa));
+    }
+}
+
+test "an allocation failure does not leave an unlogged exchange" {
+    const gpa = std.testing.allocator;
+    var box = try scratch(gpa, "oom-exchange");
+    defer gpa.free(box.base);
+    defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
+    defer box.root.deinit();
+    const src = try sys.openat(box.root.fd, "src", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(src, "SRC\n");
+    sys.close(src);
+    const dst = try sys.openat(box.root.fd, "dst", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(dst, "DST\n");
+    sys.close(dst);
+    const src_id = idOf(try statAt(box.root.fd, "src"));
+    const dst_id = idOf(try statAt(box.root.fd, "dst"));
+    const test_support = @import("test_support.zig");
+    // Each index. Past the last allocation the exchange lands and undo restores it.
+    for (0..8) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        var log = Log.init(failing.allocator());
+        defer log.deinit();
+        const before = try test_support.fdCount(gpa);
+        if (commitRename(failing.allocator(), box.root.fd, "src", src_id, box.root.fd, "dst", .{ .present = dst_id }, .exchange, &log)) |_| {
+            try std.testing.expectEqual(@as(usize, 1), log.items.items.len);
+            try log.undo();
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try log.undo();
+        }
+        try std.testing.expect((try slotAt(box.root.fd, "src")).eql(.{ .present = src_id }));
+        try std.testing.expect((try slotAt(box.root.fd, "dst")).eql(.{ .present = dst_id }));
+        const src_body = try readFileAt(gpa, box.root.fd, "src");
+        defer gpa.free(src_body);
+        try std.testing.expectEqualStrings("SRC\n", src_body);
+        const dst_body = try readFileAt(gpa, box.root.fd, "dst");
+        defer gpa.free(dst_body);
+        try std.testing.expectEqualStrings("DST\n", dst_body);
         try std.testing.expectEqual(before, try test_support.fdCount(gpa));
     }
 }
