@@ -11,6 +11,7 @@ const atomic = @import("atomic.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// A file descriptor, as `sys.fd_t`.
 pub const fd_t = sys.fd_t;
 
 /// Device and inode. A descriptor and a directory entry are the same file
@@ -19,11 +20,13 @@ pub const Id = struct {
     dev: u64,
     ino: u64,
 
+    /// True when the device and the inode are the same.
     pub fn eql(a: Id, b: Id) bool {
         return a.dev == b.dev and a.ino == b.ino;
     }
 };
 
+/// Device and inode of `st`.
 pub fn idOf(st: fsx.Stat) Id {
     return .{ .dev = st.dev, .ino = st.ino };
 }
@@ -33,6 +36,7 @@ pub const Slot = union(enum) {
     absent,
     present: Id,
 
+    /// True when both are absent, or both name the same file.
     pub fn eql(a: Slot, b: Slot) bool {
         if (a == .absent and b == .absent) return true;
         if (a == .present and b == .present) return a.present.eql(b.present);
@@ -40,6 +44,9 @@ pub const Slot = union(enum) {
     }
 };
 
+/// `Changed` means a name moved before the call finished. `Torn` means
+/// an exchange returned and the inodes were not the ones recorded.
+/// Other errors are `atomic.Error`.
 pub const Error = error{ Changed, Torn } || atomic.Error;
 
 const replaceable = builtin.is_test or @import("zig_common_options").test_ops;
@@ -50,6 +57,7 @@ pub const Openat2Hook = enum { real, enosys, einval, eopnotsupp, eperm, eacces, 
 
 threadlocal var openat2_hook: if (replaceable) Openat2Hook else void = if (replaceable) .real else {};
 
+/// Set what a test build makes `openat2` return. A release build ignores `hook`.
 pub fn setOpenat2Hook(hook: Openat2Hook) void {
     if (comptime !replaceable) return;
     openat2_hook = hook;
@@ -75,6 +83,7 @@ threadlocal var after_exchange_hook: if (replaceable) ?NameHook else void = if (
 const FstatHook = *const fn (fd_t) sys.Error!void;
 threadlocal var fstat_hook: if (replaceable) ?FstatHook else void = if (replaceable) null else {};
 
+/// Set what a test build makes `renameat2` return. A release build ignores `hook`.
 pub fn setRenameHook(hook: RenameHook) void {
     if (comptime !replaceable) return;
     rename_hook = hook;
@@ -114,6 +123,7 @@ const OpenHow = extern struct {
     resolve: u64,
 };
 
+/// Options for `open`. `create` makes missing directories on the way.
 pub const OpenOptions = struct {
     /// Create missing directories on the way to the root. A symlink is
     /// still refused, and a file where a directory is required is `Exists`
@@ -132,6 +142,7 @@ pub const Root = struct {
     /// empty. Recorded when the directory is opened.
     ancestors: []Id,
 
+    /// Close the descriptor and free the path and the ancestor list.
     pub fn deinit(self: *Root) void {
         sys.close(self.fd);
         self.a.free(self.lexical);
@@ -376,6 +387,7 @@ pub fn slotAt(dir: fd_t, name: []const u8) Error!Slot {
     return .{ .present = idOf(st) };
 }
 
+/// Stat `dir/name` without following a symlink. The name is one component.
 pub fn statAt(dir: fd_t, name: []const u8) Error!fsx.Stat {
     try oneComponent(name);
     return fsx.statAt(dir, name, false);
@@ -386,6 +398,7 @@ pub fn requireSlot(dir: fd_t, name: []const u8, want: Slot) Error!void {
     if (!(try slotAt(dir, name)).eql(want)) return error.Changed;
 }
 
+/// `fsync` the directory descriptor.
 pub fn fsyncDir(dir: fd_t) sys.Error!void {
     try sys.fsync(dir);
 }
@@ -452,6 +465,7 @@ fn openChmod(dir: fd_t, name: []const u8) sys.Error!fd_t {
     }
 }
 
+/// The target of the symlink `dir/name`. The caller frees the result.
 pub fn readLink(a: Allocator, dir: fd_t, name: []const u8) Error![]u8 {
     try oneComponent(name);
     var buf: [sys.path_max]u8 = undefined;
@@ -461,6 +475,7 @@ pub fn readLink(a: Allocator, dir: fd_t, name: []const u8) Error![]u8 {
     return a.dupe(u8, buf[0..n]);
 }
 
+/// Create the symlink `dir/name` pointing at `target`.
 pub fn symlinkAt(dir: fd_t, target: []const u8, name: []const u8) Error!void {
     try oneComponent(name);
     if (target.len >= sys.path_max) return error.NameTooLong;
@@ -469,11 +484,13 @@ pub fn symlinkAt(dir: fd_t, target: []const u8, name: []const u8) Error!void {
     _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zt, target)).ptr, dir, (try sys.z(&zn, name)).ptr });
 }
 
+/// Create the directory `dir/name`. The name is one component.
 pub fn mkdirAt(dir: fd_t, name: []const u8) Error!void {
     try oneComponent(name);
     try mkdirOne(dir, name);
 }
 
+/// Remove `dir/name` when its slot is still `want`. `directory` passes `AT_REMOVEDIR`.
 pub fn unlinkAt(dir: fd_t, name: []const u8, want: Slot, directory: bool) Error!void {
     try requireSlot(dir, name, want);
     const flags: u32 = if (directory) linux.AT.REMOVEDIR else 0;
@@ -538,6 +555,7 @@ fn renameFlag(src_dir: fd_t, src_name: []const u8, dst_dir: fd_t, dst_name: []co
     });
 }
 
+/// `noreplace` requires an absent destination. `exchange` swaps two names that exist.
 pub const How = enum { noreplace, exchange };
 
 /// A rename that has landed. The directory descriptors are duplicates and
@@ -552,14 +570,17 @@ pub const Landed = struct {
     how: How,
 };
 
+/// Landed renames, undone last first.
 pub const Log = struct {
     a: Allocator,
     items: std.ArrayList(Landed) = .empty,
 
+    /// An empty log. `a` frees the recorded names.
     pub fn init(a: Allocator) Log {
         return .{ .a = a };
     }
 
+    /// Free recorded names and close their directory descriptors.
     pub fn deinit(self: *Log) void {
         for (self.items.items) |item| destroy(self.a, item);
         self.items.deinit(self.a);
@@ -1000,8 +1021,10 @@ fn mapSys(err: Error) sys.Error {
     };
 }
 
+/// What `list` reports for one name.
 pub const Kind = enum { dir, file, symlink, other };
 
+/// One name from `list`, and what that name is. The caller frees `name`.
 pub const Entry = struct {
     name: []u8,
     kind: Kind,
@@ -1143,6 +1166,8 @@ pub fn openDir(root: *Root, rel: []const u8, create: bool) Error!fd_t {
     return openChild(parent.dir, parent.name, create);
 }
 
+/// Write `data` to `rel` under `root`, creating missing parent directories.
+/// `why` holds the text when the call refuses the name.
 pub fn write(root: *Root, rel: []const u8, data: []const u8, metadata: ?atomic.Metadata, opts: atomic.WriteOptions, why: *atomic.Why) Error!void {
     const parent = try parentOf(root, rel, true);
     defer sys.close(parent.dir);
@@ -2133,6 +2158,46 @@ test "an allocation failure does not leave an unlogged rename" {
         const body = try readFileAt(gpa, box.root.fd, "src");
         defer gpa.free(body);
         try std.testing.expectEqualStrings("SRC\n", body);
+        try std.testing.expectEqual(before, try test_support.fdCount(gpa));
+    }
+}
+
+test "an allocation failure does not leave an unlogged exchange" {
+    const gpa = std.testing.allocator;
+    var box = try scratch(gpa, "oom-exchange");
+    defer gpa.free(box.base);
+    defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
+    defer box.root.deinit();
+    const src = try sys.openat(box.root.fd, "src", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(src, "SRC\n");
+    sys.close(src);
+    const dst = try sys.openat(box.root.fd, "dst", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(dst, "DST\n");
+    sys.close(dst);
+    const src_id = idOf(try statAt(box.root.fd, "src"));
+    const dst_id = idOf(try statAt(box.root.fd, "dst"));
+    const test_support = @import("test_support.zig");
+    // Each index. Past the last allocation the exchange lands and undo restores it.
+    for (0..8) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        var log = Log.init(failing.allocator());
+        defer log.deinit();
+        const before = try test_support.fdCount(gpa);
+        if (commitRename(failing.allocator(), box.root.fd, "src", src_id, box.root.fd, "dst", .{ .present = dst_id }, .exchange, &log)) |_| {
+            try std.testing.expectEqual(@as(usize, 1), log.items.items.len);
+            try log.undo();
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try log.undo();
+        }
+        try std.testing.expect((try slotAt(box.root.fd, "src")).eql(.{ .present = src_id }));
+        try std.testing.expect((try slotAt(box.root.fd, "dst")).eql(.{ .present = dst_id }));
+        const src_body = try readFileAt(gpa, box.root.fd, "src");
+        defer gpa.free(src_body);
+        try std.testing.expectEqualStrings("SRC\n", src_body);
+        const dst_body = try readFileAt(gpa, box.root.fd, "dst");
+        defer gpa.free(dst_body);
+        try std.testing.expectEqualStrings("DST\n", dst_body);
         try std.testing.expectEqual(before, try test_support.fdCount(gpa));
     }
 }
