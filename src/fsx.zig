@@ -28,6 +28,17 @@ pub const S = struct {
     pub const IFLNK: u32 = 0o120000;
 };
 
+/// Seconds and nanoseconds since 1970-01-01T00:00:00Z, as statx(2)
+/// reports them. `linux.timespec` stores seconds in `isize`. Copying a
+/// statx time into that struct traps on a 32-bit target when the seconds
+/// do not fit, which a file dated 2040 does.
+pub const Timestamp = struct {
+    /// Seconds before or after the epoch.
+    sec: i64,
+    /// Nanoseconds past `sec`, in 0..999999999 for a time the kernel stored.
+    nsec: i64,
+};
+
 /// What `fstat` and `statAt` return: the statx(2) fields these tools use.
 pub const Stat = struct {
     /// The file type bits (`S`) and the permission bits (`perm`).
@@ -37,9 +48,9 @@ pub const Stat = struct {
     nlink: u32,
     /// Bytes.
     size: u64,
-    atime: linux.timespec,
-    mtime: linux.timespec,
-    ctime: linux.timespec = .{ .sec = 0, .nsec = 0 },
+    atime: Timestamp,
+    mtime: Timestamp,
+    ctime: Timestamp = .{ .sec = 0, .nsec = 0 },
     /// The device the file is on: the major number in the high 32 bits, the
     /// minor number in the low 32.
     dev: u64 = 0,
@@ -84,9 +95,9 @@ fn fromStatx(x: linux.Statx) Stat {
         .gid = x.gid,
         .nlink = x.nlink,
         .size = x.size,
-        .atime = .{ .sec = @intCast(x.atime.sec), .nsec = @intCast(x.atime.nsec) },
-        .mtime = .{ .sec = @intCast(x.mtime.sec), .nsec = @intCast(x.mtime.nsec) },
-        .ctime = .{ .sec = @intCast(x.ctime.sec), .nsec = @intCast(x.ctime.nsec) },
+        .atime = .{ .sec = x.atime.sec, .nsec = x.atime.nsec },
+        .mtime = .{ .sec = x.mtime.sec, .nsec = x.mtime.nsec },
+        .ctime = .{ .sec = x.ctime.sec, .nsec = x.ctime.nsec },
         .dev = (@as(u64, x.dev_major) << 32) | x.dev_minor,
         .ino = x.ino,
     };
@@ -107,6 +118,90 @@ pub fn statAt(dir: fd_t, path: []const u8, follow: bool) Error!Stat {
     const flags: u32 = if (follow) 0 else linux.AT.SYMLINK_NOFOLLOW;
     _ = try sys.call(linux.statx, .{ dir, (try sys.z(&buf, path)).ptr, flags, statx_mask, &x });
     return fromStatx(x);
+}
+
+/// Set the access time `times[0]` and the modification time `times[1]`.
+/// A null `path` sets the times of `dir` itself. A 32-bit target calls
+/// `utimensat_time64` with `kernel_timespec`, because `linux.timespec`
+/// stores seconds in `isize` and a time past 2038 does not fit. A 64-bit
+/// target calls `utimensat`. Seconds and nanoseconds are stored as given.
+pub fn utimensAt(dir: fd_t, path: ?[*:0]const u8, times: *const [2]Timestamp) Error!void {
+    const wide = [2]linux.kernel_timespec{
+        .{ .sec = times[0].sec, .nsec = times[0].nsec },
+        .{ .sec = times[1].sec, .nsec = times[1].nsec },
+    };
+    const path_ptr: usize = if (path) |p| @intFromPtr(p) else 0;
+    const Raw = struct {
+        fn call(dir_: fd_t, path_: usize, times_: *const [2]linux.kernel_timespec) usize {
+            // Prefer the time64 syscall wherever the target has one. A 64-bit
+            // target has only `utimensat`, and `kernel_timespec` matches
+            // `timespec` there.
+            const number: linux.SYS = if (@hasField(linux.SYS, "utimensat_time64"))
+                .utimensat_time64
+            else
+                .utimensat;
+            return linux.syscall4(number, @as(u32, @bitCast(dir_)), path_, @intFromPtr(times_), @as(u32, 0));
+        }
+    };
+    _ = try sys.call(Raw.call, .{ dir, path_ptr, &wide });
+}
+
+/// 2040-01-01T00:00:00Z. Past 2038-01-19, so it does not fit in 32-bit `isize`.
+const mtime_2040: i64 = 2208988800;
+/// One second before the signed 32-bit minimum. Pre-1970, and `@intCast` into `isize` aborts on a 32-bit target.
+const pre_1970: i64 = -2147483649;
+const nsec_exact: i64 = 999999999;
+
+test "fstat and statAt keep atime, mtime and ctime" {
+    // Each second is outside i32, and the nanoseconds are not zero. A
+    // leftover cast of any one field aborts on a 32-bit target. ctime cannot
+    // be chosen with utimensat, and ext4 will not store this pre-1970 second,
+    // so this part calls fromStatx directly.
+    try std.testing.expect(pre_1970 < std.math.minInt(i32));
+    try std.testing.expect(pre_1970 - 1 < std.math.minInt(i32));
+    try std.testing.expect(mtime_2040 > std.math.maxInt(i32));
+    var raw: linux.Statx = std.mem.zeroes(linux.Statx);
+    raw.atime = .{ .sec = pre_1970, .nsec = @intCast(nsec_exact), .__pad1 = 0 };
+    raw.mtime = .{ .sec = mtime_2040, .nsec = @intCast(nsec_exact), .__pad1 = 0 };
+    raw.ctime = .{ .sec = pre_1970 - 1, .nsec = @intCast(nsec_exact), .__pad1 = 0 };
+    const converted = fromStatx(raw);
+    try std.testing.expectEqual(pre_1970, converted.atime.sec);
+    try std.testing.expectEqual(nsec_exact, converted.atime.nsec);
+    try std.testing.expectEqual(mtime_2040, converted.mtime.sec);
+    try std.testing.expectEqual(nsec_exact, converted.mtime.nsec);
+    try std.testing.expectEqual(pre_1970 - 1, converted.ctime.sec);
+    try std.testing.expectEqual(nsec_exact, converted.ctime.nsec);
+
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "stat-2040");
+    defer scratch.deinit();
+    const fd = try sys.openat(scratch.fd, "dated", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    defer sys.close(fd);
+    try sys.writeAll(fd, "x");
+    // -1600000000 is pre-1970 and inside the range ext4 stores. 2040 is not
+    // inside 32-bit isize. Both nanosecond fields are nonzero.
+    const times = [2]Timestamp{
+        .{ .sec = -1_600_000_000, .nsec = nsec_exact },
+        .{ .sec = mtime_2040, .nsec = nsec_exact },
+    };
+    const name: [*:0]const u8 = "dated";
+    try utimensAt(scratch.fd, name, &times);
+    const by_fd = try fstat(fd);
+    const by_path = try statAt(scratch.fd, "dated", false);
+    try std.testing.expectEqual(times[0].sec, by_fd.atime.sec);
+    try std.testing.expectEqual(times[0].nsec, by_fd.atime.nsec);
+    try std.testing.expectEqual(times[0].sec, by_path.atime.sec);
+    try std.testing.expectEqual(times[0].nsec, by_path.atime.nsec);
+    try std.testing.expectEqual(times[1].sec, by_fd.mtime.sec);
+    try std.testing.expectEqual(times[1].nsec, by_fd.mtime.nsec);
+    try std.testing.expectEqual(times[1].sec, by_path.mtime.sec);
+    try std.testing.expectEqual(times[1].nsec, by_path.mtime.nsec);
+    var kernel: linux.Statx = undefined;
+    _ = try sys.call(linux.statx, .{ fd, "", linux.AT.EMPTY_PATH, statx_mask, &kernel });
+    try std.testing.expectEqual(kernel.ctime.sec, by_fd.ctime.sec);
+    try std.testing.expectEqual(@as(i64, kernel.ctime.nsec), by_fd.ctime.nsec);
+    try std.testing.expectEqual(by_fd.ctime.sec, by_path.ctime.sec);
+    try std.testing.expectEqual(by_fd.ctime.nsec, by_path.ctime.nsec);
 }
 
 /// The absolute path the kernel holds for an open descriptor.
