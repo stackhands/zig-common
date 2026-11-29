@@ -748,8 +748,11 @@ pub fn commitRename(
                 .absent => false,
             };
             // A file planted on the temporary name stays there. Exchanging
-            // again would move it onto the destination.
-            if (!ok) return error.Changed;
+            // again would move it onto the destination. The checks above
+            // return `Changed` when a slot differs before `renameat2`.
+            // `undoOne` returns `Torn` when the exchange back does not
+            // restore the recorded inodes.
+            if (!ok) return error.Torn;
         },
     }
 }
@@ -951,6 +954,22 @@ pub fn writeAt(
     if (try nonRegular(dir, name, before)) return changed(a, why, label);
     const how: How = if (dest == .absent) .noreplace else .exchange;
     commitRename(a, dir, tmp, created, dir, name, dest, how, null) catch |err| switch (err) {
+        // `Torn` is the post-exchange mismatch. When the destination inode
+        // is already the file this call created, the write landed: return
+        // success and leave a name planted on the temporary. Any other
+        // `Torn` is `Changed`. Do not rename again.
+        error.Torn => {
+            const now = slotAt(dir, name) catch return changed(a, why, label);
+            switch (now) {
+                .present => |id| if (id.eql(created)) {
+                    renamed = true;
+                    sys.fsync(dir) catch |fserr| return atomic.failOs(a, why, fserr, null, null);
+                    return;
+                },
+                .absent => {},
+            }
+            return changed(a, why, label);
+        },
         error.Changed => return changed(a, why, label),
         else => |e| return atomic.failOs(a, why, mapSys(e), tmp, label),
     };
@@ -1269,6 +1288,67 @@ fn scratch(gpa: Allocator, label: []const u8) !struct { base: []u8, root: Root }
     return .{ .base = base, .root = root };
 }
 
+test "a slot that differs before the rename is Changed" {
+    const gpa = std.testing.allocator;
+    var box = try scratch(gpa, "pre-rename");
+    defer gpa.free(box.base);
+    defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
+    defer box.root.deinit();
+    const src = try sys.openat(box.root.fd, "src", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(src, "SRC\n");
+    sys.close(src);
+    const dst = try sys.openat(box.root.fd, "dst", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(dst, "DST\n");
+    sys.close(dst);
+    const src_id = idOf(try statAt(box.root.fd, "src"));
+    const dst_id = idOf(try statAt(box.root.fd, "dst"));
+    // Allocate the replacement while `dst` still exists, so the kernel
+    // cannot recycle that inode and hide the change.
+    const other = try sys.openat(box.root.fd, "other", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(other, "OTHER\n");
+    sys.close(other);
+    try sys.unlinkat(box.root.fd, "dst", 0);
+    try sys.renameat(box.root.fd, "other", box.root.fd, "dst");
+    try std.testing.expectError(error.Changed, commitRename(gpa, box.root.fd, "src", src_id, box.root.fd, "dst", .{ .present = dst_id }, .exchange, null));
+    const kept = try readFileAt(gpa, box.root.fd, "dst");
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings("OTHER\n", kept);
+    try std.testing.expect((try slotAt(box.root.fd, "src")).eql(.{ .present = src_id }));
+}
+
+test "a mismatched exchange is Torn and writeAt does not rename again" {
+    if (comptime !replaceable) return;
+    const gpa = std.testing.allocator;
+    var box = try scratch(gpa, "torn-ex");
+    defer gpa.free(box.base);
+    defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
+    defer box.root.deinit();
+    const src = try sys.openat(box.root.fd, "src", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(src, "SRC\n");
+    sys.close(src);
+    const dst = try sys.openat(box.root.fd, "dst", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(dst, "DST\n");
+    sys.close(dst);
+    const src_id = idOf(try statAt(box.root.fd, "src"));
+    const dst_id = idOf(try statAt(box.root.fd, "dst"));
+    setAfterExchange(struct {
+        fn plant(dir: fd_t, name: []const u8) void {
+            const fd = sys.openat(dir, "planted-tmp", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o644) catch return;
+            sys.writeAll(fd, "PLANTED\n") catch {};
+            sys.close(fd);
+            sys.renameat(dir, "planted-tmp", dir, name) catch {};
+        }
+    }.plant);
+    defer setAfterExchange(null);
+    try std.testing.expectError(error.Torn, commitRename(gpa, box.root.fd, "src", src_id, box.root.fd, "dst", .{ .present = dst_id }, .exchange, null));
+    const planted = try readFileAt(gpa, box.root.fd, "src");
+    defer gpa.free(planted);
+    try std.testing.expectEqualStrings("PLANTED\n", planted);
+    const moved = try readFileAt(gpa, box.root.fd, "dst");
+    defer gpa.free(moved);
+    try std.testing.expectEqualStrings("SRC\n", moved);
+}
+
 test "a mismatched exchange leaves a planted temporary name in place" {
     if (comptime !replaceable) return;
     const gpa = std.testing.allocator;
@@ -1298,7 +1378,7 @@ test "a mismatched exchange leaves a planted temporary name in place" {
     defer setAfterExchange(null);
     var why: atomic.Why = .{};
     defer why.deinit(gpa);
-    try std.testing.expectError(error.Changed, writeAt(gpa, box.root.fd, "live.lua", "NEW\n", null, .{}, "live.lua", &why));
+    try writeAt(gpa, box.root.fd, "live.lua", "NEW\n", null, .{}, "live.lua", &why);
     const kept = try readFileAt(gpa, box.root.fd, "live.lua");
     defer gpa.free(kept);
     try std.testing.expectEqualStrings("NEW\n", kept);
