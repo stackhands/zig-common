@@ -29,9 +29,9 @@ pub const S = struct {
 };
 
 /// Seconds and nanoseconds since 1970-01-01T00:00:00Z, as statx(2)
-/// reports them. `linux.timespec` stores seconds in `isize`. Copying a
-/// statx time into that struct traps on a 32-bit target when the seconds
-/// do not fit, which a file dated 2040 does.
+/// reports them. Copying a statx time into `linux.timespec` traps where
+/// `timespec.sec` is narrower than 64 bits and the seconds do not fit
+/// in that field, which a file dated 2040 does.
 pub const Timestamp = struct {
     /// Seconds before or after the epoch.
     sec: i64,
