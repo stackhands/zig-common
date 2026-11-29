@@ -228,9 +228,7 @@ pub fn createPrivateAt(dir: fsx.fd_t, name: []const u8, bytes: []const u8, mode:
 /// not an error, as `sys.result` treats EINTR; the fsync before it has
 /// already flushed the bytes.
 pub fn writePrivate(gpa: Allocator, dir: fsx.fd_t, name: []const u8, bytes: []const u8) (Error || Allocator.Error)!void {
-    var rnd: [6]u8 = undefined;
-    _ = try sys.call(linux.getrandom, .{ &rnd, rnd.len, 0 });
-    const tag = try gpa.print("{d}.{x}", .{ linux.getpid(), rnd });
+    const tag = try fsx.tempTag(gpa);
     defer gpa.free(tag);
     const tmp = try fsx.tempBeside(gpa, name, tag);
     defer gpa.free(tmp);

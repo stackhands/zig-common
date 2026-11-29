@@ -802,17 +802,15 @@ fn nonRegular(dir: fd_t, name: []const u8, slot: Slot) Error!bool {
     return !st.isReg();
 }
 
-/// One path component for `writeAt`'s temporary file. The tag is this
-/// process and a fresh random value, as `state.writePrivate` builds it.
+/// One path component for `writeAt`'s temporary file. The tag comes from
+/// `fsx.tempTag`, the same pid and random bytes `state.writePrivate` uses.
 /// `fsx.tempBeside` keeps the component inside `NAME_MAX`: the destination
 /// is part of the name when that fits, and a short name when a 255-byte
 /// destination would not. The result can equal `name` when that short
 /// form collides with the destination; the caller draws another tag.
 /// The caller frees the result.
 fn tempComponent(a: Allocator, name: []const u8) (Allocator.Error || sys.Error)![]u8 {
-    var rnd: [6]u8 = undefined;
-    _ = try sys.call(linux.getrandom, .{ &rnd, rnd.len, 0 });
-    const tag = try a.print("{d}.{x}", .{ linux.getpid(), rnd });
+    const tag = try fsx.tempTag(a);
     defer a.free(tag);
     const beside = try fsx.tempBeside(a, name, tag);
     defer a.free(beside);
