@@ -1483,6 +1483,33 @@ pub const Entry = struct {
     type: u8,
 };
 
+/// The offset `linux.lseek` would return. A 32-bit syscall register cannot
+/// hold `off_t`, so those targets use `linux.llseek` and take the offset
+/// from its result. Callers discard a failed status, or compare the offset,
+/// as they did with `linux.lseek`.
+fn lseek(fd: fd_t, offset: linux.off_t, whence: u32) u64 {
+    if (@sizeOf(linux.syscall_arg_t) < 8) {
+        var result: linux.off_t = undefined;
+        const rc = linux.llseek(fd, offset, &result, whence);
+        const e = linux.errno(rc);
+        // llseek's status is a u32. Zero-extending it makes linux.errno,
+        // which uses the width of its argument, report SUCCESS. Return the
+        // same -errno bits linux.lseek returns in a u64.
+        if (e != .SUCCESS) return @bitCast(@as(i64, -@as(isize, @backingInt(e))));
+        return @bitCast(result);
+    }
+    return linux.lseek(fd, offset, whence);
+}
+
+test "lseek reports BADF on a bad descriptor and INVAL on a bad whence" {
+    const bad = lseek(-1, 0, linux.SEEK.SET);
+    try std.testing.expectEqual(linux.E.BADF, linux.errno(bad));
+    const d = try openDir(cwd, "/", false);
+    defer sys.close(d);
+    const inv = lseek(d, 0, 99);
+    try std.testing.expectEqual(linux.E.INVAL, linux.errno(inv));
+}
+
 /// Directory entries, without "." and "..", in the order the file system
 /// returns them.
 pub const DirIter = struct {
@@ -1494,7 +1521,7 @@ pub const DirIter = struct {
     /// Iterate `fd` from its first entry, whatever an earlier iteration
     /// of the same descriptor left its offset at.
     pub fn init(gpa: Allocator, fd: fd_t) Allocator.Error!DirIter {
-        _ = linux.lseek(fd, 0, linux.SEEK.SET);
+        _ = lseek(fd, 0, linux.SEEK.SET);
         return .{ .fd = fd, .buf = try gpa.alignedAlloc(u8, .@"8", 32 * 1024) };
     }
 
@@ -1809,7 +1836,7 @@ test "copyTo copies the whole source and leaves its offset" {
     const got = try readAll(gpa, dst.fd, 100);
     defer gpa.free(got);
     try std.testing.expectEqualStrings("header\nbody\n", got);
-    try std.testing.expectEqual(@as(u64, 7), linux.lseek(src.fd, 0, linux.SEEK.CUR));
+    try std.testing.expectEqual(@as(u64, 7), lseek(src.fd, 0, linux.SEEK.CUR));
 }
 
 test "openRegular reports IsDir for a directory" {
@@ -2430,7 +2457,7 @@ test "fsx publish close: copyTo publishes on EINTR" {
     PublishHook.arm(.INTR);
     const fd = try copyTo(opened.fd, opened.stat, scratch.fd, "dst");
     // The same offset the write left, so a later write appends.
-    try std.testing.expectEqual(@as(u64, 4), linux.lseek(fd, 0, linux.SEEK.CUR));
+    try std.testing.expectEqual(@as(u64, 4), lseek(fd, 0, linux.SEEK.CUR));
     sys.close(fd);
     // The file close, then the parent directory close. EINTR is not retried.
     try std.testing.expectEqual(@as(usize, 2), PublishHook.closes);
