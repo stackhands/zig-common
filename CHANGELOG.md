@@ -2,6 +2,20 @@
 
 <!-- towncrier release notes start -->
 
+## 0.14.1 (2026-11-29)
+
+### Fixes
+
+- A private state file can fill most of one path component with its name. `writePrivate` built its temporary name from that name, a process id and a random suffix. A name under 255 bytes could then fail with `error.NameTooLong`. Now the temporary name keeps the suffix. It drops the original name when the combined temporary name would pass 255 bytes.
+- Rewinding a directory with `lseek` does not compile on 32-bit Linux, where the 64-bit offset does not fit in a syscall register. Those targets use `llseek`, return the same failure value `lseek` would, and read the offset back on success; other targets still use `lseek`.
+- `fsx.absPath` now joins a relative path onto a working directory of `/` with one slash. `os.path.abspath` does the same. `fsx.TempDir` normalizes a relative candidate this way too. The old join gave `//...`, and `fsx.normPath` kept both slashes.
+- `json.toPy` now matches `json.loads` on duplicate object keys. It keeps the first index of a repeated key and stores the last value there. Keys match after escape decoding, so `\u0062` and `b` are one key. A dropped value stays undecoded, so a lone surrogate in it does not fail the document. Before this change the kept member moved to the later index.
+
+### Miscellaneous
+
+- Prepare `zig-common` `0.14.1` in `COMPAT.md` for the patch fixes to `fsx.absPath`, `json.toPy`, `state.writePrivate`, and directory rewind on 32-bit Linux.
+
+
 ## 0.14.0 (2026-11-26)
 
 ### Features

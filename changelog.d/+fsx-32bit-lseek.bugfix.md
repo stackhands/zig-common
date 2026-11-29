@@ -1,1 +1,0 @@
-Rewinding a directory with `lseek` does not compile on 32-bit Linux, where the 64-bit offset does not fit in a syscall register. Those targets use `llseek`, return the same failure value `lseek` would, and read the offset back on success; other targets still use `lseek`.
