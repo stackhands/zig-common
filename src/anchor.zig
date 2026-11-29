@@ -128,7 +128,8 @@ pub const Root = struct {
     id: Id,
     lexical: []u8,
     /// Inodes of the directories above this root, root of the filesystem
-    /// first, this root not included. Checked once, at `open`.
+    /// first, this root not included. The filesystem root's own list is
+    /// empty. Recorded when the directory is opened.
     ancestors: []Id,
 
     pub fn deinit(self: *Root) void {
@@ -147,6 +148,12 @@ fn changed(a: Allocator, why: *atomic.Why, path: []const u8) Error {
 fn notePath(a: Allocator, note: *[]u8, path: []const u8) void {
     if (note.len != 0) a.free(note.*);
     note.* = a.dupe(u8, path) catch "";
+}
+
+fn onlySlashes(path: []const u8) bool {
+    if (path.len == 0) return false;
+    for (path) |c| if (c != '/') return false;
+    return true;
 }
 
 fn oneComponent(name: []const u8) sys.Error!void {
@@ -288,16 +295,22 @@ fn openLeaf(parent: fd_t, name: []const u8) Error!fd_t {
 /// fails on a symlink or another named component, and is empty otherwise.
 /// The caller frees `note` when it is not empty.
 pub fn open(a: Allocator, path: []const u8, opts: OpenOptions, note: *[]u8) Error!Root {
-    const lexical = fsx.absPath(a, path) catch |err| switch (err) {
+    var lexical = fsx.absPath(a, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => |e| return e,
     };
     errdefer a.free(lexical);
     if (lexical.len == 0 or lexical[0] != '/' or lexical.len >= sys.path_max) return error.NameTooLong;
+    // normPath keeps a pair of leading slashes, so "//" and "//tmp/.." stay
+    // "//". A path of only slashes is the filesystem root, as "/" is.
+    if (onlySlashes(lexical) and lexical.len != 1) {
+        const one = try a.dupe(u8, "/");
+        a.free(lexical);
+        lexical = one;
+    }
     var dir = try openSlash();
     errdefer sys.close(dir);
-    // "/", "/.", "/.." and "///" are the filesystem root. It has no ancestor.
-    if (std.mem.eql(u8, lexical, "/")) {
+    if (lexical.len == 1) {
         return .{
             .a = a,
             .fd = dir,
@@ -308,6 +321,7 @@ pub fn open(a: Allocator, path: []const u8, opts: OpenOptions, note: *[]u8) Erro
     }
     var ancestors: std.ArrayList(Id) = .empty;
     errdefer ancestors.deinit(a);
+    ancestors.append(a, idOf(try fsx.fstat(dir))) catch |err| return err;
     var i: usize = 0;
     while (i < lexical.len and lexical[i] == '/') i += 1;
     while (i < lexical.len) {
@@ -1040,23 +1054,72 @@ pub fn openRead(root: *Root, rel: []const u8) Error!fd_t {
     return sys.openat(parent.dir, parent.name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0);
 }
 
-/// A directory under `root`, opened from `root`'s descriptor. Ancestors
-/// are not walked again. The caller `deinit`s the result.
-pub fn child(root: *Root, rel: []const u8, create: bool) Error!Root {
-    const fd = try openDir(root, rel, create);
+const Opened = struct { fd: fd_t, id: Id };
+
+fn openFinal(fd: *fd_t, name: []const u8, create: bool) Error!Opened {
+    const next = try openChild(fd.*, name, create);
+    const st = fsx.fstat(next) catch |err| {
+        sys.close(next);
+        return err;
+    };
+    sys.close(fd.*);
+    fd.* = next;
+    return .{ .fd = next, .id = idOf(st) };
+}
+
+/// Walk `rel` from `root`. Ancestors copied from `root` gain `root` itself
+/// and each directory opened before the last component. The caller closes
+/// the returned descriptor and frees `ancestors` on error.
+fn descend(root: *Root, rel: []const u8, create: bool, ancestors: *std.ArrayList(Id)) Error!Opened {
+    try ancestors.appendSlice(root.a, root.ancestors);
+    var fd = try dupFd(root.fd);
     errdefer sys.close(fd);
-    const id = idOf(try fsx.fstat(fd));
-    const lexical = try std.fmt.allocPrint(root.a, "{s}/{s}", .{ root.lexical, rel });
+    if (rel.len == 0) return .{ .fd = fd, .id = idOf(try fsx.fstat(fd)) };
+    var rest = rel;
+    while (rest.len > 0 and rest[0] == '/') rest = rest[1..];
+    if (rest.len == 0) return error.InvalidArgument;
+    try ancestors.append(root.a, root.id);
+    while (true) {
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse {
+            try oneComponent(rest);
+            return openFinal(&fd, rest, create);
+        };
+        const comp = rest[0..slash];
+        try oneComponent(comp);
+        var next_rel = rest[slash + 1 ..];
+        while (next_rel.len > 0 and next_rel[0] == '/') next_rel = next_rel[1..];
+        if (next_rel.len == 0) return openFinal(&fd, comp, create);
+        const next = try openChild(fd, comp, create);
+        const st = fsx.fstat(next) catch |err| {
+            sys.close(next);
+            return err;
+        };
+        sys.close(fd);
+        fd = next;
+        try ancestors.append(root.a, idOf(st));
+        rest = next_rel;
+    }
+}
+
+/// A directory under `root`, opened from `root`'s descriptor. Ancestors
+/// already stored on `root` are not walked again. A multi-component `rel`
+/// records each directory the walk opens. The caller `deinit`s the result.
+pub fn child(root: *Root, rel: []const u8, create: bool) Error!Root {
+    var ancestors: std.ArrayList(Id) = .empty;
+    errdefer ancestors.deinit(root.a);
+    const opened = try descend(root, rel, create, &ancestors);
+    errdefer sys.close(opened.fd);
+    const lexical = if (root.lexical.len > 0 and root.lexical[root.lexical.len - 1] == '/')
+        try std.fmt.allocPrint(root.a, "{s}{s}", .{ root.lexical, rel })
+    else
+        try std.fmt.allocPrint(root.a, "{s}/{s}", .{ root.lexical, rel });
     errdefer root.a.free(lexical);
-    const ancestors = try root.a.alloc(Id, root.ancestors.len + 1);
-    @memcpy(ancestors[0..root.ancestors.len], root.ancestors);
-    ancestors[root.ancestors.len] = root.id;
     return .{
         .a = root.a,
-        .fd = fd,
-        .id = id,
+        .fd = opened.fd,
+        .id = opened.id,
         .lexical = lexical,
-        .ancestors = ancestors,
+        .ancestors = try ancestors.toOwnedSlice(root.a),
     };
 }
 
@@ -1277,6 +1340,11 @@ test "an injected EINVAL or EBADF does not plain-rename a noreplace" {
     setRenameHook(.ebadf);
     try std.testing.expectError(error.InvalidArgument, commitRename(gpa, root.fd, "src", src_id, root.fd, "dst", .absent, .noreplace, null));
     try std.testing.expect(try slotAt(root.fd, "dst") == .absent);
+}
+
+fn expectIds(got: []const Id, want: []const Id) !void {
+    try std.testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try std.testing.expect(w.eql(g));
 }
 
 fn scratch(gpa: Allocator, label: []const u8) !struct { base: []u8, root: Root } {
@@ -1548,7 +1616,7 @@ test "open accepts the filesystem root" {
     const slash = try openSlash();
     defer sys.close(slash);
     const want = idOf(try fsx.fstat(slash));
-    for ([_][]const u8{ "/", "/.", "/..", "///" }) |spelling| {
+    for ([_][]const u8{ "/", "/.", "/..", "//", "///", "//tmp/.." }) |spelling| {
         var note: []u8 = "";
         var root = try open(gpa, spelling, .{}, &note);
         defer root.deinit();
@@ -1557,6 +1625,67 @@ test "open accepts the filesystem root" {
         try std.testing.expect(root.id.eql(want));
         try std.testing.expectEqualStrings("/", root.lexical);
     }
+}
+
+test "open stores the filesystem root at the start of ancestors" {
+    const gpa = std.testing.allocator;
+    const slash_fd = try openSlash();
+    defer sys.close(slash_fd);
+    const slash_id = idOf(try fsx.fstat(slash_fd));
+    var note: []u8 = "";
+    defer if (note.len != 0) gpa.free(note);
+
+    var fs = try open(gpa, "/", .{}, &note);
+    defer fs.deinit();
+    const proc_st = try statAt(fs.fd, "proc");
+    try std.testing.expect(proc_st.isDir());
+    var proc = try child(&fs, "proc", false);
+    defer proc.deinit();
+    var proc_open = try open(gpa, "/proc", .{}, &note);
+    defer proc_open.deinit();
+    try std.testing.expectEqual(@as(usize, 1), proc_open.ancestors.len);
+    try std.testing.expect(proc_open.ancestors[0].eql(slash_id));
+    try expectIds(proc.ancestors, proc_open.ancestors);
+    try std.testing.expect(proc.id.eql(proc_open.id));
+    try std.testing.expectEqualStrings("/proc", proc.lexical);
+
+    var box = try scratch(gpa, "root-id");
+    defer gpa.free(box.base);
+    defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
+    defer box.root.deinit();
+    try std.testing.expect(box.root.ancestors[0].eql(slash_id));
+}
+
+test "child records every directory a multi-component path opens" {
+    const gpa = std.testing.allocator;
+    var note: []u8 = "";
+    defer if (note.len != 0) gpa.free(note);
+    var box = try scratch(gpa, "child-chain");
+    defer gpa.free(box.base);
+    defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
+    defer box.root.deinit();
+
+    var deep = try child(&box.root, "p/q/r", true);
+    defer deep.deinit();
+    const p_id = idOf(try statAt(box.root.fd, "p"));
+    var pdir = try child(&box.root, "p", false);
+    defer pdir.deinit();
+    const q_id = idOf(try statAt(pdir.fd, "q"));
+    var want: std.ArrayList(Id) = .empty;
+    defer want.deinit(gpa);
+    try want.appendSlice(gpa, box.root.ancestors);
+    try want.append(gpa, box.root.id);
+    try want.append(gpa, p_id);
+    try want.append(gpa, q_id);
+    try expectIds(deep.ancestors, want.items);
+    const full = try std.fmt.allocPrint(gpa, "{s}/p/q/r", .{box.base});
+    defer gpa.free(full);
+    var opened = try open(gpa, full, .{}, &note);
+    defer opened.deinit();
+    try expectIds(deep.ancestors, opened.ancestors);
+    try std.testing.expect(deep.id.eql(opened.id));
+    try std.testing.expectEqualStrings(full, deep.lexical);
+    try std.testing.expectEqualStrings(full, opened.lexical);
 }
 
 test "list leaves the caller's directory offset" {
