@@ -1,0 +1,1 @@
+The `fsx.Timestamp` comment now matches each target's `linux.timespec`. Copying a statx time into it traps only where `timespec.sec` is narrower than 64 bits and the seconds do not fit, as for a file dated 2040.
