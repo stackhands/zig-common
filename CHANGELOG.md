@@ -2,6 +2,30 @@
 
 <!-- towncrier release notes start -->
 
+## 0.15.0 (2026-11-29)
+
+### Features
+
+- A directory tree can be opened once and then renamed, listed, and
+  written through that descriptor. `openat2` refuses a symlink in the
+  path. When the kernel does not provide that call, the open walks one
+  component at a time and checks the inode.
+
+### Fixes
+
+- `commitRename` returns `Torn` only after `RENAME_EXCHANGE` has returned
+  and the inodes do not match. A slot that differs before that call is
+  still `Changed`. When the destination inode is already the new file,
+  `writeAt` returns success and leaves a file planted on the temporary
+  name. Any other `Torn` is reported as `Changed`, and `writeAt` does not
+  rename again.
+- `fsx.Stat.atime`, `fsx.Stat.mtime` and `fsx.Stat.ctime` are now `fsx.Timestamp` (`i64` seconds and nanoseconds) on every target. Callers that built `linux.timespec` from those fields must now convert from `fsx.Timestamp`. A 32-bit target no longer aborts for a time past 2038. `fsx.utimensAt` uses `utimensat_time64` on a 32-bit target whose `utimensat` takes a 32-bit time, and `utimensat` on 64-bit targets and x32.
+
+### Miscellaneous
+
+- Prepare `zig-common` `0.15.0` in `COMPAT.md` for callers of `fsx.Stat.atime`, `fsx.Stat.mtime` and `fsx.Stat.ctime`, which are now `fsx.Timestamp`, and for `anchor`, which opens a directory tree from one root descriptor.
+
+
 ## 0.14.1 (2026-11-29)
 
 ### Fixes
