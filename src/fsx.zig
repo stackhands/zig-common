@@ -121,10 +121,12 @@ pub fn statAt(dir: fd_t, path: []const u8, follow: bool) Error!Stat {
 }
 
 /// Set the access time `times[0]` and the modification time `times[1]`.
-/// A null `path` sets the times of `dir` itself. A 32-bit target calls
-/// `utimensat_time64` with `kernel_timespec`, because `linux.timespec`
-/// stores seconds in `isize` and a time past 2038 does not fit. A 64-bit
-/// target calls `utimensat`. Seconds and nanoseconds are stored as given.
+/// A null `path` sets the times of `dir` itself. The call uses
+/// `utimensat_time64` with `kernel_timespec` when `linux.SYS` has that
+/// field, and `utimensat` otherwise. x32 has no `utimensat_time64`
+/// field and calls `utimensat`, as a 64-bit target does. Where
+/// `linux.timespec` stores seconds in a 32-bit `isize`, a time past 2038 does
+/// not fit in that struct. Seconds and nanoseconds are stored as given.
 pub fn utimensAt(dir: fd_t, path: ?[*:0]const u8, times: *const [2]Timestamp) Error!void {
     const wide = [2]linux.kernel_timespec{
         .{ .sec = times[0].sec, .nsec = times[0].nsec },
@@ -133,9 +135,9 @@ pub fn utimensAt(dir: fd_t, path: ?[*:0]const u8, times: *const [2]Timestamp) Er
     const path_ptr: usize = if (path) |p| @intFromPtr(p) else 0;
     const Raw = struct {
         fn call(dir_: fd_t, path_: usize, times_: *const [2]linux.kernel_timespec) usize {
-            // Prefer the time64 syscall wherever the target has one. A 64-bit
-            // target has only `utimensat`, and `kernel_timespec` matches
-            // `timespec` there.
+            // Prefer the time64 syscall wherever the target has one.
+            // x32 and a 64-bit target have only `utimensat`, and
+            // `kernel_timespec` matches `timespec` there.
             const number: linux.SYS = if (@hasField(linux.SYS, "utimensat_time64"))
                 .utimensat_time64
             else

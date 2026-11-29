@@ -153,9 +153,11 @@ pub fn gzipInPlaceAtStep(gpa: Allocator, io: Io, dir: fsx.fd_t, name: []const u8
         else => return err,
     };
     try sys.fchmod(dst, @intCast(src.stat.perm()));
-    // `linux.futimens` takes `linux.timespec`. Its seconds are `isize`, so a
-    // stamp past 2038 does not fit on a 32-bit target. `fsx.utimensAt` uses
-    // `utimensat_time64` there and `utimensat` on a 64-bit target.
+    // `linux.futimens` takes `linux.timespec`. Where those seconds are
+    // a 32-bit `isize`, a stamp past 2038 does not fit. `fsx.utimensAt` uses
+    // `utimensat_time64` when `linux.SYS` has that field, and
+    // `utimensat` otherwise. x32 has no `utimensat_time64` field and
+    // calls `utimensat`, as a 64-bit target does.
     const times = [2]fsx.Timestamp{ src.stat.atime, src.stat.mtime };
     try fsx.utimensAt(dst, null, &times);
     try sys.fsync(dst);
