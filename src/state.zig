@@ -624,9 +624,16 @@ pub const RootLock = struct {
         preflightRoot(root) catch |err| return noted(err, root);
         var failed_path: ?[]const u8 = null;
         atomic.makedirsTracked(root, &failed_path) catch |err| return noted(err, failed_path orelse root);
-        const deadline: ?i64 = if (timeout_ms) |t| nowMs() + t else null;
         const dir = fsx.openDir(fsx.cwd, root, false) catch |err| return noted(err, root);
         defer sys.close(dir);
+        return acquireFd(dir, root, timeout_ms);
+    }
+
+    /// The lock files of an already-open state directory. `dir` stays open:
+    /// the returned lock holds the two file descriptors, not `dir`. `root`
+    /// is the path named in an error.
+    pub fn acquireFd(dir: fsx.fd_t, root: []const u8, timeout_ms: ?u32) AcquireError!RootLock {
+        const deadline: ?i64 = if (timeout_ms) |t| nowMs() + t else null;
         const gate = (try openLockFile(dir, root, gate_name, realOpenLock)) orelse return error.GateNotPrivate;
         errdefer sys.close(gate);
         try takeFlock(gate, deadline);

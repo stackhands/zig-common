@@ -91,7 +91,7 @@ fn realGeteuid() linux.uid_t {
 fn realCreated(_: sys.fd_t) void {}
 
 /// Call one of `ops`, retrying on EINTR.
-fn op(f: anytype, args: anytype) sys.Error!usize {
+pub fn op(f: anytype, args: anytype) sys.Error!usize {
     while (true) {
         if (try sys.result(@call(.auto, f, args))) |r| return r;
     }
@@ -105,7 +105,9 @@ fn openTemp(path: []const u8, flags: sys.O, mode: linux.mode_t) sys.Error!sys.fd
     return @intCast(rc);
 }
 
-fn writeTemp(fd: sys.fd_t, bytes: []const u8) sys.Error!void {
+/// Write every byte of `bytes` to `fd`. A short write is continued, EINTR
+/// is retried, and zero bytes is `NoSpace`.
+pub fn writeTemp(fd: sys.fd_t, bytes: []const u8) sys.Error!void {
     var off: usize = 0;
     while (off < bytes.len) {
         const n = try op(ops.write, .{ fd, bytes[off..] });
@@ -117,14 +119,14 @@ fn writeTemp(fd: sys.fd_t, bytes: []const u8) sys.Error!void {
 /// Close the temporary file once. EINTR is not retried, as Linux has
 /// freed the descriptor, and is not an error, as `sys.result` treats
 /// EINTR. Any other errno is returned with `sys.last_errno` set.
-fn closeTemp(fd: sys.fd_t) sys.Error!void {
+pub fn closeTemp(fd: sys.fd_t) sys.Error!void {
     _ = try sys.result(ops.close(fd));
 }
 
 /// Close a temporary file whose result is not the one being returned.
 /// Linux frees the descriptor whatever close reports, so the result is
 /// ignored, and `sys.last_errno` stays the errno of the failure in hand.
-fn closeDiscarded(fd: sys.fd_t) void {
+pub fn closeDiscarded(fd: sys.fd_t) void {
     const saved = sys.last_errno;
     defer sys.last_errno = saved;
     _ = ops.close(fd);
@@ -151,7 +153,7 @@ pub fn describe(err: Error) []const u8 {
 /// filename and `path2` the second filename of a rename. A null path is a
 /// call that carries none, such as write or fsync of an open descriptor.
 /// The error itself is unchanged; `why.msg` holds the text.
-fn failOs(a: Allocator, why: *Why, err: sys.Error, path: ?[]const u8, path2: ?[]const u8) Error {
+pub fn failOs(a: Allocator, why: *Why, err: sys.Error, path: ?[]const u8, path2: ?[]const u8) Error {
     const text = sys.describe(err);
     if (path2) |second| {
         const q1 = pytext.reprStrAlloc(a, path orelse "") catch {
@@ -320,27 +322,33 @@ pub fn readAcls(a: Allocator, fd: sys.fd_t, why: *Why) Error!Acls {
     return acls;
 }
 
-/// The stat and ACLs of the regular file at `path`; `Metadata.deinit` frees
-/// the ACLs, allocated from `a`.
-pub fn readMetadata(a: Allocator, path: []const u8, why: *Why) Error!Metadata {
-    const fd = try sys.openat(fsx.cwd, path, .{ .NOFOLLOW = true, .NONBLOCK = true }, 0);
-    defer sys.close(fd);
+/// The stat and ACLs of an open regular file. `label` is the path named in
+/// a refusal. `Metadata.deinit` frees the ACLs, allocated from `a`.
+pub fn readMetadataFd(a: Allocator, fd: sys.fd_t, label: []const u8, why: *Why) Error!Metadata {
     const info = try fsx.fstat(fd);
-    if (!info.isReg()) return refuse(a, why, "metadata source is not a regular file: {s}", .{path});
+    if (!info.isReg()) return refuse(a, why, "metadata source is not a regular file: {s}", .{label});
     const acls = try readAcls(a, fd, why);
     errdefer acls.deinit(a);
     if (!sameIdentity(try fsx.fstat(fd), info)) return refuse(a, why, "access metadata changed during inspection", .{});
     return .{ .info = info, .acls = acls };
 }
 
-fn sameMetadata(x: Metadata, y: Metadata) bool {
+/// The stat and ACLs of the regular file at `path`; `Metadata.deinit` frees
+/// the ACLs, allocated from `a`.
+pub fn readMetadata(a: Allocator, path: []const u8, why: *Why) Error!Metadata {
+    const fd = try sys.openat(fsx.cwd, path, .{ .NOFOLLOW = true, .NONBLOCK = true }, 0);
+    defer sys.close(fd);
+    return readMetadataFd(a, fd, path, why);
+}
+
+pub fn sameMetadata(x: Metadata, y: Metadata) bool {
     return sameIdentity(x.info, y.info) and x.acls.eql(y.acls);
 }
 
 /// Ownership and mode first (chown can clear set-id bits, chmod can rewrite
 /// an NFSv4 ACL or a POSIX mask), then the most native ACL, then any extra
 /// form removed, then everything read back.
-fn restoreMetadata(a: Allocator, fd: sys.fd_t, metadata: ?Metadata, mode: u32, why: *Why) Error!void {
+pub fn restoreMetadata(a: Allocator, fd: sys.fd_t, metadata: ?Metadata, mode: u32, why: *Why) Error!void {
     const m = metadata orelse {
         _ = try op(ops.fchmod, .{ fd, mode });
         return;
@@ -445,13 +453,18 @@ fn umaskFromProc() ?u32 {
     return null;
 }
 
+/// Mode for a new file: an existing file's mode, otherwise 0644 less the
+/// umask. A symbolic link is not a mode to copy.
+pub fn createMode(existing: ?fsx.Stat) u32 {
+    if (existing) |st| if (!st.isLink()) return st.perm();
+    return 0o644 & ~currentUmask();
+}
+
 /// Mode for a new file: the existing file's mode, otherwise 0644 less the
 /// umask.
 pub fn fileMode(path: []const u8) u32 {
-    if (fsx.statAt(fsx.cwd, path, false)) |st| {
-        if (!st.isLink()) return st.perm();
-    } else |_| {}
-    return 0o644 & ~currentUmask();
+    if (fsx.statAt(fsx.cwd, path, false)) |st| return createMode(st) else |_| {}
+    return createMode(null);
 }
 
 /// Open `path` read-only, fsync it and close it. For a directory, that
@@ -588,6 +601,10 @@ pub const WriteOptions = struct {
     /// The first part of each fault point's name: `STEP.write`,
     /// `STEP.fsync` and `STEP.rename`.
     step: []const u8 = "write",
+    /// When set, `anchor.writeAt` re-reads metadata from this directory
+    /// entry after the temporary file is synced. The snapshot was taken
+    /// from that name, which may be a different file from the destination.
+    metadata_at: ?struct { dir: sys.fd_t, name: []const u8, label: []const u8 } = null,
 };
 
 /// atomic_write: replace `path` only after its bytes and access metadata
