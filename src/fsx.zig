@@ -1619,6 +1619,44 @@ test "lseek reports BADF on a bad descriptor and INVAL on a bad whence" {
     try std.testing.expectEqual(linux.E.INVAL, linux.errno(inv));
 }
 
+/// One getdents64 record inside a filled buffer.
+const Dirent = struct {
+    /// Bytes before the first NUL. The slice points into the buffer
+    /// passed to `direntAt`.
+    name: []const u8,
+    /// The record's type byte, as `DT`.
+    type: u8,
+    /// Index of the following record, `off + reclen`.
+    next: usize,
+};
+
+/// The record at `off` in the first `n` bytes of `buf`.
+/// The name runs from the name field to the first NUL and stays inside
+/// the record. A malformed record is `error.Unexpected`: `n` past the
+/// allocation, `off` past the filled bytes, a header that does not fit,
+/// a zero length, a length with no byte past the header, a length past
+/// the filled bytes, or a name with no NUL inside the record.
+fn direntAt(buf: []const u8, off: usize, n: usize) Error!Dirent {
+    const name_at = @offsetOf(linux.dirent64, "name");
+    if (n > buf.len) return error.Unexpected;
+    if (off > n) return error.Unexpected;
+    if (n - off < name_at) return error.Unexpected;
+    const ent: *align(1) const linux.dirent64 = @ptrCast(buf[off..].ptr);
+    const reclen: usize = ent.reclen;
+    if (reclen == 0) return error.Unexpected;
+    if (reclen > n - off) return error.Unexpected;
+    // `reclen < name_at + 1`. A zero length returned above, so this
+    // subtraction does not wrap.
+    if (reclen - 1 < name_at) return error.Unexpected;
+    const bytes = buf[off + name_at .. off + reclen];
+    const nul = std.mem.findScalar(u8, bytes, 0) orelse return error.Unexpected;
+    return .{
+        .name = bytes[0..nul],
+        .type = ent.type,
+        .next = off + reclen,
+    };
+}
+
 /// Directory entries, without "." and "..", in the order the file system
 /// returns them.
 pub const DirIter = struct {
@@ -1641,6 +1679,12 @@ pub const DirIter = struct {
     }
 
     /// The next entry, or null after the last one.
+    /// A malformed record is `error.Unexpected`. The kernel has already
+    /// advanced the directory offset. A null return on a bad record would
+    /// let the tree copy publish a partial tree. If a file or subdirectory
+    /// remained, `deleteTree` would return an error, not success.
+    /// `copyTreeContents` and `removeTree` call this with `try`, so the
+    /// tree copy and `deleteTree` return `error.Unexpected` instead.
     pub fn next(it: *DirIter) Error!?Entry {
         while (true) {
             if (it.pos >= it.end) {
@@ -1648,14 +1692,10 @@ pub const DirIter = struct {
                 it.pos = 0;
                 if (it.end == 0) return null;
             }
-            const d: *align(1) const linux.dirent64 = @ptrCast(it.buf[it.pos..].ptr);
-            const reclen = d.reclen;
-            const name_ptr: [*:0]const u8 = @ptrCast(it.buf[it.pos + @offsetOf(linux.dirent64, "name") ..].ptr);
-            const name = std.mem.span(name_ptr);
-            const typ = d.type;
-            it.pos += reclen;
-            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            return .{ .name = name, .type = typ };
+            const rec = try direntAt(it.buf, it.pos, it.end);
+            it.pos = rec.next;
+            if (std.mem.eql(u8, rec.name, ".") or std.mem.eql(u8, rec.name, "..")) continue;
+            return .{ .name = rec.name, .type = rec.type };
         }
     }
 };
@@ -3002,4 +3042,334 @@ test "temp dir probe close: EINTR counts the directory usable" {
     try std.testing.expectEqual(@as(usize, 1), TempProbeHook.closes);
     try expectEmptyDir(gpa, scratch.fd);
     try std.testing.expectEqual(before, try test_support.fdCount(gpa));
+}
+
+fn putHeader(buf: []u8, at: usize, ino: u64, reclen: u16, kind: u8) void {
+    const ent: *align(1) linux.dirent64 = @ptrCast(buf[at..].ptr);
+    ent.ino = ino;
+    ent.off = 0;
+    ent.reclen = reclen;
+    ent.type = kind;
+}
+
+/// One valid getdents64 record. Returns the index of the next record.
+fn writeDirent(buf: []u8, at: usize, ino: u64, kind: u8, name: []const u8) usize {
+    const name_at = @offsetOf(linux.dirent64, "name");
+    const reclen = name_at + name.len + 1;
+    putHeader(buf, at, ino, @intCast(reclen), kind);
+    const start = at + name_at;
+    @memcpy(buf[start..][0..name.len], name);
+    buf[start + name.len] = 0;
+    return at + reclen;
+}
+
+test "a directory name stops at the first NUL inside its record" {
+    var buf: [128]u8 = undefined;
+    @memset(&buf, 0xff);
+    const end = writeDirent(&buf, 0, 5, linux.DT.REG, "ab");
+    const reclen = end + 2;
+    const ent: *align(1) linux.dirent64 = @ptrCast(buf[0..].ptr);
+    ent.reclen = @intCast(reclen);
+    buf[end] = 'Z';
+    buf[end + 1] = 'Z';
+    buf[reclen] = 'Q';
+    buf[reclen + 1] = 0;
+    const rec = try direntAt(&buf, 0, reclen);
+    try std.testing.expectEqualStrings("ab", rec.name);
+    try std.testing.expect(rec.next == reclen);
+}
+
+test "a directory record with no NUL inside it is an error when a NUL follows the record" {
+    var buf: [64]u8 = undefined;
+    @memset(&buf, 'x');
+    const name_at = @offsetOf(linux.dirent64, "name");
+    const reclen: usize = name_at + 4;
+    putHeader(&buf, 0, 9, @intCast(reclen), linux.DT.REG);
+    buf[name_at] = 'a';
+    buf[name_at + 1] = 'b';
+    buf[name_at + 2] = 'c';
+    buf[name_at + 3] = 'd';
+    buf[reclen] = 0;
+    var extra: usize = 1;
+    const n = reclen + @as(*volatile usize, &extra).*;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, n));
+}
+
+test "a directory record that holds only the terminating zero byte has an empty name" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    const reclen: usize = name_at + 1;
+    putHeader(&buf, 0, 1, @intCast(reclen), linux.DT.REG);
+    buf[name_at] = 0;
+    const rec = try direntAt(&buf, 0, reclen);
+    try std.testing.expectEqualStrings("", rec.name);
+    try std.testing.expectEqual(reclen, rec.next);
+    try std.testing.expectEqual(@as(u8, linux.DT.REG), rec.type);
+}
+
+test "DirIter returns an error when the second record has length zero" {
+    var buf: [96]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    const second = writeDirent(&buf, 0, 1, linux.DT.REG, "keep");
+    putHeader(&buf, second, 2, 0, linux.DT.DIR);
+    buf[second + name_at] = '.';
+    buf[second + name_at + 1] = 0;
+    const n = second + name_at + 2;
+    var it: DirIter = .{ .fd = -1, .buf = &buf, .pos = 0, .end = n };
+    const first = (try it.next()).?;
+    try std.testing.expectEqualStrings("keep", first.name);
+    try std.testing.expectError(error.Unexpected, it.next());
+}
+
+test "DirIter returns an error when a record has no NUL inside it" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 'x');
+    const name_at = @offsetOf(linux.dirent64, "name");
+    const reclen: usize = name_at + 4;
+    putHeader(&buf, 0, 9, @intCast(reclen), linux.DT.REG);
+    buf[name_at] = 'a';
+    buf[name_at + 1] = 'b';
+    buf[name_at + 2] = 'c';
+    buf[name_at + 3] = 'd';
+    buf[reclen] = 'e';
+    buf[reclen + 1] = 'f';
+    buf[reclen + 2] = 0;
+    var it: DirIter = .{ .fd = -1, .buf = &buf, .pos = 0, .end = reclen };
+    try std.testing.expectError(error.Unexpected, it.next());
+}
+
+test "DirIter returns both names from two crafted records" {
+    var buf: [128]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const second = writeDirent(&buf, 0, 3, linux.DT.REG, "one");
+    const end = writeDirent(&buf, second, 4, linux.DT.DIR, "two");
+    var it: DirIter = .{ .fd = -1, .buf = &buf, .pos = 0, .end = end };
+    const a = (try it.next()).?;
+    try std.testing.expectEqualStrings("one", a.name);
+    try std.testing.expectEqual(@as(u8, linux.DT.REG), a.type);
+    const b = (try it.next()).?;
+    try std.testing.expectEqualStrings("two", b.name);
+    try std.testing.expectEqual(@as(u8, linux.DT.DIR), b.type);
+}
+
+test "a directory record shorter than its name field is an error" {
+    var buf: [96]u8 = undefined;
+    @memset(&buf, 0x22);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    putHeader(&buf, 0, 11, 8, linux.DT.REG);
+    buf[name_at] = 'O';
+    buf[name_at + 1] = 'U';
+    buf[name_at + 2] = 'T';
+    buf[name_at + 3] = 0;
+    var n: usize = 40;
+    const filled = @as(*volatile usize, &n).*;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, filled));
+}
+
+test "a later directory record whose length runs past the filled bytes is an error" {
+    var buf: [128]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const off = writeDirent(&buf, 0, 1, linux.DT.DIR, "ab");
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var remain: usize = 24;
+    const gap = @as(*volatile usize, &remain).*;
+    const n = off + gap;
+    const reclen: u16 = 40;
+    putHeader(&buf, off, 2, reclen, linux.DT.REG);
+    buf[off + name_at] = 'z';
+    buf[off + name_at + 1] = 0;
+    try std.testing.expect(off > 0);
+    try std.testing.expect(gap >= name_at);
+    try std.testing.expect(reclen > gap);
+    try std.testing.expect(reclen <= n);
+    try std.testing.expect(off + @as(usize, reclen) <= buf.len);
+    const first = try direntAt(&buf, 0, n);
+    try std.testing.expectEqualStrings("ab", first.name);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, off, n));
+}
+
+test "a directory header that does not fit in the remaining bytes is an error" {
+    var buf: [64]u8 = undefined;
+    @memset(&buf, 0);
+    putHeader(&buf, 0, 3, 24, linux.DT.REG);
+    buf[19] = 'h';
+    buf[20] = 'i';
+    buf[21] = 0;
+    var n4: usize = 4;
+    var n18: usize = 18;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, @as(*volatile usize, &n4).*));
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, @as(*volatile usize, &n18).*));
+}
+
+test "a getdents64 record that ends on the last filled byte keeps its name" {
+    var buf: [96]u8 = undefined;
+    @memset(&buf, 0xff);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    try std.testing.expectEqual(@as(usize, 19), name_at);
+    var n: usize = 32;
+    const filled = @as(*volatile usize, &n).*;
+    putHeader(&buf, 0, 9, @intCast(filled), linux.DT.REG);
+    buf[name_at] = 'f';
+    buf[name_at + 1] = 'i';
+    buf[name_at + 2] = 't';
+    buf[name_at + 3] = 0;
+    const got = try direntAt(&buf, 0, filled);
+    try std.testing.expectEqualStrings("fit", got.name);
+    try std.testing.expectEqual(filled, got.next);
+    try std.testing.expectEqual(@as(u8, linux.DT.REG), got.type);
+}
+
+test "a filled length past the allocation is an error" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    const end = writeDirent(&buf, 0, 1, linux.DT.REG, "ok");
+    var extra: usize = 1;
+    const n = buf.len + @as(*volatile usize, &extra).*;
+    try std.testing.expect(end <= buf.len);
+    try std.testing.expect(n > buf.len);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, n));
+}
+
+test "a record offset past the filled bytes is an error" {
+    var buf: [96]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    const at: usize = 40;
+    _ = writeDirent(&buf, at, 7, linux.DT.REG, "zz");
+    var off: usize = at;
+    var n: usize = at - 1;
+    const off_r = @as(*volatile usize, &off).*;
+    const n_r = @as(*volatile usize, &n).*;
+    try std.testing.expect(off_r > n_r);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, off_r, n_r));
+}
+
+test "a directory tail shorter than the header at a page end is an error" {
+    const page_len = std.heap.pageSize();
+    const map = try std.posix.mmap(
+        null,
+        2 * page_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(map);
+    _ = try sys.call(linux.mprotect, .{ map[page_len..].ptr, page_len, linux.PROT{} });
+    const page = map[0..page_len];
+    @memset(page, 0xaa);
+    var tail_len: usize = 10;
+    const tail = page.len - @as(*volatile usize, &tail_len).*;
+    const name_at = @offsetOf(linux.dirent64, "name");
+    const start = tail - (name_at + 5);
+    try std.testing.expectEqual(tail, writeDirent(page, start, 3, linux.DT.REG, "abcd"));
+    const rec = try direntAt(page, start, page.len);
+    try std.testing.expectEqualStrings("abcd", rec.name);
+    try std.testing.expectEqual(tail, rec.next);
+    try std.testing.expectError(error.Unexpected, direntAt(page, tail, page.len));
+}
+
+test "a directory name with no zero byte at a page end is an error" {
+    const page_len = std.heap.pageSize();
+    const map = try std.posix.mmap(
+        null,
+        2 * page_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(map);
+    _ = try sys.call(linux.mprotect, .{ map[page_len..].ptr, page_len, linux.PROT{} });
+    const page = map[0..page_len];
+    @memset(page, 0xaa);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var rec_len: usize = name_at + 8;
+    const reclen = @as(*volatile usize, &rec_len).*;
+    const off = page_len - reclen;
+    putHeader(page, off, 1, @intCast(reclen), linux.DT.REG);
+    var n_store: usize = page_len;
+    const n = @as(*volatile usize, &n_store).*;
+    try std.testing.expect(std.mem.findScalar(u8, page[off + name_at .. off + reclen], 0) == null);
+    try std.testing.expectError(error.Unexpected, direntAt(page, off, n));
+}
+
+test "a directory tail one byte short of the header is an error" {
+    var buf: [64]u8 = undefined;
+    @memset(&buf, 0xff);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var tail: usize = name_at - 1;
+    const n = @as(*volatile usize, &tail).*;
+    try std.testing.expect(n + 1 == name_at);
+    try std.testing.expect(n <= buf.len);
+    putHeader(&buf, 0, 3, @intCast(n), linux.DT.REG);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, n));
+}
+
+test "a directory record whose length is one past the filled bytes is an error" {
+    var buf: [64]u8 = undefined;
+    @memset(&buf, 0xff);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var filled: usize = name_at + 2;
+    const n = @as(*volatile usize, &filled).*;
+    var long: usize = n + 1;
+    const reclen = @as(*volatile usize, &long).*;
+    try std.testing.expect(reclen == n + 1);
+    try std.testing.expect(reclen <= buf.len);
+    putHeader(&buf, 0, 4, @intCast(reclen), linux.DT.DIR);
+    buf[name_at] = 'a';
+    buf[name_at + 1] = 'b';
+    buf[n] = 0;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, n));
+}
+
+test "a directory name field that holds two zero bytes has an empty name" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    const reclen: usize = name_at + 2;
+    putHeader(&buf, 0, 8, @intCast(reclen), linux.DT.LNK);
+    buf[name_at] = 0;
+    buf[name_at + 1] = 0;
+    const rec = try direntAt(&buf, 0, reclen);
+    try std.testing.expectEqualStrings("", rec.name);
+    try std.testing.expectEqual(reclen, rec.next);
+    try std.testing.expectEqual(@as(u8, linux.DT.LNK), rec.type);
+}
+
+test "a directory tail two bytes short of the header at a page end is an error" {
+    const page_len = std.heap.pageSize();
+    const map = try std.posix.mmap(
+        null,
+        2 * page_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(map);
+    _ = try sys.call(linux.mprotect, .{ map[page_len..].ptr, page_len, linux.PROT{} });
+    const page = map[0..page_len];
+    @memset(page, 0xaa);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var tail_len: usize = name_at - 2;
+    const off = page_len - @as(*volatile usize, &tail_len).*;
+    var n_store: usize = page_len;
+    const n = @as(*volatile usize, &n_store).*;
+    try std.testing.expect(n - off + 2 == name_at);
+    try std.testing.expectError(error.Unexpected, direntAt(page, off, n));
+}
+
+test "a directory record one byte short of its name offset is an error" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var short: usize = name_at - 1;
+    const reclen = @as(*volatile usize, &short).*;
+    var filled: usize = name_at;
+    const n = @as(*volatile usize, &filled).*;
+    try std.testing.expect(reclen < n);
+    putHeader(&buf, 0, 5, @intCast(reclen), linux.DT.REG);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, n));
 }
