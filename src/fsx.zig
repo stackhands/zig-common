@@ -1620,7 +1620,7 @@ test "lseek reports BADF on a bad descriptor and INVAL on a bad whence" {
 }
 
 /// One getdents64 record inside a filled buffer.
-const Dirent = struct {
+pub const Dirent = struct {
     /// Bytes before the first NUL. The slice points into the buffer
     /// passed to `direntAt`.
     name: []const u8,
@@ -1636,7 +1636,7 @@ const Dirent = struct {
 /// allocation, `off` past the filled bytes, a header that does not fit,
 /// a zero length, a length with no byte past the header, a length past
 /// the filled bytes, or a name with no NUL inside the record.
-fn direntAt(buf: []const u8, off: usize, n: usize) Error!Dirent {
+pub fn direntAt(buf: []const u8, off: usize, n: usize) Error!Dirent {
     const name_at = @offsetOf(linux.dirent64, "name");
     if (n > buf.len) return error.Unexpected;
     if (off > n) return error.Unexpected;
