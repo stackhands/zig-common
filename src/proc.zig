@@ -411,9 +411,6 @@ fn reap(pid: linux.pid_t) sys.Error!Term {
     return decode(@bitCast(status));
 }
 
-/// True while a live (not zombie) process is in process group `pgid`. A
-/// /proc read that fails mid-scan answers false, so a wait on this is best
-/// effort.
 /// Test double for `getdents64` inside `groupAlive`. Null calls the kernel.
 /// A test returns `EINTR` once and then the real scan, so the retry is not
 /// a signal delivered to this process.
@@ -424,6 +421,9 @@ fn scanGetdents(fd: linux.fd_t, buf: [*]u8, len: usize) usize {
     return linux.getdents64(fd, buf, @intCast(len));
 }
 
+/// True while a live (not zombie) process is in process group `pgid`. A
+/// /proc read that fails mid-scan answers false, so a wait on this is best
+/// effort. A malformed directory record answers false.
 pub fn groupAlive(pgid: linux.pid_t) bool {
     const dir = sys.openat(linux.AT.FDCWD, "/proc", .{ .DIRECTORY = true }, 0) catch return false;
     defer sys.close(dir);
@@ -436,9 +436,9 @@ pub fn groupAlive(pgid: linux.pid_t) bool {
         if (linux.errno(n) != .SUCCESS or n == 0) return false;
         var pos: usize = 0;
         while (pos < n) {
-            const d: *align(1) const linux.dirent64 = @ptrCast(dents[pos..].ptr);
-            const name = std.mem.span(@as([*:0]const u8, @ptrCast(dents[pos + @offsetOf(linux.dirent64, "name") ..].ptr)));
-            pos += d.reclen;
+            const rec = fsx.direntAt(&dents, pos, n) catch return false;
+            pos = rec.next;
+            const name = rec.name;
             if (name.len == 0 or !std.ascii.isDigit(name[0])) continue;
             var path_buf: [64]u8 = undefined;
             const path = std.mem.print(&path_buf, "/proc/{s}/stat", .{name}) catch continue;
@@ -832,6 +832,128 @@ test "groupAlive stays true for a live group while signals arrive" {
     const pgid: linux.pid_t = @intCast(linux.getpgid(0));
     try std.testing.expect(groupAlive(pgid));
     try std.testing.expect(GroupScan.calls >= 2);
+}
+
+const Crafted = struct {
+    var bytes: [256]u8 align(8) = undefined;
+    var n: usize = 0;
+    var calls: usize = 0;
+
+    fn getdents(fd: linux.fd_t, buf: [*]u8, len: usize) usize {
+        _ = fd;
+        calls += 1;
+        if (calls > 1) return 0;
+        std.debug.assert(n <= len);
+        @memcpy(buf[0..n], bytes[0..n]);
+        return n;
+    }
+};
+
+fn ownPid(buf: []u8) []const u8 {
+    return std.mem.print(buf, "{d}", .{linux.getpid()}) catch unreachable;
+}
+
+fn fillRecord(pid: []const u8, reclen: usize, filled: usize, nul_after_name: bool) void {
+    const name_at = @offsetOf(linux.dirent64, "name");
+    @memset(&Crafted.bytes, 0xff);
+    const ent: *align(1) linux.dirent64 = @ptrCast(Crafted.bytes[0..].ptr);
+    ent.ino = 1;
+    ent.off = 0;
+    ent.reclen = @intCast(reclen);
+    ent.type = linux.DT.DIR;
+    @memcpy(Crafted.bytes[name_at..][0..pid.len], pid);
+    if (nul_after_name) Crafted.bytes[name_at + pid.len] = 0;
+    Crafted.n = filled;
+}
+
+fn expectGroup(alive: bool) !void {
+    Crafted.calls = 0;
+    test_getdents = Crafted.getdents;
+    defer test_getdents = null;
+    const got = groupAlive(@intCast(linux.getpgid(0)));
+    try std.testing.expectEqual(alive, got);
+    try std.testing.expectEqual(@as(usize, 1), Crafted.calls);
+}
+
+test "groupAlive returns true for a valid record of this process" {
+    var pid_buf: [16]u8 = undefined;
+    const pid = ownPid(&pid_buf);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var raw: usize = name_at + pid.len + 1;
+    const reclen = @as(*volatile usize, &raw).*;
+    fillRecord(pid, reclen, reclen, true);
+    try expectGroup(true);
+}
+
+test "groupAlive returns false when a record length is zero" {
+    var pid_buf: [16]u8 = undefined;
+    const pid = ownPid(&pid_buf);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var raw: usize = 0;
+    const reclen = @as(*volatile usize, &raw).*;
+    var filled_raw: usize = name_at + pid.len + 1;
+    const filled = @as(*volatile usize, &filled_raw).*;
+    fillRecord(pid, reclen, filled, true);
+    try expectGroup(false);
+}
+
+test "groupAlive returns false when a record has no byte past the header" {
+    var pid_buf: [16]u8 = undefined;
+    const pid = ownPid(&pid_buf);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var raw: usize = name_at;
+    const reclen = @as(*volatile usize, &raw).*;
+    var filled_raw: usize = name_at + pid.len + 1;
+    const filled = @as(*volatile usize, &filled_raw).*;
+    try std.testing.expect(reclen == name_at);
+    try std.testing.expect(filled > reclen);
+    fillRecord(pid, reclen, filled, true);
+    try expectGroup(false);
+}
+
+test "groupAlive returns false when a record is one byte short of the name field" {
+    var pid_buf: [16]u8 = undefined;
+    const pid = ownPid(&pid_buf);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var short: usize = name_at - 1;
+    const reclen = @as(*volatile usize, &short).*;
+    var base: usize = name_at + pid.len + 1;
+    const filled = @as(*volatile usize, &base).*;
+    try std.testing.expect(reclen + 1 == name_at);
+    try std.testing.expect(filled > name_at);
+    try std.testing.expect(reclen < filled);
+    fillRecord(pid, reclen, filled, true);
+    try expectGroup(false);
+}
+
+test "groupAlive returns false when a record length runs past the filled bytes" {
+    var pid_buf: [16]u8 = undefined;
+    const pid = ownPid(&pid_buf);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var base: usize = name_at + pid.len + 1;
+    const filled = @as(*volatile usize, &base).*;
+    var extra: usize = 8;
+    const bump = @as(*volatile usize, &extra).*;
+    const claimed = filled + bump;
+    try std.testing.expect(claimed == filled + 8);
+    try std.testing.expect(claimed <= Crafted.bytes.len);
+    fillRecord(pid, claimed, filled, true);
+    try expectGroup(false);
+}
+
+test "groupAlive returns false when a record has no NUL inside it" {
+    var pid_buf: [16]u8 = undefined;
+    const pid = ownPid(&pid_buf);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var raw: usize = name_at + pid.len;
+    const reclen = @as(*volatile usize, &raw).*;
+    var extra: usize = 1;
+    const filled = reclen + @as(*volatile usize, &extra).*;
+    fillRecord(pid, reclen, filled, false);
+    Crafted.bytes[reclen] = 0;
+    try std.testing.expect(std.mem.findScalar(u8, Crafted.bytes[name_at..reclen], 0) == null);
+    try std.testing.expect(filled == reclen + 1);
+    try expectGroup(false);
 }
 
 test "run refuses a relative program" {
