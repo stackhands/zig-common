@@ -1,0 +1,19 @@
+name: changelog
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  draft:
+    uses: stackhands/.github/.github/workflows/changelog-draft.yml@main
+    with:
+      version-source: build.zig.zon
