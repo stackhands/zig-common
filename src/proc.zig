@@ -53,8 +53,10 @@ pub const Options = struct {
     /// child stays in this process's group, so a kill of this group reaches
     /// it.
     new_session: bool = true,
-    /// Checked whenever the wait is interrupted (a signal handler sets it):
-    /// when true, the child's group is killed and `error.Canceled` returned.
+    /// When true, `error.Canceled` is returned. With `new_session` the
+    /// call kills the child's group. With `new_session` false the call
+    /// signals only the child. The poll loop checks the flag, and so
+    /// does the wait after the child closes its pipes.
     cancel: ?*const std.atomic.Value(bool) = null,
     /// Set to the child's process group id while it runs, 0 otherwise, so a
     /// signal handler can kill it with `killGroup` or `stopGroup`. It is set
@@ -193,9 +195,27 @@ fn candidatePath(gpa: Allocator, dir_raw: []const u8, name: []const u8, opts: Wh
 fn toAbsoluteAt(gpa: Allocator, cwd_dir: fsx.fd_t, candidate: []const u8, dir_raw: []const u8, opts: WhichOptions) Allocator.Error!?[]u8 {
     if (candidate[0] == '/') return try gpa.dupe(u8, candidate);
     const base_dir = if (dir_raw.len == 0 and opts.empty_path == .search_cwd) "." else dir_raw;
+    // An empty PATH entry that is not the working directory has no name
+    // to join.
+    if (base_dir.len == 0) return null;
     var rb: [sys.path_max]u8 = undefined;
-    const dir_abs = fsx.realpath(cwd_dir, base_dir, &rb) catch return null;
-    return try std.fs.path.join(gpa, &.{ dir_abs, std.fs.path.basename(candidate) });
+    // `realpath` of the entry would follow a symlink and drop it. Join
+    // this directory with the entry. Normalize lexically when that still
+    // names the file that was checked. A `..` that crosses a symlink stays,
+    // so the absolute path is that file and the symlink remains.
+    const dir_abs = fsx.realpath(cwd_dir, ".", &rb) catch return null;
+    const joined = try std.fs.path.join(gpa, &.{ dir_abs, base_dir, std.fs.path.basename(candidate) });
+    defer gpa.free(joined);
+    const lexical = try fsx.normPath(gpa, joined);
+    if (sameCheckedFile(cwd_dir, candidate, lexical)) return lexical;
+    gpa.free(lexical);
+    return try gpa.dupe(u8, joined);
+}
+
+fn sameCheckedFile(cwd_dir: fsx.fd_t, checked: []const u8, lexical: []const u8) bool {
+    const a = fsx.statAt(cwd_dir, checked, true) catch return false;
+    const b = fsx.statAt(cwd_dir, lexical, true) catch return false;
+    return a.dev == b.dev and a.ino == b.ino;
 }
 
 fn whichWithOptions(gpa: Allocator, cwd_dir: fsx.fd_t, name: []const u8, path_env: ?[]const u8, opts: WhichOptions) Allocator.Error!?[]u8 {
@@ -283,7 +303,12 @@ pub fn resolveExecutable(gpa: Allocator, name: []const u8, path_env: ?[]const u8
     const abs = if (std.fs.path.isAbsolute(name))
         try gpa.dupe(u8, name)
     else
-        try fsx.absPath(gpa, name);
+        fsx.absPath(gpa, name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // `else => null` also swallows `ERANGE` and any other `getcwd`
+            // failure, not only a removed working directory.
+            else => return null,
+        };
     if (!isExecutableFile(abs)) {
         gpa.free(abs);
         return null;
@@ -359,8 +384,9 @@ fn decode(status: u32) Term {
 
 /// Wait up to `ms` (null: no limit) for the child to exit, leaving it
 /// unreaped (a zombie still holds its process group id, so the group cannot
-/// be reused while it is signalled). True once it has exited.
-fn exitedWithin(pid: linux.pid_t, ms: ?i64) bool {
+/// be reused while it is signalled). True once it has exited. False when
+/// `ms` elapses, or when `cancel` is set and the child is still running.
+fn exitedWithin(pid: linux.pid_t, ms: ?i64, cancel: ?*const std.atomic.Value(bool)) bool {
     const until: ?i64 = if (ms) |m| nowMs() + m else null;
     while (true) {
         var info = std.mem.zeroes(linux.siginfo_t);
@@ -370,6 +396,7 @@ fn exitedWithin(pid: linux.pid_t, ms: ?i64) bool {
             .INTR => continue,
             else => return true,
         }
+        if (cancel) |c| if (c.load(.seq_cst)) return false;
         if (until) |u| if (nowMs() >= u) return false;
         var ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
         _ = linux.nanosleep(&ts, null);
@@ -384,9 +411,6 @@ fn reap(pid: linux.pid_t) sys.Error!Term {
     return decode(@bitCast(status));
 }
 
-/// True while a live (not zombie) process is in process group `pgid`. A
-/// /proc read that fails mid-scan answers false, so a wait on this is best
-/// effort.
 /// Test double for `getdents64` inside `groupAlive`. Null calls the kernel.
 /// A test returns `EINTR` once and then the real scan, so the retry is not
 /// a signal delivered to this process.
@@ -397,6 +421,9 @@ fn scanGetdents(fd: linux.fd_t, buf: [*]u8, len: usize) usize {
     return linux.getdents64(fd, buf, @intCast(len));
 }
 
+/// True while a live (not zombie) process is in process group `pgid`. A
+/// /proc read that fails mid-scan answers false, so a wait on this is best
+/// effort. A malformed directory record answers false.
 pub fn groupAlive(pgid: linux.pid_t) bool {
     const dir = sys.openat(linux.AT.FDCWD, "/proc", .{ .DIRECTORY = true }, 0) catch return false;
     defer sys.close(dir);
@@ -409,9 +436,9 @@ pub fn groupAlive(pgid: linux.pid_t) bool {
         if (linux.errno(n) != .SUCCESS or n == 0) return false;
         var pos: usize = 0;
         while (pos < n) {
-            const d: *align(1) const linux.dirent64 = @ptrCast(dents[pos..].ptr);
-            const name = std.mem.span(@as([*:0]const u8, @ptrCast(dents[pos + @offsetOf(linux.dirent64, "name") ..].ptr)));
-            pos += d.reclen;
+            const rec = fsx.direntAt(&dents, pos, n) catch return false;
+            pos = rec.next;
+            const name = rec.name;
             if (name.len == 0 or !std.ascii.isDigit(name[0])) continue;
             var path_buf: [64]u8 = undefined;
             const path = std.mem.print(&path_buf, "/proc/{s}/stat", .{name}) catch continue;
@@ -578,12 +605,8 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
     // Writing stdin to a child that stopped reading raises SIGPIPE, which
     // would end this process; with it ignored the write fails with EPIPE,
     // as in Python, which ignores SIGPIPE at startup. Restored on return.
-    var old_pipe: linux.Sigaction = undefined;
-    const ignore: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.IGN }, .mask = linux.sigemptyset(), .flags = 0 };
-    const pipe_ignored = fds[0] >= 0 and linux.errno(linux.sigaction(.PIPE, &ignore, &old_pipe)) == .SUCCESS;
-    defer if (pipe_ignored) {
-        _ = linux.sigaction(.PIPE, &old_pipe, null);
-    };
+    const pipe_signal: ?sys.PipeSignal = if (fds[0] >= 0) sys.ignorePipeSignal() else null;
+    defer if (pipe_signal) |saved| saved.restore();
     if (exec_p) |p| {
         sys.close(p.w);
         var e: u32 = 0;
@@ -617,7 +640,7 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
             failure = error.Canceled;
             break;
         };
-        if (opts.end_with_leader and opts.new_session and exitedWithin(pid, 0)) {
+        if (opts.end_with_leader and opts.new_session and exitedWithin(pid, 0, null)) {
             // The child is gone: stop its group, keep what is already in
             // the pipes, and close them under any writer that left it.
             killGroup(pid, .KILL);
@@ -704,14 +727,17 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
 
     if (failure == null) {
         const left: ?i64 = if (deadline) |d| @max(d - nowMs(), 0) else null;
-        if (!exitedWithin(pid, left)) failure = error.TimedOut;
+        if (!exitedWithin(pid, left, opts.cancel)) {
+            const canceled = if (opts.cancel) |c| c.load(.seq_cst) else false;
+            failure = if (canceled) error.Canceled else error.TimedOut;
+        }
     }
     if (failure) |err| {
         if (err == error.Canceled) {
             kill(pid, opts.new_session, .KILL);
         } else {
             kill(pid, opts.new_session, .TERM);
-            if (!exitedWithin(pid, opts.grace_ms)) kill(pid, opts.new_session, .KILL);
+            if (!exitedWithin(pid, opts.grace_ms, null)) kill(pid, opts.new_session, .KILL);
         }
         if (opts.new_session) killGroup(pid, .KILL);
         if (opts.new_session and opts.wait_for_group) waitGroupGone(pid);
@@ -767,6 +793,28 @@ test "a set cancel flag kills the child" {
     try std.testing.expectError(error.Canceled, run(gpa, "/bin/sh", &.{ "sh", "-c", "sleep 30" }, no_env, .{ .cancel = &flag }));
 }
 
+test "cancel is honored after the child closes its pipes" {
+    const gpa = std.testing.allocator;
+    var flag = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn go(flag_p: *std.atomic.Value(bool)) void {
+            var ts: linux.timespec = .{ .sec = 0, .nsec = 300 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+            flag_p.store(true, .seq_cst);
+        }
+    }.go, .{&flag});
+    const start = nowMs();
+    const result = run(gpa, "/bin/sh", &.{ "sh", "-c", "exec >/dev/null; sleep 30" }, no_env, .{
+        .timeout_ms = 4000,
+        .grace_ms = 200,
+        .cancel = &flag,
+    });
+    const elapsed = nowMs() - start;
+    thread.join();
+    try std.testing.expectError(error.Canceled, result);
+    try std.testing.expect(elapsed < 2000);
+}
+
 const GroupScan = struct {
     var calls: usize = 0;
 
@@ -784,6 +832,128 @@ test "groupAlive stays true for a live group while signals arrive" {
     const pgid: linux.pid_t = @intCast(linux.getpgid(0));
     try std.testing.expect(groupAlive(pgid));
     try std.testing.expect(GroupScan.calls >= 2);
+}
+
+const Crafted = struct {
+    var bytes: [256]u8 align(8) = undefined;
+    var n: usize = 0;
+    var calls: usize = 0;
+
+    fn getdents(fd: linux.fd_t, buf: [*]u8, len: usize) usize {
+        _ = fd;
+        calls += 1;
+        if (calls > 1) return 0;
+        std.debug.assert(n <= len);
+        @memcpy(buf[0..n], bytes[0..n]);
+        return n;
+    }
+};
+
+fn ownPid(buf: []u8) []const u8 {
+    return std.mem.print(buf, "{d}", .{linux.getpid()}) catch unreachable;
+}
+
+fn fillRecord(pid: []const u8, reclen: usize, filled: usize, nul_after_name: bool) void {
+    const name_at = @offsetOf(linux.dirent64, "name");
+    @memset(&Crafted.bytes, 0xff);
+    const ent: *align(1) linux.dirent64 = @ptrCast(Crafted.bytes[0..].ptr);
+    ent.ino = 1;
+    ent.off = 0;
+    ent.reclen = @intCast(reclen);
+    ent.type = linux.DT.DIR;
+    @memcpy(Crafted.bytes[name_at..][0..pid.len], pid);
+    if (nul_after_name) Crafted.bytes[name_at + pid.len] = 0;
+    Crafted.n = filled;
+}
+
+fn expectGroup(alive: bool) !void {
+    Crafted.calls = 0;
+    test_getdents = Crafted.getdents;
+    defer test_getdents = null;
+    const got = groupAlive(@intCast(linux.getpgid(0)));
+    try std.testing.expectEqual(alive, got);
+    try std.testing.expectEqual(@as(usize, 1), Crafted.calls);
+}
+
+test "groupAlive returns true for a valid record of this process" {
+    var pid_buf: [16]u8 = undefined;
+    const pid = ownPid(&pid_buf);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var raw: usize = name_at + pid.len + 1;
+    const reclen = @as(*volatile usize, &raw).*;
+    fillRecord(pid, reclen, reclen, true);
+    try expectGroup(true);
+}
+
+test "groupAlive returns false when a record length is zero" {
+    var pid_buf: [16]u8 = undefined;
+    const pid = ownPid(&pid_buf);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var raw: usize = 0;
+    const reclen = @as(*volatile usize, &raw).*;
+    var filled_raw: usize = name_at + pid.len + 1;
+    const filled = @as(*volatile usize, &filled_raw).*;
+    fillRecord(pid, reclen, filled, true);
+    try expectGroup(false);
+}
+
+test "groupAlive returns false when a record has no byte past the header" {
+    var pid_buf: [16]u8 = undefined;
+    const pid = ownPid(&pid_buf);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var raw: usize = name_at;
+    const reclen = @as(*volatile usize, &raw).*;
+    var filled_raw: usize = name_at + pid.len + 1;
+    const filled = @as(*volatile usize, &filled_raw).*;
+    try std.testing.expect(reclen == name_at);
+    try std.testing.expect(filled > reclen);
+    fillRecord(pid, reclen, filled, true);
+    try expectGroup(false);
+}
+
+test "groupAlive returns false when a record is one byte short of the name field" {
+    var pid_buf: [16]u8 = undefined;
+    const pid = ownPid(&pid_buf);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var short: usize = name_at - 1;
+    const reclen = @as(*volatile usize, &short).*;
+    var base: usize = name_at + pid.len + 1;
+    const filled = @as(*volatile usize, &base).*;
+    try std.testing.expect(reclen + 1 == name_at);
+    try std.testing.expect(filled > name_at);
+    try std.testing.expect(reclen < filled);
+    fillRecord(pid, reclen, filled, true);
+    try expectGroup(false);
+}
+
+test "groupAlive returns false when a record length runs past the filled bytes" {
+    var pid_buf: [16]u8 = undefined;
+    const pid = ownPid(&pid_buf);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var base: usize = name_at + pid.len + 1;
+    const filled = @as(*volatile usize, &base).*;
+    var extra: usize = 8;
+    const bump = @as(*volatile usize, &extra).*;
+    const claimed = filled + bump;
+    try std.testing.expect(claimed == filled + 8);
+    try std.testing.expect(claimed <= Crafted.bytes.len);
+    fillRecord(pid, claimed, filled, true);
+    try expectGroup(false);
+}
+
+test "groupAlive returns false when a record has no NUL inside it" {
+    var pid_buf: [16]u8 = undefined;
+    const pid = ownPid(&pid_buf);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var raw: usize = name_at + pid.len;
+    const reclen = @as(*volatile usize, &raw).*;
+    var extra: usize = 1;
+    const filled = reclen + @as(*volatile usize, &extra).*;
+    fillRecord(pid, reclen, filled, false);
+    Crafted.bytes[reclen] = 0;
+    try std.testing.expect(std.mem.findScalar(u8, Crafted.bytes[name_at..reclen], 0) == null);
+    try std.testing.expect(filled == reclen + 1);
+    try expectGroup(false);
 }
 
 test "run refuses a relative program" {
@@ -1041,6 +1211,88 @@ test "whichShutil covers an empty PATH, an empty entry, and slash paths" {
             },
         }
     }
+}
+
+test "which keeps a symlink in a relative PATH entry" {
+    const gpa = std.testing.allocator;
+    const fixture = try makeExecFixture(gpa, "which-link");
+    defer fixture.deinit(gpa);
+    var zb: [sys.path_max:0]u8 = undefined;
+    const real = try std.fmt.allocPrint(gpa, "{s}/real", .{fixture.base});
+    defer gpa.free(real);
+    _ = try sys.call(linux.mkdirat, .{ fsx.cwd, (try sys.z(&zb, real)).ptr, @as(linux.mode_t, 0o755) });
+    const tool = try std.fmt.allocPrint(gpa, "{s}/tool.sh", .{real});
+    defer gpa.free(tool);
+    const tool_fd = try sys.openat(fsx.cwd, tool, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o755);
+    try sys.writeAll(tool_fd, "#!/bin/sh\nexit 0\n");
+    sys.close(tool_fd);
+    const link = try std.fmt.allocPrint(gpa, "{s}/link", .{fixture.base});
+    defer gpa.free(link);
+    var target: [sys.path_max:0]u8 = undefined;
+    _ = try sys.call(linux.symlinkat, .{ (try sys.z(&target, real)).ptr, fsx.cwd, (try sys.z(&zb, link)).ptr });
+
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const here = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const prefix = here.len + 1;
+    try std.testing.expect(std.mem.startsWith(u8, link, here));
+    try std.testing.expectEqual(@as(u8, '/'), link[here.len]);
+    const rel_real = real[prefix..];
+    const plain = (try which(gpa, "tool.sh", rel_real)).?;
+    defer gpa.free(plain);
+    try std.testing.expectEqualStrings(tool, plain);
+
+    const rel = link[prefix..];
+    const found = (try which(gpa, "tool.sh", rel)).?;
+    defer gpa.free(found);
+    const want = try std.fmt.allocPrint(gpa, "{s}/tool.sh", .{link});
+    defer gpa.free(want);
+    try std.testing.expectEqualStrings(want, found);
+}
+
+test "which names the file checked when .. crosses a symlink" {
+    const gpa = std.testing.allocator;
+    const fixture = try makeExecFixture(gpa, "which-dotdot");
+    defer fixture.deinit(gpa);
+    var zb: [sys.path_max:0]u8 = undefined;
+    const far = try std.fmt.allocPrint(gpa, "{s}/far", .{fixture.base});
+    defer gpa.free(far);
+    _ = try sys.call(linux.mkdirat, .{ fsx.cwd, (try sys.z(&zb, far)).ptr, @as(linux.mode_t, 0o755) });
+    const nested = try std.fmt.allocPrint(gpa, "{s}/nested", .{far});
+    defer gpa.free(nested);
+    _ = try sys.call(linux.mkdirat, .{ fsx.cwd, (try sys.z(&zb, nested)).ptr, @as(linux.mode_t, 0o755) });
+    const tool = try std.fmt.allocPrint(gpa, "{s}/tool.sh", .{far});
+    defer gpa.free(tool);
+    const tool_fd = try sys.openat(fsx.cwd, tool, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o755);
+    try sys.writeAll(tool_fd, "#!/bin/sh\nexit 0\n");
+    sys.close(tool_fd);
+    const farlink = try std.fmt.allocPrint(gpa, "{s}/farlink", .{fixture.base});
+    defer gpa.free(farlink);
+    var target: [sys.path_max:0]u8 = undefined;
+    _ = try sys.call(linux.symlinkat, .{ (try sys.z(&target, "far/nested")).ptr, fsx.cwd, (try sys.z(&zb, farlink)).ptr });
+
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const here = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const prefix = here.len + 1;
+    const rel_base = fixture.base[prefix..];
+
+    const through = try std.fmt.allocPrint(gpa, "{s}/farlink/..", .{rel_base});
+    defer gpa.free(through);
+    const found = (try which(gpa, "tool.sh", through)).?;
+    defer gpa.free(found);
+    const want = try std.fmt.allocPrint(gpa, "{s}/farlink/../tool.sh", .{fixture.base});
+    defer gpa.free(want);
+    try std.testing.expectEqualStrings(want, found);
+    const found_st = try fsx.statAt(fsx.cwd, found, true);
+    const tool_st = try fsx.statAt(fsx.cwd, tool, true);
+    try std.testing.expectEqual(tool_st.dev, found_st.dev);
+    try std.testing.expectEqual(tool_st.ino, found_st.ino);
+    try std.testing.expect(!std.mem.eql(u8, found, fixture.exe_path));
+
+    const inside = try std.fmt.allocPrint(gpa, "{s}/far/nested/..", .{rel_base});
+    defer gpa.free(inside);
+    const collapsed = (try which(gpa, "tool.sh", inside)).?;
+    defer gpa.free(collapsed);
+    try std.testing.expectEqualStrings(tool, collapsed);
 }
 
 test "which, groupAlive, and run cover error and boundary paths" {

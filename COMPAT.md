@@ -2,6 +2,10 @@
 
 | zig-common | Zig | tools built on it |
 |---|---|---|
+| 0.16.0 | 0.17.1 | eb-local, eb-keep-logs and eessi-arch-guard on their next releases (`atomicWriteAtWhy` reports a failed `atomicWriteAt` step with the OSError text Python prints; `fsx.DirIter` returns `error.Unexpected` for a malformed directory record); eb-keep-logs builds against it in CI |
+| 0.15.0 | 0.17.1 | eb-local, eb-keep-logs and eessi-arch-guard on their next releases (`fsx.Stat.atime`, `fsx.Stat.mtime` and `fsx.Stat.ctime` are `fsx.Timestamp`, `i64` seconds and nanoseconds; `anchor` opens a directory tree from one root descriptor); eb-keep-logs builds against it in CI |
+| 0.14.1 | 0.17.1 | eb-local, eb-keep-logs and eessi-arch-guard on their next releases (`fsx.absPath` joins a relative path onto `/` with one slash; `json.toPy` keeps a duplicate key at its first index; `state.writePrivate` keeps a name near 255 bytes; directory rewind compiles on 32-bit Linux); eb-keep-logs builds against it in CI |
+| 0.14.0 | 0.17.1 | eb-local, eb-keep-logs and eessi-arch-guard on their next releases (`fsx.absPath` returns `Error` as well as `Allocator.Error`; a removed working directory is `error.NotFound`); eb-keep-logs builds against it in CI |
 | 0.13.0 | 0.17.1 | eb-local 3.5.0; eb-keep-logs and eessi-arch-guard on their next releases (`syslog` without the functions that take no `Identity`; `emitFor` and `send` are unchanged); eb-keep-logs builds against it in CI |
 | 0.12.0 | 0.17.1 | eb-keep-logs (`syslog.emitFor` with its own `Identity`) and eessi-arch-guard (`syslog.send`, the transport under its own formatting) on their next releases; eb-keep-logs builds against it in CI |
 | 0.11.0 | 0.17.1 | eb-keep-logs and eessi-arch-guard on their next releases (`syslog`: the RFC 5424 and journald emitter each carried a copy of); eb-keep-logs builds against it in CI |

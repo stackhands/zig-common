@@ -28,6 +28,17 @@ pub const S = struct {
     pub const IFLNK: u32 = 0o120000;
 };
 
+/// Seconds and nanoseconds since 1970-01-01T00:00:00Z, as statx(2)
+/// reports them. Copying a statx time into `linux.timespec` traps where
+/// `timespec.sec` is narrower than 64 bits and the seconds do not fit
+/// in that field, which a file dated 2040 does.
+pub const Timestamp = struct {
+    /// Seconds before or after the epoch.
+    sec: i64,
+    /// Nanoseconds past `sec`, in 0..999999999 for a time the kernel stored.
+    nsec: i64,
+};
+
 /// What `fstat` and `statAt` return: the statx(2) fields these tools use.
 pub const Stat = struct {
     /// The file type bits (`S`) and the permission bits (`perm`).
@@ -37,9 +48,9 @@ pub const Stat = struct {
     nlink: u32,
     /// Bytes.
     size: u64,
-    atime: linux.timespec,
-    mtime: linux.timespec,
-    ctime: linux.timespec = .{ .sec = 0, .nsec = 0 },
+    atime: Timestamp,
+    mtime: Timestamp,
+    ctime: Timestamp = .{ .sec = 0, .nsec = 0 },
     /// The device the file is on: the major number in the high 32 bits, the
     /// minor number in the low 32.
     dev: u64 = 0,
@@ -84,9 +95,9 @@ fn fromStatx(x: linux.Statx) Stat {
         .gid = x.gid,
         .nlink = x.nlink,
         .size = x.size,
-        .atime = .{ .sec = @intCast(x.atime.sec), .nsec = @intCast(x.atime.nsec) },
-        .mtime = .{ .sec = @intCast(x.mtime.sec), .nsec = @intCast(x.mtime.nsec) },
-        .ctime = .{ .sec = @intCast(x.ctime.sec), .nsec = @intCast(x.ctime.nsec) },
+        .atime = .{ .sec = x.atime.sec, .nsec = x.atime.nsec },
+        .mtime = .{ .sec = x.mtime.sec, .nsec = x.mtime.nsec },
+        .ctime = .{ .sec = x.ctime.sec, .nsec = x.ctime.nsec },
         .dev = (@as(u64, x.dev_major) << 32) | x.dev_minor,
         .ino = x.ino,
     };
@@ -107,6 +118,92 @@ pub fn statAt(dir: fd_t, path: []const u8, follow: bool) Error!Stat {
     const flags: u32 = if (follow) 0 else linux.AT.SYMLINK_NOFOLLOW;
     _ = try sys.call(linux.statx, .{ dir, (try sys.z(&buf, path)).ptr, flags, statx_mask, &x });
     return fromStatx(x);
+}
+
+/// Set the access time `times[0]` and the modification time `times[1]`.
+/// A null `path` sets the times of `dir` itself. The call uses
+/// `utimensat_time64` with `kernel_timespec` when `linux.SYS` has that
+/// field, and `utimensat` otherwise. x32 has no `utimensat_time64`
+/// field and calls `utimensat`, as a 64-bit target does. Where
+/// `linux.timespec` stores seconds in a 32-bit `isize`, a time past 2038 does
+/// not fit in that struct. Seconds and nanoseconds are stored as given.
+pub fn utimensAt(dir: fd_t, path: ?[*:0]const u8, times: *const [2]Timestamp) Error!void {
+    const wide = [2]linux.kernel_timespec{
+        .{ .sec = times[0].sec, .nsec = times[0].nsec },
+        .{ .sec = times[1].sec, .nsec = times[1].nsec },
+    };
+    const path_ptr: usize = if (path) |p| @intFromPtr(p) else 0;
+    const Raw = struct {
+        fn call(dir_: fd_t, path_: usize, times_: *const [2]linux.kernel_timespec) usize {
+            // Prefer the time64 syscall wherever the target has one.
+            // x32 and a 64-bit target have only `utimensat`, and
+            // `kernel_timespec` matches `timespec` there.
+            const number: linux.SYS = if (@hasField(linux.SYS, "utimensat_time64"))
+                .utimensat_time64
+            else
+                .utimensat;
+            return linux.syscall4(number, @as(u32, @bitCast(dir_)), path_, @intFromPtr(times_), @as(u32, 0));
+        }
+    };
+    _ = try sys.call(Raw.call, .{ dir, path_ptr, &wide });
+}
+
+/// 2040-01-01T00:00:00Z. Past 2038-01-19, so it does not fit in 32-bit `isize`.
+const mtime_2040: i64 = 2208988800;
+/// One second before the signed 32-bit minimum. Pre-1970, and `@intCast` into `isize` aborts on a 32-bit target.
+const pre_1970: i64 = -2147483649;
+const nsec_exact: i64 = 999999999;
+
+test "fstat and statAt keep atime, mtime and ctime" {
+    // Each second is outside i32, and the nanoseconds are not zero. A
+    // leftover cast of any one field aborts on a 32-bit target. ctime cannot
+    // be chosen with utimensat, and ext4 will not store this pre-1970 second,
+    // so this part calls fromStatx directly.
+    try std.testing.expect(pre_1970 < std.math.minInt(i32));
+    try std.testing.expect(pre_1970 - 1 < std.math.minInt(i32));
+    try std.testing.expect(mtime_2040 > std.math.maxInt(i32));
+    var raw: linux.Statx = std.mem.zeroes(linux.Statx);
+    raw.atime = .{ .sec = pre_1970, .nsec = @intCast(nsec_exact), .__pad1 = 0 };
+    raw.mtime = .{ .sec = mtime_2040, .nsec = @intCast(nsec_exact), .__pad1 = 0 };
+    raw.ctime = .{ .sec = pre_1970 - 1, .nsec = @intCast(nsec_exact), .__pad1 = 0 };
+    const converted = fromStatx(raw);
+    try std.testing.expectEqual(pre_1970, converted.atime.sec);
+    try std.testing.expectEqual(nsec_exact, converted.atime.nsec);
+    try std.testing.expectEqual(mtime_2040, converted.mtime.sec);
+    try std.testing.expectEqual(nsec_exact, converted.mtime.nsec);
+    try std.testing.expectEqual(pre_1970 - 1, converted.ctime.sec);
+    try std.testing.expectEqual(nsec_exact, converted.ctime.nsec);
+
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "stat-2040");
+    defer scratch.deinit();
+    const fd = try sys.openat(scratch.fd, "dated", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    defer sys.close(fd);
+    try sys.writeAll(fd, "x");
+    // -1600000000 is pre-1970 and inside the range ext4 stores. 2040 is not
+    // inside 32-bit isize. Both nanosecond fields are nonzero.
+    const times = [2]Timestamp{
+        .{ .sec = -1_600_000_000, .nsec = nsec_exact },
+        .{ .sec = mtime_2040, .nsec = nsec_exact },
+    };
+    const name: [*:0]const u8 = "dated";
+    try utimensAt(scratch.fd, name, &times);
+    const by_fd = try fstat(fd);
+    const by_path = try statAt(scratch.fd, "dated", false);
+    try std.testing.expectEqual(times[0].sec, by_fd.atime.sec);
+    try std.testing.expectEqual(times[0].nsec, by_fd.atime.nsec);
+    try std.testing.expectEqual(times[0].sec, by_path.atime.sec);
+    try std.testing.expectEqual(times[0].nsec, by_path.atime.nsec);
+    try std.testing.expectEqual(times[1].sec, by_fd.mtime.sec);
+    try std.testing.expectEqual(times[1].nsec, by_fd.mtime.nsec);
+    try std.testing.expectEqual(times[1].sec, by_path.mtime.sec);
+    try std.testing.expectEqual(times[1].nsec, by_path.mtime.nsec);
+    var kernel: linux.Statx = undefined;
+    _ = try sys.call(linux.statx, .{ fd, "", linux.AT.EMPTY_PATH, statx_mask, &kernel });
+    try std.testing.expectEqual(kernel.ctime.sec, by_fd.ctime.sec);
+    try std.testing.expectEqual(@as(i64, kernel.ctime.nsec), by_fd.ctime.nsec);
+    try std.testing.expectEqual(by_fd.ctime.sec, by_path.ctime.sec);
+    try std.testing.expectEqual(by_fd.ctime.nsec, by_path.ctime.nsec);
 }
 
 /// The absolute path the kernel holds for an open descriptor.
@@ -169,14 +266,27 @@ pub fn normPath(gpa: Allocator, path: []const u8) Allocator.Error![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
+/// Join `head` and a relative `tail` as `posixpath.join` does. An empty
+/// `head`, or one that already ends in `/`, gains no extra slash, so a
+/// working directory of `/` stays a single slash.
+fn joinRelative(gpa: Allocator, head: []const u8, tail: []const u8) Allocator.Error![]u8 {
+    if (head.len == 0 or head[head.len - 1] == '/') {
+        return std.mem.concat(gpa, u8, &.{ head, tail });
+    }
+    return std.mem.concat(gpa, u8, &.{ head, "/", tail });
+}
+
 /// Return a normalized absolute path like Python's `os.path.abspath`,
 /// joining relative paths to the current working directory without
-/// following symbolic links. The caller owns the returned slice.
-pub fn absPath(gpa: Allocator, path: []const u8) Allocator.Error![]u8 {
+/// following symbolic links. The join adds `/` only when that directory
+/// does not already end in one. The caller owns the returned slice. A
+/// relative path is `error.NotFound` when that directory has been
+/// removed, as `os.getcwd` reports.
+pub fn absPath(gpa: Allocator, path: []const u8) (Error || Allocator.Error)![]u8 {
     if (std.mem.startsWith(u8, path, "/")) return normPath(gpa, path);
     var buf: [sys.path_max]u8 = undefined;
-    const cwd_path = realpath(cwd, ".", &buf) catch return normPath(gpa, path);
-    const joined = try std.mem.concat(gpa, u8, &.{ cwd_path, "/", path });
+    const cwd_path = try getcwd(&buf);
+    const joined = try joinRelative(gpa, cwd_path, path);
     defer gpa.free(joined);
     return normPath(gpa, joined);
 }
@@ -210,6 +320,66 @@ test "normPath and absPath match posixpath.normpath and os.path.abspath" {
     const expected = try std.mem.concat(gpa, u8, &.{ here, "/sub/file" });
     defer gpa.free(expected);
     try std.testing.expectEqualStrings(expected, abs_rel);
+}
+
+test "absPath reports a removed working directory" {
+    const gpa = std.testing.allocator;
+    var here_buf: [sys.path_max]u8 = undefined;
+    const here = try realpath(cwd, ".", &here_buf);
+    var hz: [sys.path_max:0]u8 = undefined;
+    const here_z = try sys.z(&hz, here);
+    var gb: [sys.path_max]u8 = undefined;
+    const gone = try std.fmt.bufPrint(&gb, "{s}/.zig-cache/zig-common-abspath-gone-{d}", .{ here, linux.getpid() });
+    var gz: [sys.path_max:0]u8 = undefined;
+    const gone_z = try sys.z(&gz, gone);
+    try std.testing.expectEqual(@as(usize, 0), linux.mkdirat(cwd, gone_z.ptr, 0o700));
+    try std.testing.expectEqual(@as(usize, 0), linux.chdir(gone_z.ptr));
+    defer _ = linux.chdir(here_z.ptr);
+    try sys.unlinkat(cwd, gone, linux.AT.REMOVEDIR);
+
+    // os.path.abspath raises ENOENT from getcwd. A relative path with a
+    // "." segment still needs that directory.
+    try std.testing.expectError(error.NotFound, absPath(gpa, "sub/./file"));
+    try std.testing.expectEqual(linux.E.NOENT, sys.last_errno);
+
+    const abs = try absPath(gpa, "/tmp/./x/../y");
+    defer gpa.free(abs);
+    try std.testing.expectEqualStrings("/tmp/y", abs);
+}
+
+test "absPath joins a root working directory with one slash" {
+    const gpa = std.testing.allocator;
+    var here_buf: [sys.path_max]u8 = undefined;
+    const here = try realpath(cwd, ".", &here_buf);
+    var hz: [sys.path_max:0]u8 = undefined;
+    const here_z = try sys.z(&hz, here);
+    try std.testing.expectEqual(@as(usize, 0), linux.chdir("/"));
+    defer _ = linux.chdir(here_z.ptr);
+
+    // os.path.abspath("/") is "/". os.path.join("/", rel) does not insert
+    // a second slash, and normpath keeps a leading pair, so a join of
+    // "/" + "/" + rel would be "//...".
+    const cases = [_]struct { in: []const u8, want: []const u8 }{
+        .{ .in = "", .want = "/" },
+        .{ .in = ".", .want = "/" },
+        .{ .in = "..", .want = "/" },
+        .{ .in = "a/./b/../c", .want = "/a/c" },
+        .{ .in = "a/../../b", .want = "/b" },
+        .{ .in = "/tmp/./x/../y", .want = "/tmp/y" },
+    };
+    for (cases) |tc| {
+        const got = try absPath(gpa, tc.in);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(tc.want, got);
+    }
+
+    // A relative temporary-directory candidate is normalized the same way.
+    var env: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer env.deinit(gpa);
+    try env.put(gpa, "TMPDIR", "tmp");
+    var td: TempDir = .{};
+    defer td.deinit(gpa);
+    try std.testing.expectEqualStrings("/tmp", try td.get(gpa, env));
 }
 
 /// Open an existing regular file for reading. `follow` decides whether a
@@ -524,7 +694,40 @@ fn sameNameParent(a_dir: fd_t, a_name: []const u8, b_dir: fd_t, b_name: []const 
     return a_dir == b_dir and std.mem.eql(u8, a, b);
 }
 
-fn tmpName(base: []const u8, out: *[sys.path_max]u8) Error![]const u8 {
+/// The longest one path component may be on the filesystems these tools
+/// use. ext4, xfs, btrfs and tmpfs all share this limit.
+const name_component_max = 255;
+
+/// A process id and six random bytes, formatted `{pid}.{hex}` for
+/// `tempBeside`. The caller frees the result.
+pub fn tempTag(gpa: Allocator) (Allocator.Error || Error)![]u8 {
+    var rnd: [6]u8 = undefined;
+    _ = try sys.call(linux.getrandom, .{ &rnd, rnd.len, 0 });
+    return gpa.print("{d}.{x}", .{ linux.getpid(), rnd });
+}
+
+/// A temporary path in the same directory as `name`. `tag` is a pid and
+/// a random suffix, already formatted. The result is
+/// `{parent}/.{base}.{tag}.tmp` when that component fits in
+/// `name_component_max` bytes, and `{parent}/.{tag}.tmp` when the base
+/// would push it over. The suffix alone keeps two temporary files in one
+/// directory from colliding, so a final name that fits is not failed by
+/// the temporary one. The caller frees the result.
+pub fn tempBeside(gpa: Allocator, name: []const u8, tag: []const u8) Allocator.Error![]u8 {
+    const parent = std.fs.path.dirname(name) orelse ".";
+    const base = std.fs.path.basename(name);
+    const component = std.fmt.count(".{s}.{s}.tmp", .{ base, tag });
+    if (component <= name_component_max) {
+        return gpa.print("{s}/.{s}.{s}.tmp", .{ parent, base, tag });
+    }
+    return gpa.print("{s}/.{s}.tmp", .{ parent, tag });
+}
+
+/// A temporary name beside `base`: `parent/.basename.pid.random.tmp`.
+/// `parent` is the directory of `base`, or `.` when `base` has none.
+/// The slice points into `out`. A name that does not fit is
+/// `error.NameTooLong`.
+pub fn tmpName(base: []const u8, out: *[sys.path_max]u8) Error![]const u8 {
     var rnd: [4]u8 = undefined;
     _ = try sys.call(linux.getrandom, .{ &rnd, rnd.len, 0 });
     const parent = std.fs.path.dirname(base) orelse ".";
@@ -538,7 +741,7 @@ fn tmpName(base: []const u8, out: *[sys.path_max]u8) Error![]const u8 {
 
 /// Sync the directory that receives `name`, which is the parent of `name`
 /// when it is nested and `dir` itself otherwise.
-fn fsyncNameParent(dir: fd_t, name: []const u8) Error!void {
+pub fn fsyncNameParent(dir: fd_t, name: []const u8) Error!void {
     const parent = std.fs.path.dirname(name) orelse ".";
     const parent_dir = try openDir(dir, parent, true);
     var open = true;
@@ -1186,7 +1389,7 @@ fn tempDirPath(gpa: Allocator, candidate: []const u8) (Error || Allocator.Error)
     if (candidate[0] == '/') return normPath(gpa, candidate);
     var buf: [sys.path_max]u8 = undefined;
     const here = try getcwd(&buf);
-    const joined = try std.mem.concat(gpa, u8, &.{ here, "/", candidate });
+    const joined = try joinRelative(gpa, here, candidate);
     defer gpa.free(joined);
     return normPath(gpa, joined);
 }
@@ -1389,6 +1592,71 @@ pub const Entry = struct {
     type: u8,
 };
 
+/// The offset `linux.lseek` would return. A 32-bit syscall register cannot
+/// hold `off_t`, so those targets use `linux.llseek` and take the offset
+/// from its result. Callers discard a failed status, or compare the offset,
+/// as they did with `linux.lseek`.
+fn lseek(fd: fd_t, offset: linux.off_t, whence: u32) u64 {
+    if (@sizeOf(linux.syscall_arg_t) < 8) {
+        var result: linux.off_t = undefined;
+        const rc = linux.llseek(fd, offset, &result, whence);
+        const e = linux.errno(rc);
+        // llseek's status is a u32. Zero-extending it makes linux.errno,
+        // which uses the width of its argument, report SUCCESS. Return the
+        // same -errno bits linux.lseek returns in a u64.
+        if (e != .SUCCESS) return @bitCast(@as(i64, -@as(isize, @backingInt(e))));
+        return @bitCast(result);
+    }
+    return linux.lseek(fd, offset, whence);
+}
+
+test "lseek reports BADF on a bad descriptor and INVAL on a bad whence" {
+    const bad = lseek(-1, 0, linux.SEEK.SET);
+    try std.testing.expectEqual(linux.E.BADF, linux.errno(bad));
+    const d = try openDir(cwd, "/", false);
+    defer sys.close(d);
+    const inv = lseek(d, 0, 99);
+    try std.testing.expectEqual(linux.E.INVAL, linux.errno(inv));
+}
+
+/// One getdents64 record inside a filled buffer.
+pub const Dirent = struct {
+    /// Bytes before the first NUL. The slice points into the buffer
+    /// passed to `direntAt`.
+    name: []const u8,
+    /// The record's type byte, as `DT`.
+    type: u8,
+    /// Index of the following record, `off + reclen`.
+    next: usize,
+};
+
+/// The record at `off` in the first `n` bytes of `buf`.
+/// The name runs from the name field to the first NUL and stays inside
+/// the record. A malformed record is `error.Unexpected`: `n` past the
+/// allocation, `off` past the filled bytes, a header that does not fit,
+/// a zero length, a length with no byte past the header, a length past
+/// the filled bytes, or a name with no NUL inside the record.
+pub fn direntAt(buf: []const u8, off: usize, n: usize) Error!Dirent {
+    const name_at = @offsetOf(linux.dirent64, "name");
+    if (n > buf.len) return error.Unexpected;
+    if (off > n) return error.Unexpected;
+    if (n - off < name_at) return error.Unexpected;
+    const ent: *align(1) const linux.dirent64 = @ptrCast(buf[off..].ptr);
+    const reclen: usize = ent.reclen;
+    if (reclen == 0) return error.Unexpected;
+    if (reclen > n - off) return error.Unexpected;
+    // `reclen < name_at + 1`. A zero length returned above, so this
+    // subtraction does not wrap.
+    if (reclen - 1 < name_at) return error.Unexpected;
+    const bytes = buf[off + name_at .. off + reclen];
+    const nul = std.mem.findScalar(u8, bytes, 0) orelse return error.Unexpected;
+    return .{
+        .name = bytes[0..nul],
+        .type = ent.type,
+        .next = off + reclen,
+    };
+}
+
 /// Directory entries, without "." and "..", in the order the file system
 /// returns them.
 pub const DirIter = struct {
@@ -1400,7 +1668,7 @@ pub const DirIter = struct {
     /// Iterate `fd` from its first entry, whatever an earlier iteration
     /// of the same descriptor left its offset at.
     pub fn init(gpa: Allocator, fd: fd_t) Allocator.Error!DirIter {
-        _ = linux.lseek(fd, 0, linux.SEEK.SET);
+        _ = lseek(fd, 0, linux.SEEK.SET);
         return .{ .fd = fd, .buf = try gpa.alignedAlloc(u8, .@"8", 32 * 1024) };
     }
 
@@ -1411,6 +1679,12 @@ pub const DirIter = struct {
     }
 
     /// The next entry, or null after the last one.
+    /// A malformed record is `error.Unexpected`. The kernel has already
+    /// advanced the directory offset. A null return on a bad record would
+    /// let the tree copy publish a partial tree. If a file or subdirectory
+    /// remained, `deleteTree` would return an error, not success.
+    /// `copyTreeContents` and `removeTree` call this with `try`, so the
+    /// tree copy and `deleteTree` return `error.Unexpected` instead.
     pub fn next(it: *DirIter) Error!?Entry {
         while (true) {
             if (it.pos >= it.end) {
@@ -1418,14 +1692,10 @@ pub const DirIter = struct {
                 it.pos = 0;
                 if (it.end == 0) return null;
             }
-            const d: *align(1) const linux.dirent64 = @ptrCast(it.buf[it.pos..].ptr);
-            const reclen = d.reclen;
-            const name_ptr: [*:0]const u8 = @ptrCast(it.buf[it.pos + @offsetOf(linux.dirent64, "name") ..].ptr);
-            const name = std.mem.span(name_ptr);
-            const typ = d.type;
-            it.pos += reclen;
-            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
-            return .{ .name = name, .type = typ };
+            const rec = try direntAt(it.buf, it.pos, it.end);
+            it.pos = rec.next;
+            if (std.mem.eql(u8, rec.name, ".") or std.mem.eql(u8, rec.name, "..")) continue;
+            return .{ .name = rec.name, .type = rec.type };
         }
     }
 };
@@ -1442,23 +1712,59 @@ pub fn entryType(dir: fd_t, e: Entry) Error!u8 {
     };
 }
 
-/// rm -rf of `dir/name`. Symbolic links are removed, never followed. Stops
-/// at the first error.
+/// rm -rf of `dir/name`. Symbolic links are removed, never followed. An
+/// empty directory is removed without opening it, so a mode that denies
+/// search does not leave it behind. On `error.AccessDenied`, the mode
+/// is set to `0o700` and the removal is tried once more, as
+/// `tempfile.TemporaryDirectory` does. Stops at the first error after
+/// that try.
 pub fn deleteTree(gpa: Allocator, dir: fd_t, name: []const u8) (Error || Allocator.Error)!void {
+    return removeTree(gpa, dir, name, false);
+}
+
+/// `retried` is set for the one repeat after a directory mode was widened.
+fn removeTree(gpa: Allocator, dir: fd_t, name: []const u8, retried: bool) (Error || Allocator.Error)!void {
     sys.unlinkat(dir, name, 0) catch |err| switch (err) {
         error.IsDir, error.AccessDenied => {
             const st = try statAt(dir, name, false);
             if (!st.isDir()) return err;
-            const fd = try openDir(dir, name, false);
+            // The parent's write and search permissions remove an empty
+            // directory. Opening it needs search on the directory itself.
+            if (sys.unlinkat(dir, name, linux.AT.REMOVEDIR)) |_| {
+                return;
+            } else |rmerr| switch (rmerr) {
+                error.NotEmpty, error.AccessDenied => {},
+                else => return rmerr,
+            }
+            const fd = openDir(dir, name, false) catch |oerr| switch (oerr) {
+                error.AccessDenied => {
+                    if (retried) return oerr;
+                    chmodOwned(dir, name);
+                    return removeTree(gpa, dir, name, true);
+                },
+                else => return oerr,
+            };
             {
                 defer sys.close(fd);
                 var it = try DirIter.init(gpa, fd);
                 defer it.deinit(gpa);
                 while (try it.next()) |e| {
                     if (try entryType(fd, e) == DT.DIR) {
-                        try deleteTree(gpa, fd, e.name);
+                        removeTree(gpa, fd, e.name, false) catch |cerr| switch (cerr) {
+                            error.AccessDenied => {
+                                try sys.fchmod(fd, 0o700);
+                                try removeTree(gpa, fd, e.name, false);
+                            },
+                            else => return cerr,
+                        };
                     } else {
-                        try sys.unlinkat(fd, e.name, 0);
+                        sys.unlinkat(fd, e.name, 0) catch |uerr| switch (uerr) {
+                            error.AccessDenied => {
+                                try sys.fchmod(fd, 0o700);
+                                try sys.unlinkat(fd, e.name, 0);
+                            },
+                            else => return uerr,
+                        };
                     }
                 }
             }
@@ -1466,6 +1772,93 @@ pub fn deleteTree(gpa: Allocator, dir: fd_t, name: []const u8) (Error || Allocat
         },
         else => return err,
     };
+}
+
+/// Set mode `0o700` on `dir/name` without following a symbolic link.
+/// A failure is ignored. The removal that needed the mode reports its
+/// own error if the directory is still unreachable.
+fn chmodOwned(dir: fd_t, name: []const u8) void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = sys.z(&zb, name) catch return;
+    const rc = linux.fchmodat2(dir, z.ptr, 0o700, linux.AT.SYMLINK_NOFOLLOW);
+    switch (linux.errno(rc)) {
+        .SUCCESS => return,
+        .NOSYS => {},
+        else => return,
+    }
+    const st = statAt(dir, name, false) catch return;
+    if (st.isLink()) return;
+    _ = linux.fchmodat(dir, z.ptr, 0o700);
+}
+
+/// Set the mode of the directory `dir/name` with `fchmodat`, which every
+/// kernel has. It follows a symbolic link, so pass only real directories.
+fn setDirMode(dir: fd_t, name: []const u8, mode: linux.mode_t) !void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = try sys.call(linux.fchmodat, .{ dir, (try sys.z(&zb, name)).ptr, mode });
+}
+
+test "deleteTree removes a temporary directory that denies search" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-delete-unsearchable");
+    defer scratch.deinit();
+    // A failed removal leaves the mode in place. Restore it so the scratch
+    // directory can still be removed.
+    defer {
+        setDirMode(scratch.fd, "locked", 0o700) catch {};
+        setDirMode(scratch.fd, "half", 0o700) catch {};
+        setDirMode(scratch.fd, "empty", 0o700) catch {};
+    }
+
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const here = try realpath(cwd, ".", &cwd_buf);
+    const outside = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/zig-common-delete-outside-{d}", .{ here, linux.getpid() });
+    defer gpa.free(outside);
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = try sys.call(linux.mkdirat, .{ cwd, (try sys.z(&zb, outside)).ptr, @as(linux.mode_t, 0o700) });
+    defer deleteTree(gpa, cwd, outside) catch {};
+    const secret = try std.fmt.allocPrint(gpa, "{s}/secret", .{outside});
+    defer gpa.free(secret);
+    const sfd = try sys.openat(cwd, secret, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(sfd, "keep\n");
+    sys.close(sfd);
+    _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zb, outside)).ptr, scratch.fd, "link" });
+
+    try mkdirAt(scratch.fd, "plain");
+    try mkdirAt(scratch.fd, "plain/sub");
+    try putBytes(scratch.fd, "plain/sub/f", "z\n");
+    try deleteTree(gpa, scratch.fd, "plain");
+    try std.testing.expectError(error.NotFound, statAt(scratch.fd, "plain", false));
+
+    // Mode 000 hides the file inside from a walk that has to open the
+    // directory. tempfile.TemporaryDirectory still removes that tree.
+    try mkdirAt(scratch.fd, "locked");
+    try putBytes(scratch.fd, "locked/file", "x\n");
+    try setDirMode(scratch.fd, "locked", 0);
+    try deleteTree(gpa, scratch.fd, "locked");
+    try std.testing.expectError(error.NotFound, statAt(scratch.fd, "locked", false));
+
+    // Mode 0500 can be opened. Removal of the file and the subdirectory
+    // inside is refused until the directory itself is writable.
+    try mkdirAt(scratch.fd, "half");
+    try mkdirAt(scratch.fd, "half/sub");
+    try putBytes(scratch.fd, "half/file", "y\n");
+    try setDirMode(scratch.fd, "half", 0o500);
+    try deleteTree(gpa, scratch.fd, "half");
+    try std.testing.expectError(error.NotFound, statAt(scratch.fd, "half", false));
+
+    try mkdirAt(scratch.fd, "empty");
+    try setDirMode(scratch.fd, "empty", 0);
+    try deleteTree(gpa, scratch.fd, "empty");
+    try std.testing.expectError(error.NotFound, statAt(scratch.fd, "empty", false));
+
+    try deleteTree(gpa, scratch.fd, "link");
+    try std.testing.expectError(error.NotFound, statAt(scratch.fd, "link", false));
+    const kept = try openRegular(cwd, secret, false);
+    defer sys.close(kept.fd);
+    const text = try readAll(gpa, kept.fd, 16);
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings("keep\n", text);
 }
 
 test "DirIter starts from the first entry on a reused descriptor" {
@@ -1715,7 +2108,7 @@ test "copyTo copies the whole source and leaves its offset" {
     const got = try readAll(gpa, dst.fd, 100);
     defer gpa.free(got);
     try std.testing.expectEqualStrings("header\nbody\n", got);
-    try std.testing.expectEqual(@as(u64, 7), linux.lseek(src.fd, 0, linux.SEEK.CUR));
+    try std.testing.expectEqual(@as(u64, 7), lseek(src.fd, 0, linux.SEEK.CUR));
 }
 
 test "openRegular reports IsDir for a directory" {
@@ -2336,7 +2729,7 @@ test "fsx publish close: copyTo publishes on EINTR" {
     PublishHook.arm(.INTR);
     const fd = try copyTo(opened.fd, opened.stat, scratch.fd, "dst");
     // The same offset the write left, so a later write appends.
-    try std.testing.expectEqual(@as(u64, 4), linux.lseek(fd, 0, linux.SEEK.CUR));
+    try std.testing.expectEqual(@as(u64, 4), lseek(fd, 0, linux.SEEK.CUR));
     sys.close(fd);
     // The file close, then the parent directory close. EINTR is not retried.
     try std.testing.expectEqual(@as(usize, 2), PublishHook.closes);
@@ -2649,4 +3042,334 @@ test "temp dir probe close: EINTR counts the directory usable" {
     try std.testing.expectEqual(@as(usize, 1), TempProbeHook.closes);
     try expectEmptyDir(gpa, scratch.fd);
     try std.testing.expectEqual(before, try test_support.fdCount(gpa));
+}
+
+fn putHeader(buf: []u8, at: usize, ino: u64, reclen: u16, kind: u8) void {
+    const ent: *align(1) linux.dirent64 = @ptrCast(buf[at..].ptr);
+    ent.ino = ino;
+    ent.off = 0;
+    ent.reclen = reclen;
+    ent.type = kind;
+}
+
+/// One valid getdents64 record. Returns the index of the next record.
+fn writeDirent(buf: []u8, at: usize, ino: u64, kind: u8, name: []const u8) usize {
+    const name_at = @offsetOf(linux.dirent64, "name");
+    const reclen = name_at + name.len + 1;
+    putHeader(buf, at, ino, @intCast(reclen), kind);
+    const start = at + name_at;
+    @memcpy(buf[start..][0..name.len], name);
+    buf[start + name.len] = 0;
+    return at + reclen;
+}
+
+test "a directory name stops at the first NUL inside its record" {
+    var buf: [128]u8 = undefined;
+    @memset(&buf, 0xff);
+    const end = writeDirent(&buf, 0, 5, linux.DT.REG, "ab");
+    const reclen = end + 2;
+    const ent: *align(1) linux.dirent64 = @ptrCast(buf[0..].ptr);
+    ent.reclen = @intCast(reclen);
+    buf[end] = 'Z';
+    buf[end + 1] = 'Z';
+    buf[reclen] = 'Q';
+    buf[reclen + 1] = 0;
+    const rec = try direntAt(&buf, 0, reclen);
+    try std.testing.expectEqualStrings("ab", rec.name);
+    try std.testing.expect(rec.next == reclen);
+}
+
+test "a directory record with no NUL inside it is an error when a NUL follows the record" {
+    var buf: [64]u8 = undefined;
+    @memset(&buf, 'x');
+    const name_at = @offsetOf(linux.dirent64, "name");
+    const reclen: usize = name_at + 4;
+    putHeader(&buf, 0, 9, @intCast(reclen), linux.DT.REG);
+    buf[name_at] = 'a';
+    buf[name_at + 1] = 'b';
+    buf[name_at + 2] = 'c';
+    buf[name_at + 3] = 'd';
+    buf[reclen] = 0;
+    var extra: usize = 1;
+    const n = reclen + @as(*volatile usize, &extra).*;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, n));
+}
+
+test "a directory record that holds only the terminating zero byte has an empty name" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    const reclen: usize = name_at + 1;
+    putHeader(&buf, 0, 1, @intCast(reclen), linux.DT.REG);
+    buf[name_at] = 0;
+    const rec = try direntAt(&buf, 0, reclen);
+    try std.testing.expectEqualStrings("", rec.name);
+    try std.testing.expectEqual(reclen, rec.next);
+    try std.testing.expectEqual(@as(u8, linux.DT.REG), rec.type);
+}
+
+test "DirIter returns an error when the second record has length zero" {
+    var buf: [96]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    const second = writeDirent(&buf, 0, 1, linux.DT.REG, "keep");
+    putHeader(&buf, second, 2, 0, linux.DT.DIR);
+    buf[second + name_at] = '.';
+    buf[second + name_at + 1] = 0;
+    const n = second + name_at + 2;
+    var it: DirIter = .{ .fd = -1, .buf = &buf, .pos = 0, .end = n };
+    const first = (try it.next()).?;
+    try std.testing.expectEqualStrings("keep", first.name);
+    try std.testing.expectError(error.Unexpected, it.next());
+}
+
+test "DirIter returns an error when a record has no NUL inside it" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 'x');
+    const name_at = @offsetOf(linux.dirent64, "name");
+    const reclen: usize = name_at + 4;
+    putHeader(&buf, 0, 9, @intCast(reclen), linux.DT.REG);
+    buf[name_at] = 'a';
+    buf[name_at + 1] = 'b';
+    buf[name_at + 2] = 'c';
+    buf[name_at + 3] = 'd';
+    buf[reclen] = 'e';
+    buf[reclen + 1] = 'f';
+    buf[reclen + 2] = 0;
+    var it: DirIter = .{ .fd = -1, .buf = &buf, .pos = 0, .end = reclen };
+    try std.testing.expectError(error.Unexpected, it.next());
+}
+
+test "DirIter returns both names from two crafted records" {
+    var buf: [128]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const second = writeDirent(&buf, 0, 3, linux.DT.REG, "one");
+    const end = writeDirent(&buf, second, 4, linux.DT.DIR, "two");
+    var it: DirIter = .{ .fd = -1, .buf = &buf, .pos = 0, .end = end };
+    const a = (try it.next()).?;
+    try std.testing.expectEqualStrings("one", a.name);
+    try std.testing.expectEqual(@as(u8, linux.DT.REG), a.type);
+    const b = (try it.next()).?;
+    try std.testing.expectEqualStrings("two", b.name);
+    try std.testing.expectEqual(@as(u8, linux.DT.DIR), b.type);
+}
+
+test "a directory record shorter than its name field is an error" {
+    var buf: [96]u8 = undefined;
+    @memset(&buf, 0x22);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    putHeader(&buf, 0, 11, 8, linux.DT.REG);
+    buf[name_at] = 'O';
+    buf[name_at + 1] = 'U';
+    buf[name_at + 2] = 'T';
+    buf[name_at + 3] = 0;
+    var n: usize = 40;
+    const filled = @as(*volatile usize, &n).*;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, filled));
+}
+
+test "a later directory record whose length runs past the filled bytes is an error" {
+    var buf: [128]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const off = writeDirent(&buf, 0, 1, linux.DT.DIR, "ab");
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var remain: usize = 24;
+    const gap = @as(*volatile usize, &remain).*;
+    const n = off + gap;
+    const reclen: u16 = 40;
+    putHeader(&buf, off, 2, reclen, linux.DT.REG);
+    buf[off + name_at] = 'z';
+    buf[off + name_at + 1] = 0;
+    try std.testing.expect(off > 0);
+    try std.testing.expect(gap >= name_at);
+    try std.testing.expect(reclen > gap);
+    try std.testing.expect(reclen <= n);
+    try std.testing.expect(off + @as(usize, reclen) <= buf.len);
+    const first = try direntAt(&buf, 0, n);
+    try std.testing.expectEqualStrings("ab", first.name);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, off, n));
+}
+
+test "a directory header that does not fit in the remaining bytes is an error" {
+    var buf: [64]u8 = undefined;
+    @memset(&buf, 0);
+    putHeader(&buf, 0, 3, 24, linux.DT.REG);
+    buf[19] = 'h';
+    buf[20] = 'i';
+    buf[21] = 0;
+    var n4: usize = 4;
+    var n18: usize = 18;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, @as(*volatile usize, &n4).*));
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, @as(*volatile usize, &n18).*));
+}
+
+test "a getdents64 record that ends on the last filled byte keeps its name" {
+    var buf: [96]u8 = undefined;
+    @memset(&buf, 0xff);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    try std.testing.expectEqual(@as(usize, 19), name_at);
+    var n: usize = 32;
+    const filled = @as(*volatile usize, &n).*;
+    putHeader(&buf, 0, 9, @intCast(filled), linux.DT.REG);
+    buf[name_at] = 'f';
+    buf[name_at + 1] = 'i';
+    buf[name_at + 2] = 't';
+    buf[name_at + 3] = 0;
+    const got = try direntAt(&buf, 0, filled);
+    try std.testing.expectEqualStrings("fit", got.name);
+    try std.testing.expectEqual(filled, got.next);
+    try std.testing.expectEqual(@as(u8, linux.DT.REG), got.type);
+}
+
+test "a filled length past the allocation is an error" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    const end = writeDirent(&buf, 0, 1, linux.DT.REG, "ok");
+    var extra: usize = 1;
+    const n = buf.len + @as(*volatile usize, &extra).*;
+    try std.testing.expect(end <= buf.len);
+    try std.testing.expect(n > buf.len);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, n));
+}
+
+test "a record offset past the filled bytes is an error" {
+    var buf: [96]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    const at: usize = 40;
+    _ = writeDirent(&buf, at, 7, linux.DT.REG, "zz");
+    var off: usize = at;
+    var n: usize = at - 1;
+    const off_r = @as(*volatile usize, &off).*;
+    const n_r = @as(*volatile usize, &n).*;
+    try std.testing.expect(off_r > n_r);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, off_r, n_r));
+}
+
+test "a directory tail shorter than the header at a page end is an error" {
+    const page_len = std.heap.pageSize();
+    const map = try std.posix.mmap(
+        null,
+        2 * page_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(map);
+    _ = try sys.call(linux.mprotect, .{ map[page_len..].ptr, page_len, linux.PROT{} });
+    const page = map[0..page_len];
+    @memset(page, 0xaa);
+    var tail_len: usize = 10;
+    const tail = page.len - @as(*volatile usize, &tail_len).*;
+    const name_at = @offsetOf(linux.dirent64, "name");
+    const start = tail - (name_at + 5);
+    try std.testing.expectEqual(tail, writeDirent(page, start, 3, linux.DT.REG, "abcd"));
+    const rec = try direntAt(page, start, page.len);
+    try std.testing.expectEqualStrings("abcd", rec.name);
+    try std.testing.expectEqual(tail, rec.next);
+    try std.testing.expectError(error.Unexpected, direntAt(page, tail, page.len));
+}
+
+test "a directory name with no zero byte at a page end is an error" {
+    const page_len = std.heap.pageSize();
+    const map = try std.posix.mmap(
+        null,
+        2 * page_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(map);
+    _ = try sys.call(linux.mprotect, .{ map[page_len..].ptr, page_len, linux.PROT{} });
+    const page = map[0..page_len];
+    @memset(page, 0xaa);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var rec_len: usize = name_at + 8;
+    const reclen = @as(*volatile usize, &rec_len).*;
+    const off = page_len - reclen;
+    putHeader(page, off, 1, @intCast(reclen), linux.DT.REG);
+    var n_store: usize = page_len;
+    const n = @as(*volatile usize, &n_store).*;
+    try std.testing.expect(std.mem.findScalar(u8, page[off + name_at .. off + reclen], 0) == null);
+    try std.testing.expectError(error.Unexpected, direntAt(page, off, n));
+}
+
+test "a directory tail one byte short of the header is an error" {
+    var buf: [64]u8 = undefined;
+    @memset(&buf, 0xff);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var tail: usize = name_at - 1;
+    const n = @as(*volatile usize, &tail).*;
+    try std.testing.expect(n + 1 == name_at);
+    try std.testing.expect(n <= buf.len);
+    putHeader(&buf, 0, 3, @intCast(n), linux.DT.REG);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, n));
+}
+
+test "a directory record whose length is one past the filled bytes is an error" {
+    var buf: [64]u8 = undefined;
+    @memset(&buf, 0xff);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var filled: usize = name_at + 2;
+    const n = @as(*volatile usize, &filled).*;
+    var long: usize = n + 1;
+    const reclen = @as(*volatile usize, &long).*;
+    try std.testing.expect(reclen == n + 1);
+    try std.testing.expect(reclen <= buf.len);
+    putHeader(&buf, 0, 4, @intCast(reclen), linux.DT.DIR);
+    buf[name_at] = 'a';
+    buf[name_at + 1] = 'b';
+    buf[n] = 0;
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, n));
+}
+
+test "a directory name field that holds two zero bytes has an empty name" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0xff);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    const reclen: usize = name_at + 2;
+    putHeader(&buf, 0, 8, @intCast(reclen), linux.DT.LNK);
+    buf[name_at] = 0;
+    buf[name_at + 1] = 0;
+    const rec = try direntAt(&buf, 0, reclen);
+    try std.testing.expectEqualStrings("", rec.name);
+    try std.testing.expectEqual(reclen, rec.next);
+    try std.testing.expectEqual(@as(u8, linux.DT.LNK), rec.type);
+}
+
+test "a directory tail two bytes short of the header at a page end is an error" {
+    const page_len = std.heap.pageSize();
+    const map = try std.posix.mmap(
+        null,
+        2 * page_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(map);
+    _ = try sys.call(linux.mprotect, .{ map[page_len..].ptr, page_len, linux.PROT{} });
+    const page = map[0..page_len];
+    @memset(page, 0xaa);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var tail_len: usize = name_at - 2;
+    const off = page_len - @as(*volatile usize, &tail_len).*;
+    var n_store: usize = page_len;
+    const n = @as(*volatile usize, &n_store).*;
+    try std.testing.expect(n - off + 2 == name_at);
+    try std.testing.expectError(error.Unexpected, direntAt(page, off, n));
+}
+
+test "a directory record one byte short of its name offset is an error" {
+    var buf: [64]u8 align(8) = undefined;
+    @memset(&buf, 0);
+    const name_at = @offsetOf(linux.dirent64, "name");
+    var short: usize = name_at - 1;
+    const reclen = @as(*volatile usize, &short).*;
+    var filled: usize = name_at;
+    const n = @as(*volatile usize, &filled).*;
+    try std.testing.expect(reclen < n);
+    putHeader(&buf, 0, 5, @intCast(reclen), linux.DT.REG);
+    try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, n));
 }

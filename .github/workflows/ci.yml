@@ -32,6 +32,11 @@ jobs:
           python-version: "3.14.10"
       - run: zig fmt --check build.zig build.zig.zon src tests
       - run: zig build test --summary all
+      # 32-bit Linux takes the llseek path. The x86_64 runner executes
+      # that i386 binary itself.
+      - name: test 32-bit linux
+        if: matrix.os == 'ubuntu-latest'
+        run: zig build test -Dtarget=x86-linux-musl
       - name: parity with python's json and text calls
         run: |
           if ! command -v python3 >/dev/null 2>&1; then
