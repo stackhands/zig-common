@@ -94,6 +94,7 @@ jobs:
             # Its command-line suite runs against the test artifact.
             label: -Dtest-ops=true
             args: -Dtest-ops=true
+            eb_local_host: true
           - repo: stackhands/eb-staged-rebuild
             # faultfs tests compile against libfuse3-dev.
             fuse3: true
@@ -117,6 +118,16 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
+      - name: Install eb-local host test dependencies
+        if: matrix.eb_local_host
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends locales virtiofsd
+          sudo locale-gen tr_TR.UTF-8
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != "0" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: Install fuse3 headers for faultfs tests
         if: matrix.fuse3
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfuse3-dev fuse3
