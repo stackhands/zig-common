@@ -1,0 +1,34 @@
+#+TITLE: Why zig-common instead of Python, shell wrappers, or raw POSIX calls
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Why zig-common instead of Python, shell wrappers, or raw POSIX calls
+
+The four Zig tools in ~stackhands~ -- [[site:eb-local:index][eb-local]], [[site:eb-keep-logs:index][eb-keep-logs]], [[site:eb-staged-rebuild:index][eb-staged-rebuild]], and [[site:eessi-arch-guard:index][eessi-arch-guard]] -- run in hostile HPC runtime environments: Slurm task prologs spawned once per MPI rank, shared filesystems where another process can replace paths mid-call, and locked-down build nodes with differing libc versions.
+~zig-common~ holds the Linux primitives those tools share so each invariant is written and tested once.
+
+** When Python or shell scripts are enough
+
+For one-off admin scripts that run once per day on a login node, have no per-rank latency budget, and do not modify live shared-filesystem trees under concurrent readers, Python or bash is simpler and faster to write.
+
+** Where shell scripts, Python wrappers, and raw ~std.posix~ calls fall short
+
+| Failure mode | Shell scripts / Python wrappers | Raw ~std.os.linux~ per tool | ~zig-common~ |
+|--------------+---------------------------------+-----------------------------+--------------|
+| Per-rank startup latency on compute nodes | Python interpreter startup costs ~46 ms~ per Slurm rank (~8.8 s~ of CPU time per 192-rank step in ~eessi-arch-guard~) | Static binary startup (~3.5 ms~ cold, ~0.17 ms~ warm), but every tool duplicates syscall wrappers | Shared zero-libc ~sys~ wrapper retrying =EINTR= and mapping =errno= to named Zig error sets |
+| Symlink / TOCTOU races on shared filesystems | Path-based checks (=os.path.exists= then =open=) can be tricked between check and open on multi-user =/tmp= or shared scratch | Easy to miss =O_NOFOLLOW= or forget =fstat= inode/link verification | ~fsx~, ~anchor~, and ~state~ verify ownership, regular-file type, single link count, and =0600= mode on the open descriptor |
+| Preserving POSIX, NFSv4, and GPFS ACLs during atomic updates | =shutil.move= and =os.replace= drop extended ACLs or leave truncated files on cross-filesystem failure | Implementing ACL read-back and fault-injection hooks separately per tool invites drift | ~atomic.atomic_write~ verifies bytes, owner, mode, and POSIX/NFSv4/GPFS ACLs with fsync before rename, plus deterministic fault injection |
+| Reaping stalled EasyBuild or module subprocesses | Subprocess children often survive a parent =SIGTERM= and leak background compilers across Slurm steps | Reimplementing process-group teardown and dual stdout/stderr caps per tool is error-prone | ~proc~ runs children in their own session with clean signals, capped stdout/stderr, deadline -> =SIGTERM= -> grace -> =SIGKILL= to the process group |
+| Matching Python CLI compatibility byte-for-byte | Native in Python, but forces Python runtime dependency | Divergent JSON float repr or non-UTF8 path escaping breaks existing site tooling | ~json~ and ~pytext~ match Python's =surrogateescape=, =shlex.quote=, and =json.dumps(indent=N, sort_keys=True)= byte-for-byte |
+
+** Scope rule
+
+~zig-common~ follows a strict inclusion rule: a module lives here only when at least two ~stackhands~ tools need it, or when one tool needs it in a form the next port will reuse.
+It targets Linux only and pins Zig 0.17.1.
+
+** See also
+
+- [[file:../tutorials/first-tool.org][Write a small tool on zig-common]] for a hands-on program using ~proc~ with an empty environment and deadline.
+- [[file:descriptor-checks.org][Descriptor checks]] and [[file:process-groups-and-deadlines.org][Process groups and deadlines]] for the safety invariants.
+- [[file:system-calls-without-libc.org][System calls without libc]] and [[file:python-compatibility.org][Python compatibility]] for portability and wire-format parity.
+- [[https://supersurf.rgoswami.me/][supersurf.rgoswami.me]] for how the Zig tools compose with the Rust tools in ~stackhands~.
