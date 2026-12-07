@@ -70,7 +70,8 @@ jobs:
         run: |
           ! git grep -nIiE 'snellius|surf\.nl|/gpfs/|/projects/0|rg\.terra|scratch-shared' -- . ':!.github/workflows/ci.yml'
 
-  # Every tool's main built and tested against this commit of the library.
+  # Every tool's main (on main / PRs to main) or develop (on develop / PRs to
+  # develop) built and tested against this commit of the library.
   # zig build --fork puts this checkout in place of the zig-common the tool
   # pins and leaves its build.zig.zon alone: eb-local's SBOM tests read it.
   tools:
@@ -94,6 +95,8 @@ jobs:
             label: -Dtest-ops=true
             args: -Dtest-ops=true
           - repo: stackhands/eb-staged-rebuild
+            # faultfs tests compile against libfuse3-dev.
+            fuse3: true
           - repo: stackhands/eessi-arch-guard
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -104,7 +107,7 @@ jobs:
         with:
           persist-credentials: false
           repository: ${{ matrix.repo }}
-          ref: main
+          ref: ${{ ((github.event_name == 'pull_request' && github.base_ref == 'main') || github.ref == 'refs/heads/main') && 'main' || 'develop' }}
           path: tool
       # eb-local's command-line suite is Python, run with the version its own
       # CI uses.
@@ -114,6 +117,9 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.17.1
+      - name: Install fuse3 headers for faultfs tests
+        if: matrix.fuse3
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfuse3-dev fuse3
       - name: Install promtool 3.7.3 and jsonschema
         if: matrix.promtool
         run: |
