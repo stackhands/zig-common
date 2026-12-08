@@ -719,7 +719,7 @@ fn symtabNamesFd(a: Allocator, fd: sys.fd_t) ParseError!?[]const []const u8 {
     defer a.free(sym);
     try readSection(fd, strtab, str_off);
     try readSection(fd, sym, sym_off);
-    return symbolNames(a, class, sym, strtab, sym_entsize, sym_min);
+    return try symbolNames(a, class, sym, strtab, sym_entsize, sym_min);
 }
 
 /// Read `/cvmfs` strings, baked markers, and watched `.symtab` symbols from `fd`.
