@@ -1,0 +1,1137 @@
+//! Rewrite an install prefix inside a staged or imported tree.
+//!
+//! Two relocation modes are supported:
+//! - `Mode.cstring_in_place`: exact in-place C-string shortening for binary
+//!   files (NUL-padding shortened strings), matching `eb-staged-rebuild`.
+//! - `Mode.elf_safe`: guards against two classes of binary corruption when
+//!   relocating arbitrary EasyBuild/EESSI closures:
+//!   1. Python `.pyc`/`.pyo` bytecode embeds `old` inside length-prefixed
+//!      marshal strings; `.pyc` files are skipped (or dropped when
+//!      `drop_stale_pycache` is set) rather than binary-patched.
+//!   2. ELF `.dynstr` tables may tail-merge strings (`lld`, `gold`, `ld -O1`).
+//!      Shortening a tail-merged entry with trailing NULs corrupts the shared
+//!      suffix entry; `elf_safe` inspects `.dynamic` and `.dynsym` offsets,
+//!      uses equal-length redundant-slash padding when safe, or refuses with
+//!      a clear diagnostic so the caller can fall back to rebuild.
+//!   3. Shebang (`#!`) lines in text scripts are checked against
+//!      `max_shebang_len` (default 127 bytes, Linux `BINPRM_BUF_SIZE`).
+const std = @import("std");
+const linux = std.os.linux;
+const sys = @import("sys.zig");
+const fsx = @import("fsx.zig");
+const atomic = @import("atomic.zig");
+const pytext = @import("pytext.zig");
+const dirseal = @import("dirseal.zig");
+const elf_mod = @import("elf.zig");
+const Allocator = std.mem.Allocator;
+
+/// Refused, with the reason in the caller's `why`, or out of memory.
+pub const Error = error{ Refused, OutOfMemory };
+
+/// Binary relocation safety level.
+pub const Mode = enum {
+    /// Scan any NUL-containing file as C strings and NUL-pad shortened strings.
+    cstring_in_place,
+    /// Guard `.pyc`/`.pyo` bytecode, ELF `.dynstr` tail-merging, and `#!` length.
+    elf_safe,
+};
+
+/// Behavior knobs for `relocateTree` and `rewriteBytes`.
+pub const Options = struct {
+    mode: Mode = .elf_safe,
+    max_bytes: usize = 1 << 30,
+    /// Maximum length (excluding trailing newline) of a rewritten `#!` line.
+    /// Null disables the check (`cstring_in_place` default).
+    max_shebang_len: ?usize = 127,
+    /// When true in `elf_safe` mode, do not binary-patch `.pyc`/`.pyo` files.
+    skip_pycache: bool = true,
+    /// When true in `elf_safe` mode, remove `.pyc`/`.pyo` files containing `old`
+    /// so Python regenerates them cleanly under `new`.
+    drop_stale_pycache: bool = false,
+    /// Allow equal-length redundant-slash padding when a `.dynstr` string is
+    /// tail-merged and `new.len < old.len`.
+    allow_equal_len_slash_pad: bool = true,
+    /// Basenames skipped during tree walks (for example `.eb-staged-rebuild-complete`).
+    skip_names: []const []const u8 = &.{},
+    /// Optional test fault hook fired before unlinking `.ebsr-ready` in multi-link commits.
+    fail_ready_unlink: ?*const fn () bool = null,
+};
+
+/// A prefix to rewrite: `old` becomes `new`.
+pub const Pair = struct { old: []const u8, new: []const u8 };
+
+/// Summary returned by `scanTree` describing how `old` appears in a tree.
+pub const ScanReport = struct {
+    text_files: usize = 0,
+    binary_files: usize = 0,
+    elf_files: usize = 0,
+    pycache_files: usize = 0,
+    symlinks: usize = 0,
+    /// True if at least one non-pycache binary file contains `old`.
+    has_binary_prefix_refs: bool = false,
+    /// Longest `#!` line (bytes before `\n`) among scripts containing `old`.
+    max_shebang_len: usize = 0,
+};
+
+fn pathChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '+' or c == '-';
+}
+
+/// True for Python compiled bytecode files (`.pyc` or `.pyo`).
+pub fn isPycachePath(path: []const u8) bool {
+    return std.mem.endsWith(u8, path, ".pyc") or std.mem.endsWith(u8, path, ".pyo");
+}
+
+fn partsOf(a: Allocator, path: []const u8) Allocator.Error![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| if (seg.len > 0) try list.append(a, seg);
+    return list.items;
+}
+
+/// Compute the differing prefix pair between `staged` and `live` by stripping
+/// their longest shared directory suffix.
+pub fn prefixPair(a: Allocator, staged: []const u8, live: []const u8, why: *[]const u8) Error!Pair {
+    const staged_abs = fsx.absPath(a, staged) catch |err| return failOs(a, why, err, staged);
+    const live_abs = fsx.absPath(a, live) catch |err| return failOs(a, why, err, live);
+    const sp = try partsOf(a, staged_abs);
+    const lp = try partsOf(a, live_abs);
+    var shared: usize = 0;
+    while (shared < sp.len and shared < lp.len and std.mem.eql(u8, sp[sp.len - 1 - shared], lp[lp.len - 1 - shared])) shared += 1;
+    if (shared == 0) {
+        why.* = try a.print("staged path {s} and live path {s} share no directory suffix", .{ staged, live });
+        return error.Refused;
+    }
+    const old = try std.fmt.allocPrint(a, "/{s}", .{try std.mem.join(a, "/", sp[0 .. sp.len - shared])});
+    const new = try std.fmt.allocPrint(a, "/{s}", .{try std.mem.join(a, "/", lp[0 .. lp.len - shared])});
+    if (old.len <= 1 or new.len <= 1) {
+        why.* = "refusing to rewrite an empty install prefix";
+        return error.Refused;
+    }
+    return .{ .old = old, .new = new };
+}
+
+/// Replace whole path-boundary occurrences of `old` with `new`. Inserted text
+/// is never scanned again.
+pub fn replacePrefix(a: Allocator, data: []const u8, old: []const u8, new: []const u8, why: *[]const u8) Error!struct { bytes: []u8, count: usize } {
+    if (std.mem.eql(u8, old, new)) return .{ .bytes = try a.dupe(u8, data), .count = 0 };
+    if (old.len == 0) {
+        why.* = "refusing to rewrite an empty install prefix";
+        return error.Refused;
+    }
+    if (std.mem.findAny(u8, new, "\n\"\x00") != null) {
+        why.* = "refusing to write a prefix that contains a quote, newline, or NUL";
+        return error.Refused;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    var count: usize = 0;
+    var index: usize = 0;
+    while (index < data.len) {
+        if (std.mem.startsWith(u8, data[index..], old)) {
+            const after = index + old.len;
+            const left_ok = index == 0 or !pathChar(data[index - 1]);
+            const right_ok = after >= data.len or !pathChar(data[after]);
+            if (left_ok and right_ok) {
+                try out.appendSlice(a, new);
+                index = after;
+                count += 1;
+                continue;
+            }
+        }
+        try out.append(a, data[index]);
+        index += 1;
+    }
+    return .{ .bytes = out.items, .count = count };
+}
+
+/// Pad a shorter POSIX path string to `target_len` by inserting redundant `/`
+/// after the first `/` inside `prefix_len`, leaving the suffix byte-aligned
+/// at the exact same offsets (preserving tail-merged `.dynstr` suffixes).
+/// Returns null if `src` has no `/` before `prefix_len` or `src.len > target_len`.
+fn equalLenSlashPad(a: Allocator, src: []const u8, prefix_len: usize, target_len: usize) Allocator.Error!?[]u8 {
+    if (src.len > target_len) return null;
+    if (src.len == target_len) return try a.dupe(u8, src);
+    const pad = target_len - src.len;
+    const search_end = @min(prefix_len, src.len);
+    const slash = std.mem.indexOfScalar(u8, src[0..search_end], '/') orelse return null;
+    var out = try a.alloc(u8, target_len);
+    @memcpy(out[0 .. slash + 1], src[0 .. slash + 1]);
+    @memset(out[slash + 1 .. slash + 1 + pad], '/');
+    @memcpy(out[slash + 1 + pad ..], src[slash + 1 ..]);
+    return out;
+}
+
+/// Rewrite NUL-terminated C strings inside binary `data` using `opts`.
+pub fn rewriteBinaryWithOptions(
+    a: Allocator,
+    data: []const u8,
+    old: []const u8,
+    new: []const u8,
+    path: []const u8,
+    opts: Options,
+    why: *[]const u8,
+) Error![]u8 {
+    if (opts.mode == .elf_safe and opts.skip_pycache and isPycachePath(path)) {
+        return try a.dupe(u8, data);
+    }
+
+    var parsed_elf: ?elf_mod.Elf = null;
+    if (opts.mode == .elf_safe and data.len >= 16 and std.mem.eql(u8, data[0..4], "\x7fELF")) {
+        parsed_elf = elf_mod.parseBytes(a, data) catch null;
+    }
+
+    const buf = try a.dupe(u8, data);
+    var begin: usize = 0;
+    while (begin < buf.len) {
+        const end = std.mem.indexOfScalarPos(u8, buf, begin, 0) orelse buf.len;
+        const updated = try replacePrefix(a, buf[begin..end], old, new, why);
+        const orig_len = end - begin;
+        if (updated.count > 0 and updated.bytes.len > orig_len) {
+            why.* = try a.print("{s} records the generation path in a binary, and the stable prefix is longer than that string", .{path});
+            return error.Refused;
+        }
+        if (updated.count > 0 and end == buf.len and updated.bytes.len != orig_len) {
+            why.* = try a.print("{s} records the generation path in a binary that has no room to shorten it", .{path});
+            return error.Refused;
+        }
+        if (updated.count > 0 and updated.bytes.len == orig_len) {
+            @memcpy(buf[begin..end], updated.bytes);
+        } else if (updated.count > 0 and updated.bytes.len < orig_len) {
+            const aliased = if (parsed_elf) |e| e.dynstrRangeAliased(begin, end) else false;
+            if (aliased) {
+                if (opts.allow_equal_len_slash_pad) {
+                    // Preserve exact byte length so tail-merged suffix offsets remain valid.
+                    // Only pad when a single prefix occurrence sits before the aliased tail.
+                    const first_new = std.mem.indexOf(u8, updated.bytes, new);
+                    if (first_new) |at| {
+                        // Verify the aliased offset starts strictly after the prefix occurrence.
+                        const new_end = at + new.len;
+                        const e = parsed_elf.?;
+                        const base = e.dynstr_file_offset.?;
+                        const rel_begin = @as(u64, @intCast(begin)) - base;
+                        var tail_safe = true;
+                        for (e.dynstr_refs) |ref_off| {
+                            if (ref_off > rel_begin and ref_off < rel_begin + orig_len) {
+                                const orig_prefix_end = rel_begin + (std.mem.indexOf(u8, buf[begin..end], old) orelse 0) + old.len;
+                                if (ref_off < orig_prefix_end) {
+                                    tail_safe = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (tail_safe) {
+                            if (try equalLenSlashPad(a, updated.bytes, new_end, orig_len)) |padded| {
+                                @memcpy(buf[begin..end], padded);
+                                if (end == buf.len) break;
+                                begin = end + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                why.* = try a.print("{s} tail-merges strings in .dynstr across {s}; rebuild required instead of in-place rewrite", .{ path, old });
+                return error.Refused;
+            }
+            @memcpy(buf[begin .. begin + updated.bytes.len], updated.bytes);
+            buf[begin + updated.bytes.len] = 0;
+            @memset(buf[begin + updated.bytes.len + 1 .. end], 0);
+        }
+        if (end == buf.len) break;
+        begin = end + 1;
+    }
+    return buf;
+}
+
+/// Rewrite NUL-terminated C strings inside binary `data` using default
+/// `cstring_in_place` mode (matching `eb-staged-rebuild`).
+pub fn rewriteBinary(a: Allocator, data: []const u8, old: []const u8, new: []const u8, path: []const u8, why: *[]const u8) Error![]u8 {
+    return rewriteBinaryWithOptions(a, data, old, new, path, .{ .mode = .cstring_in_place, .max_shebang_len = null }, why);
+}
+
+/// Transform either text or binary bytes according to `opts`.
+pub fn rewriteBytes(
+    a: Allocator,
+    data: []const u8,
+    old: []const u8,
+    new: []const u8,
+    path: []const u8,
+    opts: Options,
+    why: *[]const u8,
+) Error![]u8 {
+    if (std.mem.indexOfScalar(u8, data, 0) != null) {
+        return rewriteBinaryWithOptions(a, data, old, new, path, opts, why);
+    }
+    const updated = try replacePrefix(a, data, old, new, why);
+    if (updated.count > 0) {
+        if (opts.max_shebang_len) |limit| {
+            if (std.mem.startsWith(u8, updated.bytes, "#!")) {
+                const nl = std.mem.indexOfScalar(u8, updated.bytes, '\n') orelse updated.bytes.len;
+                const line = std.mem.trimEnd(u8, updated.bytes[0..nl], "\r");
+                if (line.len > limit) {
+                    why.* = try a.print("{s}: rewritten shebang is {d} bytes (exceeds {d}-byte Linux limit); rebuild required", .{ path, line.len, limit });
+                    return error.Refused;
+                }
+            }
+        }
+    }
+    return updated.bytes;
+}
+
+/// Open `rel` under `dir`, one component at a time, with `O_DIRECTORY` and
+/// `O_NOFOLLOW`. `..` is `error.Outside`.
+pub fn openDirComponents(dir: sys.fd_t, rel: []const u8) (sys.Error || error{Outside})!sys.fd_t {
+    var fd = dir;
+    var owned = false;
+    errdefer if (owned) sys.close(fd);
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |comp| {
+        if (comp.len == 0 or std.mem.eql(u8, comp, ".")) continue;
+        if (std.mem.eql(u8, comp, "..")) return error.Outside;
+        const next = try fsx.openDir(fd, comp, false);
+        if (owned) sys.close(fd);
+        fd = next;
+        owned = true;
+    }
+    if (!owned) return fsx.openDir(dir, ".", false);
+    return fd;
+}
+
+/// `close(2)` once. Linux releases the descriptor even on error; `EINTR` is
+/// treated as success.
+pub fn closeChecked(fd: sys.fd_t) sys.Error!void {
+    if (try sys.result(linux.close(fd))) |_| return;
+}
+
+/// `fsync` `fd`, then close it with `closeChecked`.
+pub fn fsyncCloseFd(fd: sys.fd_t) sys.Error!void {
+    sys.fsync(fd) catch |err| {
+        sys.close(fd);
+        return err;
+    };
+    return closeChecked(fd);
+}
+
+const Window = struct {
+    fd: fsx.fd_t,
+    parent: sys.fd_t = -1,
+    ticket: ?dirseal.Ticket = null,
+    a: Allocator,
+
+    fn abandon(self: *Window) void {
+        if (self.ticket) |*t| t.deinit();
+        self.ticket = null;
+        if (self.fd >= 0) sys.close(self.fd);
+        self.fd = -1;
+        if (self.parent >= 0) sys.close(self.parent);
+        self.parent = -1;
+    }
+
+    fn finish(self: *Window, directory: []const u8, why: *[]const u8) Error!void {
+        if (self.ticket) |*t| {
+            dirseal.commit(self.a, self.fd, self.parent, t, directory, why) catch |err| {
+                self.abandon();
+                return err;
+            };
+            self.ticket = null;
+        }
+        self.abandon();
+    }
+};
+
+fn openParent(directory: []const u8) !struct { fd: sys.fd_t, name: []const u8 } {
+    if (directory.len == 0 or std.mem.eql(u8, directory, "/")) return error.InvalidArgument;
+    const slash = std.mem.lastIndexOfScalar(u8, directory, '/') orelse return error.InvalidArgument;
+    const parent = if (slash == 0) "/" else directory[0..slash];
+    const name = directory[slash + 1 ..];
+    if (name.len == 0) return error.InvalidArgument;
+    return .{ .fd = try dirseal.openDirLong(parent, false), .name = name };
+}
+
+fn openWritable(a: Allocator, anchor: Anchor, directory: []const u8, why: *[]const u8) Error!Window {
+    const fd = openAnchored(anchor, directory, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return failOs(a, why, err, directory);
+    const parent = openParent(directory) catch |err| {
+        sys.close(fd);
+        return failOs(a, why, err, directory);
+    };
+    const ticket = dirseal.arm(a, fd, parent.fd, parent.name, directory, why) catch |err| {
+        sys.close(fd);
+        sys.close(parent.fd);
+        return err;
+    };
+    if (ticket == null) {
+        sys.close(parent.fd);
+        return .{ .fd = fd, .a = a };
+    }
+    return .{ .fd = fd, .parent = parent.fd, .ticket = ticket, .a = a };
+}
+
+fn heldDirectory(defer_dir: ?[]const u8, parent: []const u8) bool {
+    const held = defer_dir orelse return false;
+    return std.mem.eql(u8, held, parent);
+}
+
+fn failOs(a: Allocator, why: *[]const u8, err: anyerror, path: []const u8) Error {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    why.* = pytext.osError(a, err, path) catch return error.OutOfMemory;
+    return error.Refused;
+}
+
+fn metadataFromFd(a: Allocator, fd: sys.fd_t, path: []const u8, why: *atomic.Why) atomic.Error!atomic.Metadata {
+    const info = try fsx.fstat(fd);
+    if (!info.isReg()) {
+        why.msg = a.print("metadata source is not a regular file: {s}", .{path}) catch return error.OutOfMemory;
+        return error.Refused;
+    }
+    const acls = try atomic.readAcls(a, fd, why);
+    errdefer acls.deinit(a);
+    const again = try fsx.fstat(fd);
+    if (again.dev != info.dev or again.ino != info.ino or again.uid != info.uid or again.gid != info.gid or again.mode != info.mode or again.ctime.sec != info.ctime.sec or again.ctime.nsec != info.ctime.nsec) {
+        why.msg = a.dupe(u8, "access metadata changed during inspection") catch return error.OutOfMemory;
+        return error.Refused;
+    }
+    return .{ .info = info, .acls = acls };
+}
+
+fn punchIgnored() bool {
+    return switch (sys.last_errno) {
+        .OPNOTSUPP, .NOSYS, .INVAL => true,
+        else => false,
+    };
+}
+
+fn refusePunch(a: Allocator, why: *[]const u8, partial: []const u8) Error {
+    var out: std.ArrayList(u8) = .empty;
+    const text = sys.errnoText(sys.last_errno) orelse "Unknown error";
+    out.print(a, "[Errno {d}] fallocate(PUNCH_HOLE): {s}: ", .{ @backingInt(sys.last_errno), text }) catch return error.OutOfMemory;
+    pytext.reprStr(&out, a, partial) catch return error.OutOfMemory;
+    why.* = out.items;
+    return error.Refused;
+}
+
+fn punchZeros(a: Allocator, fd: fsx.fd_t, data: []const u8, partial: []const u8, why: *[]const u8) Error!void {
+    var index: usize = 0;
+    while (index < data.len) {
+        if (data[index] != 0) {
+            index += 1;
+            continue;
+        }
+        var end = index;
+        while (end < data.len and data[end] == 0) end += 1;
+        const start = (index + 4095) & ~@as(usize, 4095);
+        const aligned = end & ~@as(usize, 4095);
+        if (aligned > start) {
+            while (true) {
+                if (sys.result(linux.fallocate(fd, 3, @intCast(start), @intCast(aligned - start))) catch {
+                    if (punchIgnored()) break;
+                    return refusePunch(a, why, partial);
+                }) |_| break;
+            }
+        }
+        index = end;
+    }
+}
+
+fn copyUserXattrs(a: Allocator, src: fsx.fd_t, dst: fsx.fd_t, source: []const u8, partial: []const u8, why: *[]const u8) Error!void {
+    var names: [64 * 1024]u8 = undefined;
+    const n = while (true) {
+        if (sys.result(atomic.ops.flistxattr(src, &names)) catch |err| switch (err) {
+            error.Unsupported => return,
+            else => return failOs(a, why, err, source),
+        }) |got| break got;
+    };
+    var it = std.mem.splitScalar(u8, names[0..n], 0);
+    while (it.next()) |name| {
+        if (name.len == 0) continue;
+        if (!std.mem.startsWith(u8, name, "user.") and !std.mem.startsWith(u8, name, "trusted.")) continue;
+        var named: [256:0]u8 = undefined;
+        if (name.len >= named.len) continue;
+        @memcpy(named[0..name.len], name);
+        named[name.len] = 0;
+        var value: [64 * 1024]u8 = undefined;
+        const vn = while (true) {
+            if (sys.result(atomic.ops.fgetxattr(src, named[0..name.len :0], &value)) catch |err| return failOs(a, why, err, source)) |got| break got;
+        };
+        while (true) {
+            if (sys.result(atomic.ops.fsetxattr(dst, named[0..name.len :0], value[0..vn])) catch |err| return failOs(a, why, err, partial)) |_| break;
+        }
+    }
+}
+
+fn restoreAccess(a: Allocator, fd: fsx.fd_t, meta: atomic.Metadata, why: *[]const u8) Error!void {
+    if (linux.errno(atomic.ops.fchown(fd, meta.info.uid, meta.info.gid)) != .SUCCESS) {
+        why.* = "cannot preserve ownership of a rewritten file";
+        return error.Refused;
+    }
+    const mode = meta.info.perm();
+    if (linux.errno(atomic.ops.fchmod(fd, mode)) != .SUCCESS) {
+        why.* = "cannot preserve the mode of a rewritten file";
+        return error.Refused;
+    }
+    var inner: atomic.Why = .{};
+    const now = atomic.readAcls(a, fd, &inner) catch {
+        why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
+        return error.Refused;
+    };
+    if (!now.eql(meta.acls)) {
+        for (meta.acls.present, 0..) |present, i| if (present) |value| {
+            if (linux.errno(atomic.ops.fsetxattr(fd, atomic.acl_attributes[i], value)) != .SUCCESS) {
+                why.* = "cannot preserve access control of a rewritten file";
+                return error.Refused;
+            }
+            break;
+        };
+    }
+    for (0..atomic.acl_attributes.len) |_| {
+        const present = atomic.readAcls(a, fd, &inner) catch {
+            why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
+            return error.Refused;
+        };
+        var extra: ?usize = null;
+        for (present.present, meta.acls.present, 0..) |have, want, i| if (have != null and want == null) {
+            extra = i;
+            break;
+        };
+        const i = extra orelse break;
+        if (linux.errno(atomic.ops.fremovexattr(fd, atomic.acl_attributes[i])) != .SUCCESS) {
+            why.* = "cannot preserve access control of a rewritten file";
+            return error.Refused;
+        }
+    }
+    const after = atomic.readAcls(a, fd, &inner) catch {
+        why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
+        return error.Refused;
+    };
+    const restored = fsx.fstat(fd) catch |err| return failOs(a, why, err, "rewritten file");
+    if (restored.uid != meta.info.uid or restored.gid != meta.info.gid or restored.perm() != mode or !after.eql(meta.acls)) {
+        why.* = "access metadata of a rewritten file did not round-trip";
+        return error.Refused;
+    }
+}
+
+fn commitNames(a: Allocator, anchor: Anchor, names: []const []const u8, ready: []const u8, defer_dir: ?[]const u8, opts: Options, why: *[]const u8) Error!void {
+    if (names.len == 1) {
+        const parent = std.fs.path.dirname(names[0]) orelse "/";
+        renameAnchored(anchor, ready, names[0]) catch |err| return failOs(a, why, err, names[0]);
+        if (!heldDirectory(defer_dir, parent)) fsyncAnchored(anchor, parent) catch |err| return failOs(a, why, err, parent);
+        return;
+    }
+    for (names) |name| {
+        const parent = std.fs.path.dirname(name) orelse ".";
+        const temporary = try std.fmt.allocPrint(a, "{s}/.{s}.{d}.ebsr-link", .{ parent, std.fs.path.basename(name), linux.getpid() });
+        linkAnchored(anchor, ready, temporary) catch |err| return failOs(a, why, err, name);
+        renameAnchored(anchor, temporary, name) catch |err| {
+            unlinkAnchored(anchor, temporary, 0) catch {};
+            return failOs(a, why, err, name);
+        };
+        if (!heldDirectory(defer_dir, parent)) fsyncAnchored(anchor, parent) catch |err| return failOs(a, why, err, parent);
+    }
+    const ready_parent = std.fs.path.dirname(ready) orelse "/";
+    if (comptime atomic.replaceable) {
+        if (opts.fail_ready_unlink) |f| if (f()) return failOs(a, why, error.AccessDenied, ready);
+    }
+    unlinkAnchored(anchor, ready, 0) catch |err| return failOs(a, why, err, ready);
+    if (!heldDirectory(defer_dir, ready_parent)) fsyncAnchored(anchor, ready_parent) catch |err| return failOs(a, why, err, ready_parent);
+}
+
+fn publish(a: Allocator, anchor: Anchor, names: []const []const u8, image: []const u8, opts: Options, why: *[]const u8) Error!void {
+    const source = names[0];
+    const info = statAnchored(anchor, source, false) catch |err| return failOs(a, why, err, source);
+    const parent = std.fs.path.dirname(source) orelse ".";
+    const partial = try std.fmt.allocPrint(a, "{s}/.{d}.ebsr-partial", .{ parent, info.ino });
+    const ready = try std.fmt.allocPrint(a, "{s}/.{d}.ebsr-ready", .{ parent, info.ino });
+    const src = openAnchored(anchor, source, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| return failOs(a, why, err, source);
+    defer sys.close(src);
+    var inner: atomic.Why = .{};
+    const meta = metadataFromFd(a, src, source, &inner) catch {
+        why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
+        return error.Refused;
+    };
+    var window = try openWritable(a, anchor, parent, why);
+    const sealing = window.ticket != null;
+    const defer_dir: ?[]const u8 = if (sealing) parent else null;
+    const fd = openAnchored(anchor, partial, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600) catch |err| {
+        window.finish(parent, why) catch {};
+        return failOs(a, why, err, partial);
+    };
+    var failed = true;
+    defer if (failed) {
+        sys.close(fd);
+        unlinkAnchored(anchor, partial, 0) catch {};
+    };
+    sys.writeAll(fd, image) catch |err| return failOs(a, why, err, partial);
+    try punchZeros(a, fd, image, partial, why);
+    try copyUserXattrs(a, src, fd, source, partial, why);
+    try restoreAccess(a, fd, meta, why);
+    sys.fsync(fd) catch |err| return failOs(a, why, err, partial);
+    sys.close(fd);
+    failed = false;
+    renameAnchored(anchor, partial, ready) catch |err| {
+        window.finish(parent, why) catch {};
+        return failOs(a, why, err, ready);
+    };
+    if (!sealing) fsyncAnchored(anchor, parent) catch |err| {
+        unlinkAnchored(anchor, ready, 0) catch {};
+        window.finish(parent, why) catch {};
+        return failOs(a, why, err, parent);
+    };
+    commitNames(a, anchor, names, ready, defer_dir, opts, why) catch |err| {
+        window.finish(parent, why) catch {};
+        return err;
+    };
+    return window.finish(parent, why);
+}
+
+fn rewriteSymlink(a: Allocator, anchor: Anchor, path: []const u8, old: []const u8, new: []const u8, why: *[]const u8) Error!void {
+    const target = readlinkAnchored(a, anchor, path) catch |err| return failOs(a, why, err, path);
+    const updated = try replacePrefix(a, target, old, new, why);
+    if (updated.count == 0) return;
+    const parent = std.fs.path.dirname(path) orelse ".";
+    const temporary = try std.fmt.allocPrint(a, "{s}/.{s}.{d}.ebsr-symlink", .{ parent, std.fs.path.basename(path), linux.getpid() });
+    var window = try openWritable(a, anchor, parent, why);
+    const sealing = window.ticket != null;
+    symlinkAnchored(anchor, updated.bytes, temporary) catch {
+        window.finish(parent, why) catch {};
+        why.* = try a.print("cannot replace symbolic link {s}", .{path});
+        return error.Refused;
+    };
+    renameAnchored(anchor, temporary, path) catch |err| {
+        unlinkAnchored(anchor, temporary, 0) catch {};
+        window.finish(parent, why) catch {};
+        return failOs(a, why, err, path);
+    };
+    if (!sealing) fsyncAnchored(anchor, parent) catch |err| {
+        window.finish(parent, why) catch {};
+        return failOs(a, why, err, parent);
+    };
+    return window.finish(parent, why);
+}
+
+const private_suffixes = [_][]const u8{
+    ".ebsr-partial",
+    ".ebsr-ready",
+    ".ebsr-symlink",
+    ".ebsr-link",
+};
+
+fn isSkipped(name: []const u8, skip_names: []const []const u8) bool {
+    for (skip_names) |s| if (std.mem.eql(u8, name, s)) return true;
+    if (std.mem.endsWith(u8, name, ".ebsr-seal")) return true;
+    for (private_suffixes) |suffix| {
+        if (std.mem.endsWith(u8, name, suffix)) return true;
+    }
+    return false;
+}
+
+const Anchor = struct {
+    fd: sys.fd_t,
+    path: []const u8,
+};
+
+const Parent = struct {
+    fd: sys.fd_t,
+    name: []const u8,
+    owned: bool,
+
+    fn close(self: Parent) void {
+        if (self.owned) sys.close(self.fd);
+    }
+};
+
+fn relOf(anchor: Anchor, path: []const u8) error{Outside}![]const u8 {
+    if (std.mem.eql(u8, path, anchor.path)) return "";
+    if (anchor.path.len > 0 and path.len > anchor.path.len and std.mem.startsWith(u8, path, anchor.path) and path[anchor.path.len] == '/')
+        return path[anchor.path.len + 1 ..];
+    return error.Outside;
+}
+
+fn openDirRel(anchor: Anchor, rel: []const u8) !sys.fd_t {
+    return openDirComponents(anchor.fd, rel) catch |err| switch (err) {
+        error.Outside => error.InvalidArgument,
+        else => |e| e,
+    };
+}
+
+fn parentFd(anchor: Anchor, path: []const u8) !Parent {
+    const rel = try relOf(anchor, path);
+    if (rel.len == 0) return error.InvalidArgument;
+    const cut = std.mem.lastIndexOfScalar(u8, rel, '/');
+    const parent_rel = if (cut) |i| rel[0..i] else "";
+    const name = if (cut) |i| rel[i + 1 ..] else rel;
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidArgument;
+    if (parent_rel.len == 0) return .{ .fd = anchor.fd, .name = name, .owned = false };
+    return .{ .fd = try openDirRel(anchor, parent_rel), .name = name, .owned = true };
+}
+
+fn openAnchored(anchor: Anchor, path: []const u8, flags: sys.O, mode: linux.mode_t) !sys.fd_t {
+    const rel = try relOf(anchor, path);
+    if (rel.len == 0) return sys.openat(anchor.fd, ".", flags, mode);
+    const parent = try parentFd(anchor, path);
+    defer parent.close();
+    return sys.openat(parent.fd, parent.name, flags, mode);
+}
+
+fn statAnchored(anchor: Anchor, path: []const u8, follow: bool) !fsx.Stat {
+    const rel = try relOf(anchor, path);
+    if (rel.len == 0) return fsx.fstat(anchor.fd);
+    const parent = try parentFd(anchor, path);
+    defer parent.close();
+    return fsx.statAt(parent.fd, parent.name, follow);
+}
+
+fn kindAnchored(anchor: Anchor, path: []const u8) []const u8 {
+    const st = statAnchored(anchor, path, false) catch return "missing";
+    if (st.isLink()) return "symlink";
+    if (st.isDir()) return "dir";
+    if (st.isReg()) return "file";
+    return "other";
+}
+
+fn unlinkAnchored(anchor: Anchor, path: []const u8, flags: u32) !void {
+    const parent = try parentFd(anchor, path);
+    defer parent.close();
+    try sys.unlinkat(parent.fd, parent.name, flags);
+}
+
+fn renameAnchored(anchor: Anchor, old_path: []const u8, new_path: []const u8) !void {
+    const old_p = try parentFd(anchor, old_path);
+    defer old_p.close();
+    const new_p = try parentFd(anchor, new_path);
+    defer new_p.close();
+    try sys.renameat(old_p.fd, old_p.name, new_p.fd, new_p.name);
+}
+
+fn linkAnchored(anchor: Anchor, old_path: []const u8, new_path: []const u8) !void {
+    const old_p = try parentFd(anchor, old_path);
+    defer old_p.close();
+    const new_p = try parentFd(anchor, new_path);
+    defer new_p.close();
+    var zo: [sys.path_max:0]u8 = undefined;
+    var zn: [sys.path_max:0]u8 = undefined;
+    const left = try sys.z(&zo, old_p.name);
+    const right = try sys.z(&zn, new_p.name);
+    if (linux.errno(linux.linkat(old_p.fd, left.ptr, new_p.fd, right.ptr, 0)) != .SUCCESS) return error.Unexpected;
+}
+
+fn symlinkAnchored(anchor: Anchor, target: []const u8, path: []const u8) !void {
+    const parent = try parentFd(anchor, path);
+    defer parent.close();
+    var zt: [sys.path_max:0]u8 = undefined;
+    var zn: [sys.path_max:0]u8 = undefined;
+    const text = try sys.z(&zt, target);
+    const name = try sys.z(&zn, parent.name);
+    if (linux.errno(linux.symlinkat(text.ptr, parent.fd, name.ptr)) != .SUCCESS) return error.Unexpected;
+}
+
+fn fsyncAnchored(anchor: Anchor, path: []const u8) !void {
+    const fd = try openAnchored(anchor, path, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    try fsyncCloseFd(fd);
+}
+
+fn readlinkAnchored(a: Allocator, anchor: Anchor, path: []const u8) ![]u8 {
+    const parent = try parentFd(anchor, path);
+    defer parent.close();
+    var zb: [sys.path_max:0]u8 = undefined;
+    var buf: [sys.path_max]u8 = undefined;
+    const n = try sys.call(linux.readlinkat, .{ parent.fd, (try sys.z(&zb, parent.name)).ptr, &buf, buf.len });
+    if (n == buf.len) return error.NameTooLong;
+    return a.dupe(u8, buf[0..n]);
+}
+
+const Group = struct { dev: u64, ino: u64, nlink: u32, names: std.ArrayList([]const u8) };
+
+fn consider(a: Allocator, anchor: Anchor, groups: *std.ArrayList(Group), path: []const u8, why: *[]const u8) Error!void {
+    const info = statAnchored(anchor, path, false) catch |err| return failOs(a, why, err, path);
+    if (!info.isReg()) return;
+    for (groups.items) |*group| if (group.dev == info.dev and group.ino == info.ino) {
+        try group.names.append(a, path);
+        return;
+    };
+    var names: std.ArrayList([]const u8) = .empty;
+    try names.append(a, path);
+    try groups.append(a, .{ .dev = info.dev, .ino = info.ino, .nlink = info.nlink, .names = names });
+}
+
+fn collect(a: Allocator, anchor: Anchor, root: []const u8, skip_names: []const []const u8, groups: *std.ArrayList(Group), links: *std.ArrayList([]const u8), why: *[]const u8) Error!void {
+    var subdirs: std.ArrayList([]const u8) = .empty;
+    {
+        const fd = openAnchored(anchor, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return failOs(a, why, err, root);
+        defer sys.close(fd);
+        var it = fsx.DirIter.init(a, fd) catch |err| return failOs(a, why, err, root);
+        defer it.deinit(a);
+        while (true) {
+            const entry = it.next() catch |err| return failOs(a, why, err, root);
+            const item = entry orelse break;
+            if (isSkipped(item.name, skip_names)) continue;
+            const child = try std.fs.path.join(a, &.{ root, item.name });
+            const kind = kindAnchored(anchor, child);
+            if (std.mem.eql(u8, kind, "symlink")) {
+                try links.append(a, child);
+            } else if (std.mem.eql(u8, kind, "dir")) {
+                try subdirs.append(a, child);
+            } else if (std.mem.eql(u8, kind, "file")) {
+                try consider(a, anchor, groups, child, why);
+            }
+        }
+    }
+    for (subdirs.items) |dir| try collect(a, anchor, dir, skip_names, groups, links, why);
+}
+
+fn containsChunked(fd: fsx.fd_t, old: []const u8) !bool {
+    if (old.len == 0 or old.len > 4096) return error.Unexpected;
+    var carry: [4096]u8 = undefined;
+    var carry_len: usize = 0;
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = linux.read(fd, &buf, buf.len);
+        if (linux.errno(n) != .SUCCESS) return error.Unexpected;
+        if (n == 0) return false;
+        if (std.mem.indexOf(u8, buf[0..n], old) != null) return true;
+        if (carry_len > 0) {
+            var window: [4096 + 256]u8 = undefined;
+            const take = @min(old.len, n);
+            @memcpy(window[0..carry_len], carry[0..carry_len]);
+            @memcpy(window[carry_len .. carry_len + take], buf[0..take]);
+            if (std.mem.indexOf(u8, window[0 .. carry_len + take], old) != null) return true;
+        }
+        const keep = @min(old.len - 1, n);
+        if (keep > 0) @memcpy(carry[0..keep], buf[n - keep .. n]);
+        carry_len = keep;
+    }
+}
+
+fn discardPath(a: Allocator, anchor: Anchor, path: []const u8, why: *[]const u8) Error!void {
+    unlinkAnchored(anchor, path, 0) catch |err| switch (err) {
+        error.NotFound => return,
+        else => return failOs(a, why, err, path),
+    };
+}
+
+fn pathLess(_: void, left: []const u8, right: []const u8) bool {
+    return std.mem.order(u8, left, right) == .lt;
+}
+
+fn recoverTree(a: Allocator, anchor: Anchor, opts: Options, why: *[]const u8) Error!void {
+    var readies: std.ArrayList([]const u8) = .empty;
+    try sweepReady(a, anchor, anchor.path, &readies, true, why);
+    for (readies.items) |ready| {
+        const inode = readyInode(ready) orelse continue;
+        const parent = std.fs.path.dirname(ready) orelse ".";
+        var window = try openWritable(a, anchor, parent, why);
+        const defer_dir: ?[]const u8 = if (window.ticket != null) parent else null;
+        var names: std.ArrayList([]const u8) = .empty;
+        namesOnInode(a, anchor, anchor.path, opts.skip_names, inode, ready, &names, why) catch |err| {
+            window.finish(parent, why) catch {};
+            return err;
+        };
+        if (names.items.len == 0) {
+            discardPath(a, anchor, ready, why) catch |err| {
+                window.finish(parent, why) catch {};
+                return err;
+            };
+            try window.finish(parent, why);
+            continue;
+        }
+        std.mem.sort([]const u8, names.items, {}, pathLess);
+        commitNames(a, anchor, names.items, ready, defer_dir, opts, why) catch |err| {
+            window.finish(parent, why) catch {};
+            return err;
+        };
+        try window.finish(parent, why);
+    }
+    var gone: std.ArrayList([]const u8) = .empty;
+    try sweepReady(a, anchor, anchor.path, &gone, false, why);
+}
+
+fn readyInode(ready: []const u8) ?u64 {
+    const base = std.fs.path.basename(ready);
+    if (base.len < 2 or base[0] != '.') return null;
+    const rest = base[1..];
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    if (!std.mem.eql(u8, rest[dot + 1 ..], "ebsr-ready")) return null;
+    return std.fmt.parseInt(u64, rest[0..dot], 10) catch null;
+}
+
+fn sweepReady(a: Allocator, anchor: Anchor, root: []const u8, found: *std.ArrayList([]const u8), keep_ready: bool, why: *[]const u8) Error!void {
+    var subdirs: std.ArrayList([]const u8) = .empty;
+    {
+        const fd = openAnchored(anchor, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return failOs(a, why, err, root);
+        defer sys.close(fd);
+        var it = fsx.DirIter.init(a, fd) catch |err| return failOs(a, why, err, root);
+        defer it.deinit(a);
+        while (true) {
+            const entry = it.next() catch |err| return failOs(a, why, err, root);
+            const item = entry orelse break;
+            const child = try std.fs.path.join(a, &.{ root, item.name });
+            const kind = kindAnchored(anchor, child);
+            if (std.mem.eql(u8, kind, "symlink")) continue;
+            if (std.mem.eql(u8, kind, "dir")) {
+                try subdirs.append(a, child);
+                continue;
+            }
+            if (keep_ready and std.mem.startsWith(u8, item.name, ".") and std.mem.endsWith(u8, item.name, ".ebsr-ready")) {
+                try found.append(a, child);
+            } else if (!std.mem.endsWith(u8, item.name, ".ebsr-ready")) {
+                for (private_suffixes) |suffix| {
+                    if (std.mem.endsWith(u8, item.name, suffix)) {
+                        try discardPath(a, anchor, child, why);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for (subdirs.items) |dir| try sweepReady(a, anchor, dir, found, keep_ready, why);
+}
+
+fn namesOnInode(a: Allocator, anchor: Anchor, root: []const u8, skip_names: []const []const u8, inode: u64, ready: []const u8, names: *std.ArrayList([]const u8), why: *[]const u8) Error!void {
+    var subdirs: std.ArrayList([]const u8) = .empty;
+    {
+        const fd = openAnchored(anchor, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return failOs(a, why, err, root);
+        defer sys.close(fd);
+        var it = fsx.DirIter.init(a, fd) catch |err| return failOs(a, why, err, root);
+        defer it.deinit(a);
+        while (true) {
+            const entry = it.next() catch |err| return failOs(a, why, err, root);
+            const item = entry orelse break;
+            if (isSkipped(item.name, skip_names)) continue;
+            const child = try std.fs.path.join(a, &.{ root, item.name });
+            if (std.mem.eql(u8, child, ready)) continue;
+            const kind = kindAnchored(anchor, child);
+            if (std.mem.eql(u8, kind, "symlink")) continue;
+            if (std.mem.eql(u8, kind, "dir")) {
+                try subdirs.append(a, child);
+                continue;
+            }
+            if (!std.mem.eql(u8, kind, "file")) continue;
+            const info = statAnchored(anchor, child, false) catch continue;
+            if (info.isReg() and info.ino == inode) try names.append(a, child);
+        }
+    }
+    for (subdirs.items) |dir| try namesOnInode(a, anchor, dir, skip_names, inode, ready, names, why);
+}
+
+fn relocateAnchored(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, opts: Options, why: *[]const u8) Error!void {
+    try dirseal.finishTree(a, anchor.path, why);
+    if (std.mem.eql(u8, old, new)) return;
+    try recoverTree(a, anchor, opts, why);
+    var groups: std.ArrayList(Group) = .empty;
+    var links: std.ArrayList([]const u8) = .empty;
+    try collect(a, anchor, anchor.path, opts.skip_names, &groups, &links, why);
+    for (groups.items) |group| {
+        if (group.nlink != group.names.items.len) {
+            why.* = try a.print("{s} has {d} hard links and this tree holds {d}; refusing to split them", .{ group.names.items[0], group.nlink, group.names.items.len });
+            return error.Refused;
+        }
+        const fd = openAnchored(anchor, group.names.items[0], .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| return failOs(a, why, err, group.names.items[0]);
+        const info = fsx.fstat(fd) catch |err| {
+            sys.close(fd);
+            return failOs(a, why, err, group.names.items[0]);
+        };
+        if (info.size > opts.max_bytes) {
+            const found = containsChunked(fd, old) catch |err| {
+                sys.close(fd);
+                return failOs(a, why, err, group.names.items[0]);
+            };
+            sys.close(fd);
+            if (!found) continue;
+            why.* = try a.print("{s} is larger than 1 GiB and records the generation path", .{group.names.items[0]});
+            return error.Refused;
+        }
+        const data = fsx.readAll(a, fd, opts.max_bytes) catch |err| {
+            sys.close(fd);
+            return failOs(a, why, err, group.names.items[0]);
+        };
+        sys.close(fd);
+        if (std.mem.indexOf(u8, data, old) == null) continue;
+        if (opts.mode == .elf_safe and isPycachePath(group.names.items[0])) {
+            if (opts.drop_stale_pycache) {
+                for (group.names.items) |p| {
+                    const parent = std.fs.path.dirname(p) orelse ".";
+                    var window = try openWritable(a, anchor, parent, why);
+                    unlinkAnchored(anchor, p, 0) catch |err| {
+                        window.finish(parent, why) catch {};
+                        return failOs(a, why, err, p);
+                    };
+                    try window.finish(parent, why);
+                }
+            }
+            continue;
+        }
+        const updated = try rewriteBytes(a, data, old, new, group.names.items[0], opts, why);
+        if (std.mem.eql(u8, updated, data)) continue;
+        try publish(a, anchor, group.names.items, updated, opts, why);
+    }
+    for (links.items) |link| if (std.mem.eql(u8, kindAnchored(anchor, link), "symlink")) try rewriteSymlink(a, anchor, link, old, new, why);
+}
+
+/// Rewrite all references to `old` inside `root` to `new`.
+pub fn relocateTree(a: Allocator, root: []const u8, old: []const u8, new: []const u8, opts: Options, why: *[]const u8) Error!void {
+    if (std.mem.eql(u8, old, new)) return;
+    const fd = dirseal.openDirLong(root, false) catch |err| return failOs(a, why, err, root);
+    defer sys.close(fd);
+    try relocateAnchored(a, .{ .fd = fd, .path = root }, old, new, opts, why);
+}
+
+/// Rewrite all references to `old` under an already-open directory descriptor `dir`
+/// for `root` (opened `O_DIRECTORY | O_NOFOLLOW`).
+pub fn relocateTreePinned(a: Allocator, dir: sys.fd_t, root: []const u8, old: []const u8, new: []const u8, opts: Options, why: *[]const u8) Error!void {
+    try relocateAnchored(a, .{ .fd = dir, .path = root }, old, new, opts, why);
+}
+
+/// Scan `root` without modifying any file, classifying how `old` appears.
+pub fn scanTree(a: Allocator, root: []const u8, old: []const u8, opts: Options, why: *[]const u8) Error!ScanReport {
+    var report: ScanReport = .{};
+    const fd = dirseal.openDirLong(root, false) catch |err| return failOs(a, why, err, root);
+    defer sys.close(fd);
+    const anchor: Anchor = .{ .fd = fd, .path = root };
+    var groups: std.ArrayList(Group) = .empty;
+    var links: std.ArrayList([]const u8) = .empty;
+    try collect(a, anchor, root, opts.skip_names, &groups, &links, why);
+    for (groups.items) |group| {
+        const p = group.names.items[0];
+        const f = openAnchored(anchor, p, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| return failOs(a, why, err, p);
+        defer sys.close(f);
+        const info = fsx.fstat(f) catch |err| return failOs(a, why, err, p);
+        if (info.size > opts.max_bytes) {
+            if (containsChunked(f, old) catch false) {
+                report.binary_files += 1;
+                report.has_binary_prefix_refs = true;
+            }
+            continue;
+        }
+        const data = fsx.readAll(a, f, opts.max_bytes) catch |err| return failOs(a, why, err, p);
+        if (std.mem.indexOf(u8, data, old) == null) continue;
+        if (isPycachePath(p)) {
+            report.pycache_files += 1;
+        } else if (std.mem.indexOfScalar(u8, data, 0) != null) {
+            report.binary_files += 1;
+            report.has_binary_prefix_refs = true;
+            if (data.len >= 4 and std.mem.eql(u8, data[0..4], "\x7fELF")) report.elf_files += 1;
+        } else {
+            report.text_files += 1;
+            if (std.mem.startsWith(u8, data, "#!")) {
+                const nl = std.mem.indexOfScalar(u8, data, '\n') orelse data.len;
+                const line_len = std.mem.trimEnd(u8, data[0..nl], "\r").len;
+                if (line_len > report.max_shebang_len) report.max_shebang_len = line_len;
+            }
+        }
+    }
+    for (links.items) |link| {
+        const target = readlinkAnchored(a, anchor, link) catch continue;
+        if (std.mem.indexOf(u8, target, old) != null) report.symlinks += 1;
+    }
+    return report;
+}
+
+test "elf_safe skips pycache, preserves tail-merged dynstr via slash padding, and checks shebang length" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var why: []const u8 = "";
+
+    // 1. .pyc is untouched by elf_safe binary rewrite
+    const pyc = "magic\x00/home/alice/eessi/lib/foo.py\x00";
+    const pyc_out = try rewriteBytes(a, pyc, "/home/alice/eessi", "/home/bob/eessi", "__pycache__/foo.cpython-312.pyc", .{ .mode = .elf_safe }, &why);
+    try std.testing.expectEqualStrings(pyc, pyc_out);
+
+    // 2. Shebang exceeding 127 bytes is refused in elf_safe mode
+    const long_new = "/very/long/project/storage/cluster/group/alpha/beta/gamma/delta/epsilon/zeta/eta/theta/iota/kappa/lambda/mu/nu/xi/omicron/eessi";
+    try std.testing.expectError(error.Refused, rewriteBytes(a, "#!/home/a/eessi/bin/python3\nprint(1)\n", "/home/a/eessi", long_new, "bin/tool", .{ .mode = .elf_safe }, &why));
+    try std.testing.expect(std.mem.indexOf(u8, why, "shebang") != null);
+
+    // 3. Synthetic ELF with tail-merged .dynstr: RPATH="/home/alice/eessi/lib/libfoo.so", DT_NEEDED="libfoo.so"
+    const dynstr = "\x00/home/alice/eessi/lib/libfoo.so\x00";
+    var elf_buf = std.mem.zeroes([512]u8);
+    @memcpy(elf_buf[0..4], "\x7fELF");
+    elf_buf[4] = 2;
+    elf_buf[5] = 1;
+    std.mem.writeInt(u16, elf_buf[16..18], 3, .little);
+    std.mem.writeInt(u16, elf_buf[18..20], 62, .little);
+    std.mem.writeInt(u64, elf_buf[32..40], 64, .little);
+    std.mem.writeInt(u16, elf_buf[54..56], 56, .little);
+    std.mem.writeInt(u16, elf_buf[56..58], 2, .little);
+    std.mem.writeInt(u32, elf_buf[64..68], 1, .little); // PT_LOAD
+    std.mem.writeInt(u64, elf_buf[64 + 32 ..][0..8], 512, .little);
+    std.mem.writeInt(u32, elf_buf[120..124], 2, .little); // PT_DYNAMIC
+    std.mem.writeInt(u64, elf_buf[120 + 8 ..][0..8], 176, .little);
+    std.mem.writeInt(u64, elf_buf[120 + 32 ..][0..8], 80, .little);
+    std.mem.writeInt(u64, elf_buf[176..184], 5, .little); // DT_STRTAB
+    std.mem.writeInt(u64, elf_buf[184..192], 256, .little);
+    std.mem.writeInt(u64, elf_buf[192..200], 10, .little); // DT_STRSZ
+    std.mem.writeInt(u64, elf_buf[200..208], dynstr.len, .little);
+    std.mem.writeInt(u64, elf_buf[208..216], 15, .little); // DT_RPATH
+    std.mem.writeInt(u64, elf_buf[216..224], 1, .little);
+    std.mem.writeInt(u64, elf_buf[224..232], 1, .little); // DT_NEEDED
+    std.mem.writeInt(u64, elf_buf[232..240], 23, .little); // "libfoo.so"
+    @memcpy(elf_buf[256 .. 256 + dynstr.len], dynstr);
+
+    // With slash padding enabled, shortening "/home/alice/eessi" -> "/home/bob/eessi" keeps DT_NEEDED="libfoo.so" intact!
+    const padded = try rewriteBytes(a, &elf_buf, "/home/alice/eessi", "/home/bob/eessi", "libdemo.so", .{ .mode = .elf_safe, .allow_equal_len_slash_pad = true }, &why);
+    const parsed = try elf_mod.parseBytes(a, padded);
+    try std.testing.expectEqualStrings("libfoo.so", parsed.needed[0]);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.rpath.?, "bob") != null);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.rpath.?, "alice") == null);
+
+    // With slash padding disabled, tail-merged .dynstr is refused cleanly instead of corrupting DT_NEEDED!
+    try std.testing.expectError(error.Refused, rewriteBytes(a, &elf_buf, "/home/alice/eessi", "/home/bob/eessi", "libdemo.so", .{ .mode = .elf_safe, .allow_equal_len_slash_pad = false }, &why));
+    try std.testing.expect(std.mem.indexOf(u8, why, "tail-merges") != null);
+}
+
+test "scanTree and relocateTree drop stale pycache and rewrite text, symlinks, and longer text-only prefixes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root_path = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-relocate-{d}", .{ cwd, linux.getpid() });
+    defer fsx.deleteTree(a, fsx.cwd, root_path) catch {};
+
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = linux.mkdirat(fsx.cwd, (try sys.z(&zb, root_path)).ptr, 0o755);
+    const bin_dir = try std.fmt.allocPrint(a, "{s}/bin", .{root_path});
+    const lib_dir = try std.fmt.allocPrint(a, "{s}/lib", .{root_path});
+    const py_dir = try std.fmt.allocPrint(a, "{s}/lib/__pycache__", .{root_path});
+    _ = try sys.result(linux.mkdirat(fsx.cwd, (try sys.z(&zb, bin_dir)).ptr, 0o755));
+    _ = try sys.result(linux.mkdirat(fsx.cwd, (try sys.z(&zb, lib_dir)).ptr, 0o755));
+    _ = try sys.result(linux.mkdirat(fsx.cwd, (try sys.z(&zb, py_dir)).ptr, 0o755));
+
+    const script_path = try std.fmt.allocPrint(a, "{s}/run.sh", .{bin_dir});
+    {
+        const fd = try sys.openat(fsx.cwd, script_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o755);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "#!/home/a/eb/bin/sh\necho /home/a/eb/data\n");
+    }
+
+    const pyc_path = try std.fmt.allocPrint(a, "{s}/mod.cpython-312.pyc", .{py_dir});
+    {
+        const fd = try sys.openat(fsx.cwd, pyc_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "magic\x00/home/a/eb/lib/mod.py\x00");
+    }
+
+    const link_path = try std.fmt.allocPrint(a, "{s}/current", .{root_path});
+    var tb: [sys.path_max:0]u8 = undefined;
+    var lb: [sys.path_max:0]u8 = undefined;
+    _ = try sys.result(linux.symlinkat((try sys.z(&tb, "/home/a/eb/share")).ptr, fsx.cwd, (try sys.z(&lb, link_path)).ptr));
+
+    var why: []const u8 = "";
+    const rep = try scanTree(a, root_path, "/home/a/eb", .{ .mode = .elf_safe }, &why);
+    try std.testing.expect(!rep.has_binary_prefix_refs);
+    try std.testing.expectEqual(@as(usize, 1), rep.text_files);
+    try std.testing.expectEqual(@as(usize, 1), rep.pycache_files);
+    try std.testing.expectEqual(@as(usize, 1), rep.symlinks);
+
+    // Pure text + symlink + pycache tree allows relocating to a LONGER prefix!
+    const long_dest = "/projects/group-alpha/eessi-local";
+    try relocateTree(a, root_path, "/home/a/eb", long_dest, .{ .mode = .elf_safe, .drop_stale_pycache = true }, &why);
+
+    const script_fd = try fsx.openRegular(fsx.cwd, script_path, false);
+    defer sys.close(script_fd.fd);
+    const script_after = try fsx.readAll(a, script_fd.fd, 4096);
+    try std.testing.expectEqualStrings("#!/projects/group-alpha/eessi-local/bin/sh\necho /projects/group-alpha/eessi-local/data\n", script_after);
+
+    const link_after = try readlinkAnchored(a, .{ .fd = fsx.cwd, .path = cwd }, link_path);
+    try std.testing.expectEqualStrings("/projects/group-alpha/eessi-local/share", link_after);
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, pyc_path, false));
+}

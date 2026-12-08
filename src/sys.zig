@@ -444,6 +444,29 @@ pub fn getuid() linux.uid_t {
     return linux.getuid();
 }
 
+/// The real group id of this process, getgid(2).
+pub fn getgid() linux.gid_t {
+    return linux.getgid();
+}
+
+/// The effective group id of this process, getegid(2).
+pub fn getegid() linux.gid_t {
+    return linux.getegid();
+}
+
+/// Supplementary group ids of this process, getgroups(2).
+/// Returns the slice written into `out`, or `error.InvalidArgument` if `out`
+/// is too small for the process's supplementary groups.
+pub fn getgroups(out: []linux.gid_t) Error![]linux.gid_t {
+    const rc = try call(linux.getgroups, .{ out.len, out.ptr });
+    return out[0..rc];
+}
+
+/// The number of supplementary groups of this process, getgroups(0, NULL).
+pub fn getgroupsCount() Error!usize {
+    return call(linux.getgroups, .{ @as(usize, 0), @as([*]linux.gid_t, undefined) });
+}
+
 test "describe prints the errno the kernel gave, as Python's OSError does" {
     _ = map(@bitCast(@as(isize, -@as(isize, @backingInt(linux.E.DQUOT))))) catch |err| {
         try std.testing.expectEqual(error.NoSpace, err);

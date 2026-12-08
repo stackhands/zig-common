@@ -997,3 +997,304 @@ test "creating the gate in a read-only directory names .lock" {
     try std.testing.expectEqualStrings(want_gate, note.path);
     try std.testing.expectEqualStrings("[Errno 13] Permission denied", note.text);
 }
+
+// ---- shared project lock: group-owned gate and POSIX record lock -----------
+
+/// True when this process is root, its real or effective gid is `gid`, or
+/// `gid` appears in the supplementary groups returned by `getgroups(2)`.
+pub fn callerInGroup(gid: linux.gid_t) bool {
+    if (linux.geteuid() == 0) return true;
+    if (sys.getegid() == gid or sys.getgid() == gid) return true;
+    var small: [64]linux.gid_t = undefined;
+    if (sys.getgroups(&small)) |list| {
+        for (list) |g| if (g == gid) return true;
+        return false;
+    } else |_| {}
+    const n = sys.getgroupsCount() catch return false;
+    if (n == 0) return false;
+    const big = std.heap.page_allocator.alloc(linux.gid_t, n) catch return false;
+    defer std.heap.page_allocator.free(big);
+    const list = sys.getgroups(big) catch return false;
+    for (list) |g| if (g == gid) return true;
+    return false;
+}
+
+/// Regular file with group `gid`, one link, no world bits (`0007`), and both
+/// owner and group read-write (`0660`).
+pub fn groupOk(st: fsx.Stat, gid: linux.gid_t) bool {
+    return st.isReg() and st.gid == gid and st.nlink == 1 and (st.mode & 0o007) == 0 and (st.mode & 0o660) == 0o660;
+}
+
+/// A shared project state root's lock. Like `RootLock`, it pairs an `flock`
+/// gate (`.lock`) with a POSIX record-lock sidecar (`.lock.posix`), but allows
+/// any member of `gid` to serialize writers without sharing a uid.
+///
+/// Lock files are born atomically via a sibling temporary file (`fchown(-1, gid)`,
+/// `fchmod(0o660)`, `linkat`, `unlinkat`), so a restrictive `umask 0077` never
+/// leaves a `0600` lock file visible to colleagues. An existing lock file is
+/// validated for `gid`, `nlink == 1`, no world bits, and mode `0660`, and
+/// `fchmod` is called only when the caller owns the file.
+pub const GroupLock = struct {
+    /// STATE_ROOT/.lock, with the flock held.
+    gate: fsx.fd_t,
+    /// STATE_ROOT/.lock.posix, with the record lock held.
+    posix: fsx.fd_t,
+    /// The process that took the lock.
+    owner: linux.pid_t,
+    /// The group id that owns the project state directory.
+    gid: linux.gid_t,
+
+    pub const AcquireError = Error || error{
+        /// Another holder kept a lock past `timeout_ms`.
+        Busy,
+        /// The calling process does not belong to `gid`.
+        NotGroupMember,
+        /// `state_root` does not have group `gid` or is world-writable.
+        NotGroupDir,
+        /// STATE_ROOT/.lock.posix is not a safe group-owned 0660 regular file.
+        NotGroupLock,
+        /// STATE_ROOT/.lock is not a safe group-owned 0660 regular file.
+        GateNotGroupLock,
+        OutOfMemory,
+    };
+
+    const gate_name = ".lock";
+    const sidecar_name = ".lock.posix";
+
+    fn takeFlock(fd: fsx.fd_t, deadline_ms: ?i64) AcquireError!void {
+        const d = deadline_ms orelse {
+            _ = lockCall(lock_ops.flock, .{ fd, @as(i32, std.posix.LOCK.EX) }) catch |err| return noted(err, null);
+            return;
+        };
+        while (true) {
+            const rc = lock_ops.flock(fd, std.posix.LOCK.EX | std.posix.LOCK.NB);
+            switch (linux.errno(rc)) {
+                .SUCCESS => return,
+                .INTR => continue,
+                .AGAIN, .ACCES => {},
+                else => return noted(mapped(rc), null),
+            }
+            if (try pauseMs(d)) return error.Busy;
+        }
+    }
+
+    fn takeRecord(fd: fsx.fd_t, deadline_ms: ?i64) AcquireError!void {
+        var fl: linux.Flock = std.mem.zeroes(linux.Flock);
+        fl.type = linux.F.WRLCK;
+        fl.whence = 0;
+        const cmd: i32 = if (deadline_ms == null) linux.F.SETLKW else linux.F.SETLK;
+        while (true) {
+            const rc = lock_ops.fcntl(fd, cmd, @intFromPtr(&fl));
+            switch (linux.errno(rc)) {
+                .SUCCESS => return,
+                .INTR => continue,
+                .AGAIN, .ACCES => if (deadline_ms) |d| {
+                    if (try pauseMs(d)) return error.Busy;
+                } else return noted(mapped(rc), null),
+                else => return noted(mapped(rc), null),
+            }
+        }
+    }
+
+    fn pauseMs(deadline_ms: i64) Error!bool {
+        const left = deadline_ms - nowMs();
+        if (left <= 0) return true;
+        var ts: linux.timespec = .{ .sec = 0, .nsec = @intCast(@min(left, 20) * std.time.ns_per_ms) };
+        _ = linux.nanosleep(&ts, null);
+        return false;
+    }
+
+    /// Lock `state_root/.lock` and `state_root/.lock.posix` for group `gid`.
+    /// Creates `state_root` if missing with mode `02770` and group `gid`.
+    pub fn acquire(gpa: Allocator, state_root: []const u8, gid: linux.gid_t, timeout_ms: ?u32) AcquireError!GroupLock {
+        if (!callerInGroup(gid)) return error.NotGroupMember;
+        const atomic = @import("atomic.zig");
+        const root = RootLock.withoutTrailingSlashes(state_root);
+        sys.last_errno = .SUCCESS;
+        clearOsFailure();
+        preflightRoot(root) catch |err| return noted(err, root);
+        const existed = blk: {
+            if (fsx.statAt(fsx.cwd, root, false)) |_| break :blk true else |_| break :blk false;
+        };
+        var failed_path: ?[]const u8 = null;
+        atomic.makedirsTracked(root, &failed_path) catch |err| return noted(err, failed_path orelse root);
+        const dir = fsx.openDir(fsx.cwd, root, false) catch |err| return noted(err, root);
+        defer sys.close(dir);
+        if (!existed) {
+            const created_st = fsx.fstat(dir) catch |err| return noted(err, root);
+            if (created_st.gid != gid) {
+                sys.fchown(dir, @bitCast(@as(i32, -1)), gid) catch |err| return noted(err, root);
+            }
+            if (created_st.uid == linux.geteuid()) {
+                sys.fchmod(dir, 0o2770) catch |err| return noted(err, root);
+            }
+        }
+        const st = fsx.fstat(dir) catch |err| return noted(err, root);
+        if (!st.isDir() or st.gid != gid or (st.mode & 0o002) != 0) return error.NotGroupDir;
+        return acquireFd(gpa, dir, root, gid, timeout_ms);
+    }
+
+    /// Lock `.lock` and `.lock.posix` inside an already-open group directory.
+    pub fn acquireFd(gpa: Allocator, dir: fsx.fd_t, root: []const u8, gid: linux.gid_t, timeout_ms: ?u32) AcquireError!GroupLock {
+        if (!callerInGroup(gid)) return error.NotGroupMember;
+        const dir_st = fsx.fstat(dir) catch |err| return noted(err, root);
+        if (!dir_st.isDir() or dir_st.gid != gid or (dir_st.mode & 0o002) != 0) return error.NotGroupDir;
+        const deadline: ?i64 = if (timeout_ms) |t| nowMs() + t else null;
+        const gate = (try openGroupLockFile(gpa, dir, root, gate_name, gid)) orelse return error.GateNotGroupLock;
+        errdefer sys.close(gate);
+        try takeFlock(gate, deadline);
+        const posix = (try openGroupLockFile(gpa, dir, root, sidecar_name, gid)) orelse return error.NotGroupLock;
+        errdefer sys.close(posix);
+        try takeRecord(posix, deadline);
+        if (!try isSoleGroupLink(dir, root, gate_name, gate, gid)) return error.GateNotGroupLock;
+        _ = lockCall(lock_ops.ftruncate, .{ gate, @as(i64, 0) }) catch |err| return noted(err, null);
+        var buf: [24]u8 = undefined;
+        const line = std.mem.print(&buf, "{d}\n", .{linux.getpid()}) catch unreachable;
+        const n = lockCall(lock_ops.write, .{ gate, line }) catch |err| return noted(err, null);
+        if (n != line.len) return noted(error.NoSpace, null);
+        return .{ .gate = gate, .posix = posix, .owner = linux.getpid(), .gid = gid };
+    }
+
+    fn openGroupLockFile(gpa: Allocator, dir: fsx.fd_t, root: []const u8, name: [:0]const u8, gid: linux.gid_t) (Error || Allocator.Error)!?fsx.fd_t {
+        var attempt: u8 = 0;
+        while (attempt < 4) : (attempt += 1) {
+            if (fsx.statAt(dir, name, false)) |st| {
+                if (!st.isReg() or st.nlink != 1 or st.gid != gid or (st.mode & 0o007) != 0) return null;
+                const fd = sys.openat(dir, name, .{
+                    .ACCMODE = .RDWR,
+                    .NOFOLLOW = true,
+                    .NONBLOCK = true,
+                }, 0) catch |err| switch (err) {
+                    error.NotFound => continue,
+                    error.SymLink, error.IsDir => return null,
+                    else => |e| return notedUnder(e, root, name),
+                };
+                errdefer sys.close(fd);
+                const fst = fsx.fstat(fd) catch |err| return noted(err, null);
+                if (fst.uid == linux.geteuid() and (fst.mode & 0o777) != 0o660) {
+                    sys.fchmod(fd, 0o660) catch |err| return noted(err, null);
+                }
+                if (try isSoleGroupLink(dir, root, name, fd, gid)) return fd;
+                sys.close(fd);
+                return null;
+            } else |err| switch (err) {
+                error.NotFound => {},
+                else => |e| return notedUnder(e, root, name),
+            }
+
+            // Atomic group-visible birth: prepare 0660 + gid before linking into `name`.
+            const tag = try fsx.tempTag(gpa);
+            defer gpa.free(tag);
+            const tmp = try gpa.print(".{s}.{s}.tmp", .{ name, tag });
+            defer gpa.free(tmp);
+            const fd = sys.openat(dir, tmp, .{
+                .ACCMODE = .RDWR,
+                .CREAT = true,
+                .EXCL = true,
+                .NOFOLLOW = true,
+                .NONBLOCK = true,
+            }, 0o600) catch |err| switch (err) {
+                error.Exists => continue,
+                else => |e| return notedUnder(e, root, name),
+            };
+            var cleanup_tmp = true;
+            defer if (cleanup_tmp) {
+                const saved = sys.last_errno;
+                defer sys.last_errno = saved;
+                sys.unlinkat(dir, tmp, 0) catch {};
+            };
+            errdefer sys.close(fd);
+
+            const created_st = fsx.fstat(fd) catch |err| return noted(err, null);
+            if (created_st.gid != gid) {
+                sys.fchown(fd, @bitCast(@as(i32, -1)), gid) catch |err| return noted(err, null);
+            }
+            sys.fchmod(fd, 0o660) catch |err| return noted(err, null);
+
+            var zt: [sys.path_max:0]u8 = undefined;
+            var zn: [sys.path_max:0]u8 = undefined;
+            const ztmp = try sys.z(&zt, tmp);
+            const zname = try sys.z(&zn, name);
+            const link_rc = linux.linkat(dir, ztmp.ptr, dir, zname.ptr, 0);
+            const link_e = linux.errno(link_rc);
+            if (link_e == .EXIST) {
+                // Another group member won the birth race; discard tmp and open winner.
+                sys.close(fd);
+                continue;
+            }
+            if (link_e != .SUCCESS) {
+                const mapped_err = mapped(link_rc);
+                return notedUnder(mapped_err, root, name);
+            }
+            sys.unlinkat(dir, tmp, 0) catch |err| return notedUnder(err, root, tmp);
+            cleanup_tmp = false;
+            if (try isSoleGroupLink(dir, root, name, fd, gid)) return fd;
+            sys.close(fd);
+            return null;
+        }
+        return null;
+    }
+
+    fn isSoleGroupLink(dir: fsx.fd_t, root: []const u8, name: []const u8, fd: fsx.fd_t, gid: linux.gid_t) Error!bool {
+        const st = fsx.fstat(fd) catch |err| return noted(err, null);
+        if (!groupOk(st, gid)) return false;
+        const at = fsx.statAt(dir, name, false) catch |err| switch (err) {
+            error.NotFound => return false,
+            else => |e| return notedUnder(e, root, name),
+        };
+        return at.dev == st.dev and at.ino == st.ino and at.nlink == 1;
+    }
+
+    /// Unlock the record lock, close its descriptor, then unlock and close
+    /// the gate, matching `RootLock.release`.
+    pub fn release(l: GroupLock) sys.Error!void {
+        const as_root: RootLock = .{ .gate = l.gate, .posix = l.posix, .owner = l.owner };
+        return as_root.release();
+    }
+};
+
+test "GroupLock births 0660 locks under umask 0077 and enforces group safety" {
+    const gpa = std.testing.allocator;
+    var pb: [sys.path_max]u8 = undefined;
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const base = try std.mem.print(&pb, "{s}/.zig-cache/zig-common-grouplock-{d}", .{ cwd, linux.getpid() });
+    defer fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+
+    const my_gid = sys.getegid();
+    try std.testing.expect(callerInGroup(my_gid));
+
+    // Restrictive umask must not produce 0600 lock files.
+    const old_umask: u32 = @intCast(linux.syscall1(.umask, 0o077));
+    defer _ = linux.syscall1(.umask, old_umask);
+
+    const first = try GroupLock.acquire(gpa, base, my_gid, 0);
+    const gate_st = try fsx.fstat(first.gate);
+    const posix_st = try fsx.fstat(first.posix);
+    try std.testing.expectEqual(@as(u32, 0o660), gate_st.perm());
+    try std.testing.expectEqual(@as(u32, 0o660), posix_st.perm());
+    try std.testing.expectEqual(my_gid, gate_st.gid);
+    try std.testing.expectEqual(@as(u32, 1), gate_st.nlink);
+
+    // Second concurrent holder is refused with Busy.
+    try std.testing.expectError(error.Busy, GroupLock.acquire(gpa, base, my_gid, 0));
+    try first.release();
+
+    // Re-acquiring existing 0660 lock files works cleanly.
+    const second = try GroupLock.acquire(gpa, base, my_gid, 0);
+    try second.release();
+
+    // World-writable state root is refused with NotGroupDir.
+    var zb: [sys.path_max:0]u8 = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, base)).ptr, 0o2777)));
+    try std.testing.expectError(error.NotGroupDir, GroupLock.acquire(gpa, base, my_gid, 0));
+    _ = linux.fchmodat(fsx.cwd, (try sys.z(&zb, base)).ptr, 0o2770);
+
+    // Unrelated gid is refused with NotGroupMember (when non-root).
+    if (linux.geteuid() != 0) {
+        const fake_gid: linux.gid_t = 0x7fff_fff0;
+        if (!callerInGroup(fake_gid)) {
+            try std.testing.expectError(error.NotGroupMember, GroupLock.acquire(gpa, base, fake_gid, 0));
+        }
+    }
+}
