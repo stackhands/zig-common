@@ -35,6 +35,10 @@ pub const dirseal = @import("dirseal.zig");
 pub const relocate = @import("relocate.zig");
 /// Crash-aware sibling directory exchange (`renameat2 RENAME_EXCHANGE` + fallback).
 pub const swap = @import("swap.zig");
+/// Monotonic clock, proleptic Gregorian civil dates, and RFC 3339 UTC formatting.
+pub const time = @import("time.zig");
+/// Parsing `/proc/self/mountinfo` entries with kernel octal unescaping.
+pub const mountinfo = @import("mountinfo.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

@@ -41,9 +41,9 @@ DEFAULT_FORBID = [
     r"scratch-shar[e]d",
     r"scratch-nod[e]",
     r"eblocalinstal[l]",
-    r"chatgpt\.com",
-    r"claude\.ai",
-    r"perplexity\.ai",
+    r"chatgp[t]\.com",
+    r"claud[e]\.ai",
+    r"perplexit[y]\.ai",
 ]
 
 SCRIPTED_ANCHORS = ("api/",)
@@ -102,6 +102,9 @@ def check_site(root, forbid, exempt=()):
                 errors.append(f"{where}: link to a generated .rst file: {href}")
             parts = urllib.parse.urlsplit(href)
             if parts.scheme or href.startswith("//") or href.startswith(("mailto:", "data:", "javascript:")):
+                continue
+            if parts.path.startswith("/"):
+                errors.append(f"{where}: root-relative link: {href}")
                 continue
             target_rel = rel if not parts.path else os.path.normpath(
                 os.path.join(os.path.dirname(rel), urllib.parse.unquote(parts.path))

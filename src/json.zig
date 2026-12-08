@@ -946,3 +946,16 @@ test "an integer past i64 is an error, not a rounded float" {
     try std.testing.expectEqual(Py{ .float = 1e19 }, try toPy(a, try parse(a, "1e19")));
     try std.testing.expectEqual(Py{ .float = 3.0 }, try toPy(a, try parse(a, "3.0")));
 }
+
+test "fuzz json parse" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [512]u8 = undefined;
+            const n = smith.slice(&buf);
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            const parsed = parse(arena_state.allocator(), buf[0..n]) catch return;
+            _ = toPy(arena_state.allocator(), parsed) catch {};
+        }
+    }.run, .{});
+}
