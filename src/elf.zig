@@ -415,6 +415,9 @@ pub fn parseBytes(a: Allocator, data: []const u8) ParseError!Elf {
 /// The ELF machine of this build, which is the node's.
 pub fn hostMachine() u16 {
     return switch (builtin.cpu.arch) {
+        .x86 => 3,
+        .powerpc64le => 21,
+        .arm => 40,
         .x86_64 => 62,
         .aarch64 => 183,
         .riscv64 => 243,
