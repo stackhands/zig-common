@@ -2,13 +2,16 @@
 
 | zig-common | Zig | tools built on it |
 |---|---|---|
+| 0.16.0 | 0.17.1 | eb-local, eb-keep-logs and eessi-arch-guard on their next releases (`atomicWriteAtWhy` reports a failed `atomicWriteAt` step with the OSError text Python prints; `fsx.DirIter` returns `error.Unexpected` for a malformed directory record); eb-keep-logs builds against it in CI |
+| 0.15.0 | 0.17.1 | eb-local, eb-keep-logs and eessi-arch-guard on their next releases (`fsx.Stat.atime`, `fsx.Stat.mtime` and `fsx.Stat.ctime` are `fsx.Timestamp`, `i64` seconds and nanoseconds; `anchor` opens a directory tree from one root descriptor); eb-keep-logs builds against it in CI |
+| 0.14.1 | 0.17.1 | eb-local, eb-keep-logs and eessi-arch-guard on their next releases (`fsx.absPath` joins a relative path onto `/` with one slash; `json.toPy` keeps a duplicate key at its first index; `state.writePrivate` keeps a name near 255 bytes; directory rewind compiles on 32-bit Linux); eb-keep-logs builds against it in CI |
 | 0.14.0 | 0.17.1 | eb-local, eb-keep-logs and eessi-arch-guard on their next releases (`fsx.absPath` returns `Error` as well as `Allocator.Error`; a removed working directory is `error.NotFound`); eb-keep-logs builds against it in CI |
 | 0.13.0 | 0.17.1 | eb-local 3.5.0; eb-keep-logs and eessi-arch-guard on their next releases (`syslog` without the functions that take no `Identity`; `emitFor` and `send` are unchanged); eb-keep-logs builds against it in CI |
 | 0.12.0 | 0.17.1 | eb-keep-logs (`syslog.emitFor` with its own `Identity`) and eessi-arch-guard (`syslog.send`, the transport under its own formatting) on their next releases; eb-keep-logs builds against it in CI |
 | 0.11.0 | 0.17.1 | eb-keep-logs and eessi-arch-guard on their next releases (`syslog`: the RFC 5424 and journald emitter each carried a copy of); eb-keep-logs builds against it in CI |
 | 0.10.0 | 0.17.1 | eessi-arch-guard and eb-staged-rebuild (`fsx.mkdtemp`, `fsx.normPath`, `fsx.absPath`); eb-keep-logs builds against it in CI |
 | 0.9.0 | 0.17.1 | eessi-arch-guard on its next release (proc.killGroup); eb-keep-logs builds against it in CI |
-| 0.8.1 | 0.17.1 | eb-staged-rebuild, eb-keep-logs and eessi-arch-guard on their next releases (umask read without changing it, std names without deprecated aliases) |
+| 0.8.1 | 0.17.1 | eb-local 2.0.0 (its first Zig release) to 2.4.0; eb-staged-rebuild, eb-keep-logs and eessi-arch-guard on their next releases (umask read without changing it, std names without deprecated aliases) |
 | 0.8.0 | 0.17.1 | eb-staged-rebuild 1.0.0 (errno text as Python prints it, from the errno the kernel gave); eb-keep-logs builds against it in CI |
 | 0.7.0 | 0.17.1 | eb-staged-rebuild (Zig port; exec errors and the ledger group stop of its build-events path); eb-keep-logs builds against it in CI |
 | 0.6.0 | 0.17.1 | eb-staged-rebuild (Zig port; failing fault points in its -Dtest-ops artifact); eb-keep-logs builds against it in CI |

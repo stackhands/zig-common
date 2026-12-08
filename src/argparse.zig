@@ -465,10 +465,18 @@ pub const types = struct {
         return .{ .digits = digits, .ok = true };
     }
 
-    /// Parse a Python-syntax float (surrounding Python whitespace, optional sign,
-    /// case-insensitive `inf`/`infinity`/`nan`, or decimal digits with Python
-    /// single-underscore rules). Returns `null` on invalid syntax.
+    /// File, group, record and unit separators. `str.strip()` removes them.
+    /// `float()` and `int()` do not, so they stay invalid in numeric text.
+    fn hasAsciiSeparator(s: []const u8) bool {
+        return std.mem.findAny(u8, s, "\x1c\x1d\x1e\x1f") != null;
+    }
+
+    /// Parse a Python-syntax float (surrounding whitespace as `float()` skips
+    /// it, optional sign, case-insensitive `inf`/`infinity`/`nan`, or decimal
+    /// digits with Python single-underscore rules). U+001C through U+001F are
+    /// invalid. Returns `null` on invalid syntax.
     pub fn parsePyFloat(raw: []const u8) ?f64 {
+        if (hasAsciiSeparator(raw)) return null;
         const s = pytext.pyStrip(raw);
         if (s.len == 0) return null;
         var i: usize = 0;
@@ -506,19 +514,31 @@ pub const types = struct {
             if (!exp_part.ok or exp_part.digits == 0) return null;
         }
         if (p != s.len) return null;
+        // The long-digit path counts trailing zeros from a position that
+        // ignores underscores, then stops when it sees one. The zeros stay
+        // in the digit buffer. Past the digit limit they count as extra
+        // nonzero digits, so an exact tie rounds up. The text is already
+        // checked: drop "_" and parse the plain digits.
+        return parseCheckedPyFloat(s);
+    }
 
+    fn parseCheckedPyFloat(s: []const u8) ?f64 {
         if (std.mem.findScalar(u8, s, '_') == null) {
             return std.fmt.parseFloat(f64, s) catch null;
         }
-        var buf: [512]u8 = undefined;
-        var len: usize = 0;
+        const need = s.len - std.mem.count(u8, s, "_");
+        var stack: [128]u8 = undefined;
+        var first = std.heap.BufferFirstAllocator.init(&stack, std.heap.page_allocator);
+        const ally = first.allocator();
+        const buf = ally.alloc(u8, need) catch return null;
+        defer ally.free(buf);
+        var n: usize = 0;
         for (s) |c| {
             if (c == '_') continue;
-            if (len >= buf.len) return null;
-            buf[len] = c;
-            len += 1;
+            buf[n] = c;
+            n += 1;
         }
-        return std.fmt.parseFloat(f64, buf[0..len]) catch null;
+        return std.fmt.parseFloat(f64, buf[0..n]) catch null;
     }
 
     /// Eager validator matching Python `argparse(..., type=float)`.
@@ -548,9 +568,10 @@ pub const types = struct {
     pub const IntError = error{ NotAnInteger, BelowZero, Overflow };
 
     /// Parse a Python-syntax decimal integer `>= 0` (including `-0` as `0`,
-    /// surrounding Python whitespace, optional `+`, and single underscores
-    /// between digits).
+    /// surrounding whitespace as `int()` skips it, optional `+`, and single
+    /// underscores between digits). U+001C through U+001F are invalid.
     pub fn parseNonNegativeU128(raw: []const u8) IntError!u128 {
+        if (hasAsciiSeparator(raw)) return error.NotAnInteger;
         const s = pytext.pyStrip(raw);
         if (s.len == 0) return error.NotAnInteger;
         var i: usize = 0;
@@ -976,6 +997,58 @@ fn checkUnrecognized(
     return try makeUnrecognizedError(gpa, top_spec, joined, first_tok.?.len, first_is_pos);
 }
 
+const DashEqualsMatch = union(enum) {
+    none,
+    ambiguous,
+    version,
+    option: usize,
+};
+
+/// Python 3.14 splits a single-dash token on the first `=`.
+/// The prefix of `-=value` is `-`, which matches every option string.
+fn matchDashEquals(spec: *const CommandSpec) DashEqualsMatch {
+    var count: usize = 0;
+    var found: DashEqualsMatch = .none;
+    if (spec.add_help) {
+        count += 1;
+        count += 1;
+    }
+    if (spec.version != null) {
+        count += 1;
+        if (count == 1) found = .version;
+    }
+    for (spec.options, 0..) |o, idx| {
+        if (o.short != null) {
+            count += 1;
+            if (count == 1) found = .{ .option = idx };
+        }
+        count += 1;
+        if (count == 1) found = .{ .option = idx };
+    }
+    if (count > 1) return .ambiguous;
+    if (count == 0) return .none;
+    return found;
+}
+
+fn formatDashEqualsList(gpa: Allocator, spec: *const CommandSpec) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    if (spec.add_help) try out.appendSlice(gpa, "-h, --help");
+    if (spec.version != null) {
+        if (out.items.len > 0) try out.appendSlice(gpa, ", ");
+        try out.appendSlice(gpa, "--version");
+    }
+    for (spec.options) |o| {
+        if (o.short) |s| {
+            if (out.items.len > 0) try out.appendSlice(gpa, ", ");
+            try out.print(gpa, "-{c}", .{s});
+        }
+        if (out.items.len > 0) try out.appendSlice(gpa, ", ");
+        try out.print(gpa, "--{s}", .{o.name});
+    }
+    return out.toOwnedSlice(gpa);
+}
+
 fn buildParsedState(
     gpa: Allocator,
     spec: *const CommandSpec,
@@ -1078,6 +1151,75 @@ fn parseCommand(
     var i: usize = 0;
     while (i < argv.len) : (i += 1) {
         const arg = argv[i];
+
+        // `-=value` is an abbreviation of every option string when abbreviations
+        // are enabled. Several matches are an ambiguous-option error. One value
+        // option stores the text after `=`.
+        if (spec.policy.allow_abbrev and arg.len >= 2 and arg[0] == '-' and arg[1] == '=') {
+            const explicit = arg[2..];
+            switch (matchDashEquals(spec)) {
+                .none => {},
+                .ambiguous => {
+                    const list = try formatDashEqualsList(gpa, spec);
+                    defer gpa.free(list);
+                    gpa.free(opt_seen);
+                    gpa.free(opt_values);
+                    own_state = false;
+                    return try makeError(gpa, spec, .{ .ambiguous_option = arg }, "ambiguous option: {s} could match {s}", .{ arg, list });
+                },
+                .version => if (!spec.policy.flag_explicit_as_unknown) {
+                    if (spec.policy.unknown == .ignore) continue;
+                    const q = try reprToken(gpa, explicit);
+                    defer gpa.free(q);
+                    gpa.free(opt_seen);
+                    gpa.free(opt_values);
+                    own_state = false;
+                    return try makeError(gpa, spec, .{ .unexpected_value = .{ .option = "version", .value = explicit } }, "argument --version: ignored explicit argument {s}", .{q});
+                },
+                .option => |k| {
+                    const o = spec.options[k];
+                    if (o.kind == .flag) {
+                        if (!spec.policy.flag_explicit_as_unknown) {
+                            if (spec.policy.unknown == .ignore) continue;
+                            const disp = try formatOptionDisplay(gpa, o);
+                            defer gpa.free(disp);
+                            const q = try reprToken(gpa, explicit);
+                            defer gpa.free(q);
+                            gpa.free(opt_seen);
+                            gpa.free(opt_values);
+                            own_state = false;
+                            return try makeError(gpa, spec, .{ .unexpected_value = .{ .option = o.name, .value = explicit } }, "argument {s}: ignored explicit argument {s}", .{ disp, q });
+                        }
+                    } else {
+                        if (try checkOptionValueAllowed(gpa, spec, o, explicit)) |err_out| {
+                            gpa.free(opt_seen);
+                            gpa.free(opt_values);
+                            own_state = false;
+                            return err_out;
+                        }
+                        if (try validateOptionValue(gpa, spec, o, explicit)) |err_out| {
+                            gpa.free(opt_seen);
+                            gpa.free(opt_values);
+                            own_state = false;
+                            return err_out;
+                        }
+                        if (findMutexConflict(spec, opt_seen, k)) |conflict_idx| {
+                            gpa.free(opt_seen);
+                            gpa.free(opt_values);
+                            own_state = false;
+                            return try makeMutexError(gpa, spec, k, conflict_idx);
+                        }
+                        opt_seen[k] = true;
+                        if (o.kind == .append) {
+                            try opt_lists[k].append(gpa, explicit);
+                        } else {
+                            opt_values[k] = explicit;
+                        }
+                        continue;
+                    }
+                },
+            }
+        }
 
         // 1. Handle "--" separator when policy terminates on "--".
         if (spec.policy.double_dash == .terminate and std.mem.eql(u8, arg, "--")) {

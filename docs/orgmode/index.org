@@ -4,19 +4,105 @@
 
 * zig-common
 
-The pieces the stackhands Zig tools share: Linux system calls with named errors, file handling checked on the open descriptor, running a child program, gzip in place and the =.licensed-logs= list, and command-line plumbing.
-It holds only what at least two tools need, or what one tool needs in a form the next port will reuse.
-It is Linux only and needs Zig 0.17.1.
+#+begin_export rst
+.. raw:: html
 
-New here?
-[[file:tutorials/first-tool.org][Write a small tool on zig-common]] ends with =kernel=, a program that runs =uname= with a deadline and an empty environment and prints the kernel release.
+   <div class="sh-hero">
+     <div class="sh-hero-brand">
+       <img class="sh-hero-mark" src="_static/mark.svg" width="56" height="56" alt="" />
+       <div>
+         <p class="sh-hero-name">zig-common</p>
+         <p class="sh-hero-sub">Shared zero-libc Linux primitives underneath the stackhands Zig tools</p>
+       </div>
+     </div>
+     <p class="sh-hero-tagline">Descriptor-checked file operations, POSIX/NFSv4/GPFS ACL-preserving atomic writes, process-group deadlines, in-place gzip for <code>.licensed-logs</code>, and Python-identical JSON/text handling shared by <code>eb-local</code>, <code>eb-keep-logs</code>, <code>eb-staged-rebuild</code>, and <code>eessi-arch-guard</code>.</p>
+     <div class="sh-hero-pills">
+       <span>Zig 0.17.1</span>
+       <span>Zero libc</span>
+       <span>O_NOFOLLOW + fstat</span>
+       <span>ACL-safe atomic write</span>
+       <span>Process-group deadlines</span>
+     </div>
+     <p class="sh-hero-flow">sys · fsx · anchor · atomic · state · proc · logs · env · json · pytext  ->  static stackhands binaries</p>
+   </div>
+#+end_export
 
-| You want to                                      | Read                                        |
-|--------------------------------------------------+---------------------------------------------|
-| learn by doing, start to finish                  | [[file:tutorials/index.org][Tutorials]]     |
-| get one task done                                | [[file:howto/index.org][How-to guides]]     |
-| understand why it works this way                 | [[file:explanation/index.org][Explanation]] |
-| look up a declaration, a convention or a version | [[file:reference/index.org][Reference]]     |
+zig-common is the shared Linux library underneath the four Zig command-line tools in ~stackhands~.
+It keeps security-critical filesystem checks, child process cleanup, ACL preservation, and Python-compatible byte/JSON formatting in one audited package instead of duplicating them across repositories.
+
+#+begin_src bash
+zig fetch --save git+https://github.com/stackhands/zig-common#<commit>
+#+end_src
+
+** Why zig-common instead of shell scripts, Python, or ad-hoc POSIX calls
+
+When a tool runs once per Slurm MPI rank or swaps live directories on shared filesystems, interpreter startup overhead and path-based TOCTOU races turn into production incidents.
+
+| Problem | Shell / Python wrappers | ~zig-common~ |
+|---------+-------------------------+--------------|
+| Per-rank startup latency | Python costs ~46 ms~ per rank in ~eessi-arch-guard~ | Static Zig binary on zero-libc ~sys~ runs in ~3.5 ms~ cold / ~0.17 ms~ warm |
+| Multi-user =/tmp= & shared scratch races | Path-based =exists= -> =open= is vulnerable to symlink swaps | ~fsx~, ~anchor~, and ~state~ check ownership, mode, and link count on open descriptors |
+| Atomic file updates on HPC filesystems | =mv= / =shutil.move= drops extended ACLs or fails across mounts | ~atomic.atomic_write~ preserves owner, mode, and POSIX/NFSv4/GPFS ACLs with fsync + read-back |
+| Leaked background compilers after timeouts | Orphaned child processes survive parent =SIGTERM= | ~proc~ isolates sessions and reaps the full process group (=SIGTERM= -> grace -> =SIGKILL=) |
+| Keeping drop-in parity with legacy Python tools | Requires shipping a Python environment | ~json~ and ~pytext~ match Python =surrogateescape=, =shlex.quote=, and =json.dumps= byte-for-byte |
+
+Read [[file:explanation/why-zig-common.org][Why zig-common instead of Python, shell wrappers, or raw POSIX calls]] for when Python or bash is still the right choice.
+
+** Choose where to start
+
+| Need | Read |
+|------+------|
+| Write and build a small static tool using ~proc~ in five minutes | [[file:tutorials/first-tool.org][Write a small tool on zig-common]] |
+| Replace a file keeping ACLs or move paths across filesystems | [[file:howto/replace-a-file-keeping-its-acls.org][Replace keeping ACLs]], [[file:howto/move-a-path-across-file-systems.org][Move across filesystems]] |
+| Keep private state in =/tmp= or stop a slow child process cleanly | [[file:howto/keep-private-state-in-tmp.org][Private state in /tmp]], [[file:howto/stop-a-slow-child.org][Stop a slow child]] |
+| Compress logs preserving =.licensed-logs= or match Python JSON/text | [[file:howto/compress-and-mark-logs.org][Compress and mark logs]], [[file:howto/match-python-output.org][Match Python output]] |
+| Bump the =zig-common= pin inside a downstream tool | [[file:howto/upgrade-zig-common.org][Upgrade zig-common]] |
+| Look up CLI conventions, env diff/scrub rules, compatibility, or Zig APIs | [[file:reference/cli-conventions.org][CLI conventions]], [[file:reference/env-scrub.org][Env scrub]], [[file:reference/api.org][API]] |
+
+** Documentation map
+
+These pages follow Diátaxis: tutorials for learning, how-to guides for specific tasks, explanation for design and trade-offs, and reference for exact conventions and Zig APIs.
+
+#+begin_export rst
+.. grid:: 1 1 2 2
+   :gutter: 2
+
+   .. grid-item-card:: Tutorials
+      :link: tutorials/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
+
+      **Learn by doing.** Build ``kernel``, a static tool running ``uname`` with an empty environment and deadline.
+
+   .. grid-item-card:: How-to guides
+      :link: howto/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
+
+      **Solve one task.** Recipes for ACL-safe writes, cross-filesystem moves, private ``/tmp`` locks, child deadlines, log gzip, and upgrading pins.
+
+   .. grid-item-card:: Explanation
+      :link: explanation/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
+
+      **Understand the model.** Why zero-libc Zig, descriptor checks, process groups, and Python byte-for-byte compatibility.
+
+   .. grid-item-card:: Reference
+      :link: reference/index
+      :link-type: doc
+      :class-card: sd-shadow-sm
+
+      **Look up exact contracts.** CLI conventions, environment diff and scrub rules, compatibility guarantees, and generated Zig API docs.
+#+end_export
+
+** Consumers in stackhands
+
+- [[site:eb-local:index][eb-local]] (node-local scratch validation, RPATH dev shell, target listing and uninstall)
+- [[site:eessi-arch-guard:index][eessi-arch-guard]] (3.5 ms Slurm =TaskProlog= and pre-submit guard)
+- [[site:eb-staged-rebuild:index][eb-staged-rebuild]] (atomic =renameat2= live swaps and journaled recovery)
+- [[site:eb-keep-logs:index][eb-keep-logs]] (failed build capture, =.licensed-logs=, and live log rotation)
+- [[https://supersurf.rgoswami.me/][supersurf.rgoswami.me]] (full stack overview and hands-on course)
 
 #+begin_export rst
 .. toctree::

@@ -91,7 +91,7 @@ fn realGeteuid() linux.uid_t {
 fn realCreated(_: sys.fd_t) void {}
 
 /// Call one of `ops`, retrying on EINTR.
-fn op(f: anytype, args: anytype) sys.Error!usize {
+pub fn op(f: anytype, args: anytype) sys.Error!usize {
     while (true) {
         if (try sys.result(@call(.auto, f, args))) |r| return r;
     }
@@ -105,7 +105,9 @@ fn openTemp(path: []const u8, flags: sys.O, mode: linux.mode_t) sys.Error!sys.fd
     return @intCast(rc);
 }
 
-fn writeTemp(fd: sys.fd_t, bytes: []const u8) sys.Error!void {
+/// Write every byte of `bytes` to `fd`. A short write is continued, EINTR
+/// is retried, and zero bytes is `NoSpace`.
+pub fn writeTemp(fd: sys.fd_t, bytes: []const u8) sys.Error!void {
     var off: usize = 0;
     while (off < bytes.len) {
         const n = try op(ops.write, .{ fd, bytes[off..] });
@@ -117,14 +119,14 @@ fn writeTemp(fd: sys.fd_t, bytes: []const u8) sys.Error!void {
 /// Close the temporary file once. EINTR is not retried, as Linux has
 /// freed the descriptor, and is not an error, as `sys.result` treats
 /// EINTR. Any other errno is returned with `sys.last_errno` set.
-fn closeTemp(fd: sys.fd_t) sys.Error!void {
+pub fn closeTemp(fd: sys.fd_t) sys.Error!void {
     _ = try sys.result(ops.close(fd));
 }
 
 /// Close a temporary file whose result is not the one being returned.
 /// Linux frees the descriptor whatever close reports, so the result is
 /// ignored, and `sys.last_errno` stays the errno of the failure in hand.
-fn closeDiscarded(fd: sys.fd_t) void {
+pub fn closeDiscarded(fd: sys.fd_t) void {
     const saved = sys.last_errno;
     defer sys.last_errno = saved;
     _ = ops.close(fd);
@@ -151,7 +153,7 @@ pub fn describe(err: Error) []const u8 {
 /// filename and `path2` the second filename of a rename. A null path is a
 /// call that carries none, such as write or fsync of an open descriptor.
 /// The error itself is unchanged; `why.msg` holds the text.
-fn failOs(a: Allocator, why: *Why, err: sys.Error, path: ?[]const u8, path2: ?[]const u8) Error {
+pub fn failOs(a: Allocator, why: *Why, err: sys.Error, path: ?[]const u8, path2: ?[]const u8) Error {
     const text = sys.describe(err);
     if (path2) |second| {
         const q1 = pytext.reprStrAlloc(a, path orelse "") catch {
@@ -182,6 +184,10 @@ fn failOs(a: Allocator, why: *Why, err: sys.Error, path: ?[]const u8, path2: ?[]
 pub const Why = struct {
     /// The reason for the failure; empty until there is one.
     msg: []const u8 = "",
+    /// Set when `open` of this path failed. Python's `os.open` names that
+    /// path; a later call on the descriptor does not. Borrowed from the
+    /// caller, so `deinit` does not free it.
+    open_path: []const u8 = "",
 
     /// Free the message when it was allocated from `a`, and empty it. An
     /// empty `Why` may be passed, and `deinit` may be called again.
@@ -202,6 +208,19 @@ const unallocated_refusal: []const u8 = "refused";
 fn refuse(a: Allocator, why: *Why, comptime f: []const u8, args: anytype) Error {
     why.msg = a.print(f, args) catch unallocated_refusal;
     return error.Refused;
+}
+
+/// The refusal Python raises around `read_metadata`. A failed `open` is an
+/// `OSError` whose text names the path. A `Refused` from the inspection is
+/// its own sentence. A later call on the descriptor names no file.
+fn refuseAccess(a: Allocator, why: *Why, comptime sentence: []const u8, path: []const u8, err: Error, inner: Why) Error {
+    if (err == error.Refused) return refuse(a, why, sentence, .{ path, inner.msg });
+    if (inner.open_path.len != 0) {
+        const text = pytext.osError(a, err, inner.open_path) catch return error.OutOfMemory;
+        defer a.free(text);
+        return refuse(a, why, sentence, .{ path, text });
+    }
+    return refuse(a, why, sentence, .{ path, describe(err) });
 }
 
 /// The value of each ACL attribute present, keyed by its name.
@@ -320,27 +339,36 @@ pub fn readAcls(a: Allocator, fd: sys.fd_t, why: *Why) Error!Acls {
     return acls;
 }
 
-/// The stat and ACLs of the regular file at `path`; `Metadata.deinit` frees
-/// the ACLs, allocated from `a`.
-pub fn readMetadata(a: Allocator, path: []const u8, why: *Why) Error!Metadata {
-    const fd = try sys.openat(fsx.cwd, path, .{ .NOFOLLOW = true, .NONBLOCK = true }, 0);
-    defer sys.close(fd);
+/// The stat and ACLs of an open regular file. `label` is the path named in
+/// a refusal. `Metadata.deinit` frees the ACLs, allocated from `a`.
+pub fn readMetadataFd(a: Allocator, fd: sys.fd_t, label: []const u8, why: *Why) Error!Metadata {
     const info = try fsx.fstat(fd);
-    if (!info.isReg()) return refuse(a, why, "metadata source is not a regular file: {s}", .{path});
+    if (!info.isReg()) return refuse(a, why, "metadata source is not a regular file: {s}", .{label});
     const acls = try readAcls(a, fd, why);
     errdefer acls.deinit(a);
     if (!sameIdentity(try fsx.fstat(fd), info)) return refuse(a, why, "access metadata changed during inspection", .{});
     return .{ .info = info, .acls = acls };
 }
 
-fn sameMetadata(x: Metadata, y: Metadata) bool {
+/// The stat and ACLs of the regular file at `path`; `Metadata.deinit` frees
+/// the ACLs, allocated from `a`.
+pub fn readMetadata(a: Allocator, path: []const u8, why: *Why) Error!Metadata {
+    const fd = sys.openat(fsx.cwd, path, .{ .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| {
+        why.open_path = path;
+        return err;
+    };
+    defer sys.close(fd);
+    return readMetadataFd(a, fd, path, why);
+}
+
+pub fn sameMetadata(x: Metadata, y: Metadata) bool {
     return sameIdentity(x.info, y.info) and x.acls.eql(y.acls);
 }
 
 /// Ownership and mode first (chown can clear set-id bits, chmod can rewrite
 /// an NFSv4 ACL or a POSIX mask), then the most native ACL, then any extra
 /// form removed, then everything read back.
-fn restoreMetadata(a: Allocator, fd: sys.fd_t, metadata: ?Metadata, mode: u32, why: *Why) Error!void {
+pub fn restoreMetadata(a: Allocator, fd: sys.fd_t, metadata: ?Metadata, mode: u32, why: *Why) Error!void {
     const m = metadata orelse {
         _ = try op(ops.fchmod, .{ fd, mode });
         return;
@@ -445,13 +473,18 @@ fn umaskFromProc() ?u32 {
     return null;
 }
 
+/// Mode for a new file: an existing file's mode, otherwise 0644 less the
+/// umask. A symbolic link is not a mode to copy.
+pub fn createMode(existing: ?fsx.Stat) u32 {
+    if (existing) |st| if (!st.isLink()) return st.perm();
+    return 0o644 & ~currentUmask();
+}
+
 /// Mode for a new file: the existing file's mode, otherwise 0644 less the
 /// umask.
 pub fn fileMode(path: []const u8) u32 {
-    if (fsx.statAt(fsx.cwd, path, false)) |st| {
-        if (!st.isLink()) return st.perm();
-    } else |_| {}
-    return 0o644 & ~currentUmask();
+    if (fsx.statAt(fsx.cwd, path, false)) |st| return createMode(st) else |_| {}
+    return createMode(null);
 }
 
 /// Open `path` read-only, fsync it and close it. For a directory, that
@@ -462,6 +495,14 @@ pub fn fileMode(path: []const u8) u32 {
 /// and that errno is kept.
 pub fn fsyncDir(path: []const u8) sys.Error!void {
     const fd = try sys.openat(fsx.cwd, path, .{}, 0);
+    try syncAndClose(fd);
+}
+
+/// fsync `fd` and close it once through `ops.close`. A failed close is
+/// returned with `sys.last_errno` set. A close that EINTR interrupts is
+/// not retried and is not an error. On an earlier error the cleanup
+/// close is ignored and that errno is kept.
+fn syncAndClose(fd: sys.fd_t) sys.Error!void {
     var open = true;
     errdefer if (open) closeDiscarded(fd);
     try sys.fsync(fd);
@@ -588,6 +629,10 @@ pub const WriteOptions = struct {
     /// The first part of each fault point's name: `STEP.write`,
     /// `STEP.fsync` and `STEP.rename`.
     step: []const u8 = "write",
+    /// When set, `anchor.writeAt` re-reads metadata from this directory
+    /// entry after the temporary file is synced. The snapshot was taken
+    /// from that name, which may be a different file from the destination.
+    metadata_at: ?struct { dir: sys.fd_t, name: []const u8, label: []const u8 } = null,
 };
 
 /// atomic_write: replace `path` only after its bytes and access metadata
@@ -622,7 +667,8 @@ pub fn atomicWrite(a: Allocator, path: []const u8, data: []const u8, opts: Write
     if (metadata_path) |mp| {
         var inner: Why = .{};
         defer inner.deinit(a);
-        metadata = readMetadata(a, mp, &inner) catch |err| return refuse(a, why, "cannot read access metadata for {s}: {s}", .{ mp, if (err == error.Refused) inner.msg else describe(err) });
+        metadata = readMetadata(a, mp, &inner) catch |err|
+            return refuseAccess(a, why, "cannot read access metadata for {s}: {s}", mp, err, inner);
     }
     const mode: u32 = opts.mode orelse (if (metadata) |m| m.info.perm() else fileMode(path));
     const tmp = try a.print("{s}/.{s}.new", .{ parent, std.fs.path.basename(path) });
@@ -678,7 +724,8 @@ pub fn atomicWrite(a: Allocator, path: []const u8, data: []const u8, opts: Write
     if (metadata) |m| {
         var inner: Why = .{};
         defer inner.deinit(a);
-        const current = readMetadata(a, metadata_path.?, &inner) catch |err| return refuse(a, why, "cannot recheck access metadata for {s}: {s}", .{ metadata_path.?, if (err == error.Refused) inner.msg else describe(err) });
+        const current = readMetadata(a, metadata_path.?, &inner) catch |err|
+            return refuseAccess(a, why, "cannot recheck access metadata for {s}: {s}", metadata_path.?, err, inner);
         defer current.deinit(a);
         if (!sameMetadata(current, m)) return refuse(a, why, "access metadata of {s} changed before {s} was replaced", .{ metadata_path.?, path });
     }
@@ -691,37 +738,76 @@ pub fn atomicWrite(a: Allocator, path: []const u8, data: []const u8, opts: Write
     renamed = true;
     // Opening the directory names it. Flushing the descriptor names no file.
     const directory = sys.openat(fsx.cwd, parent, .{}, 0) catch |err| return failOs(a, why, err, parent, null);
-    var dir_open = true;
-    defer if (dir_open) closeDiscarded(directory);
-    sys.fsync(directory) catch |err| return failOs(a, why, err, null, null);
-    dir_open = false;
-    closeTemp(directory) catch |err| return failOs(a, why, err, null, null);
+    syncAndClose(directory) catch |err| return failOs(a, why, err, null, null);
+}
+
+/// True when `name` is absolute or has a ".." path component.
+/// `a..b` and `..x` are ordinary file names.
+fn nameEscapesDir(name: []const u8) bool {
+    if (std.fs.path.isAbsolute(name)) return true;
+    var it = std.mem.splitScalar(u8, name, '/');
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return true;
+    }
+    return false;
 }
 
 /// atomic_write pinned to an open directory: replace `dir/name` with
 /// `bytes` at exactly `mode`, whatever the process umask leaves, as
 /// the tools' metrics writer does with the descriptor it holds. The
-/// bytes go to a temporary file in the same directory, synced and
-/// closed, and only then renamed over the destination. A failed write,
+/// bytes go to a temporary file in the same directory as `name`, synced
+/// and closed, and only then renamed over the destination. A nested
+/// name puts that file in the parent of the final component.
+/// `sub/metrics` uses `sub/.metrics.` plus the process id, a random
+/// suffix and `.tmp`. An absolute name, or a name with a ".."
+/// component, is `error.InvalidArgument` and creates nothing. A name
+/// such as `a..b` or `..x` is an ordinary file name. A failed write,
 /// fchmod, fsync or close is returned with `sys.last_errno` set to its
 /// errno; the destination is left as it was and the temporary file is
 /// removed. A write lost on NFS may be reported only by the close. The
-/// descriptor is closed once on every path. A close that EINTR
+/// temporary descriptor is closed once on every path. A close that EINTR
 /// interrupts is not retried, as Linux has freed the descriptor, and is
 /// not an error, as `sys.result` treats EINTR; the fsync before it has
-/// already flushed the bytes. Shares atomicWrite's write, sync, close
-/// and rename steps, through the same ops a replaceable build may fail.
-/// Everything it allocates from `a` is freed before it returns.
+/// already flushed the bytes. After the rename, the directory that
+/// received the new name is opened, synced and closed, the same steps
+/// as `fsx.fsyncNameParent`. A nested name opens that parent.
+/// A name in the caller's directory opens `.`
+/// and leaves the caller's descriptor open. That close goes through
+/// `fsx.publish_ops`. A failed close is returned and the destination
+/// keeps the bytes the rename published. Shares atomicWrite's write,
+/// sync, close and rename steps, through the same ops a replaceable
+/// build may fail. The temporary name comes from `fsx.tmpName`. This
+/// call allocates nothing; `a` stays for source compatibility. It
+/// passes no `Why`, so a failure builds no message.
+/// `atomicWriteAtWhy` is this walk and fills one.
 pub fn atomicWriteAt(a: Allocator, dir: sys.fd_t, name: []const u8, data: []const u8, mode: u32) (Allocator.Error || sys.Error)!void {
+    return atomicWriteAtWhy(a, dir, name, data, mode, null);
+}
+
+/// `atomicWriteAt` with Python's OSError text in `why`. Null `why`
+/// builds no text and allocates nothing. A non-null `why` is filled
+/// from `failOs`, and the caller frees it with `why.deinit(a)`. A
+/// message already in `why` is freed first. An absolute name, or a
+/// name with a ".." component, is `error.InvalidArgument` and leaves
+/// `why` as it was. The open of the temporary names that file.
+/// `fchmod`, `write`, `fsync` and `close` name no file: they are
+/// descriptor calls, and Python 3.14.10's `os.fchmod`, `os.write`,
+/// `os.fsync` and `os.close` leave the filename empty. The rename
+/// names the temporary and then the destination, as `os.replace`
+/// does. Opening the parent names that directory. The parent's
+/// `fsync` and `close` name no file. `sys.last_errno` stays the errno
+/// of the failed step.
+pub fn atomicWriteAtWhy(a: Allocator, dir: sys.fd_t, name: []const u8, data: []const u8, mode: u32, why: ?*Why) (Allocator.Error || sys.Error)!void {
     sys.last_errno = .SUCCESS;
-    var rnd: [4]u8 = undefined;
-    _ = try sys.call(linux.getrandom, .{ &rnd, rnd.len, 0 });
-    const tmp = try a.print(".{s}.{d}.{x:0>8}.tmp", .{ name, linux.getpid(), std.mem.readInt(u32, &rnd, .little) });
-    defer a.free(tmp);
+    if (nameEscapesDir(name)) return error.InvalidArgument;
+    var tmp_buf: [sys.path_max]u8 = undefined;
+    const tmp = try fsx.tmpName(name, &tmp_buf);
     var zb: [sys.path_max:0]u8 = undefined;
     const ztmp = try sys.z(&zb, tmp);
     const flags: sys.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true };
-    const fd: sys.fd_t = @intCast(try op(ops.openat, .{ dir, ztmp.ptr, flags, @as(linux.mode_t, 0o600) }));
+    // os.open names the path it was given.
+    const fd: sys.fd_t = @intCast(op(ops.openat, .{ dir, ztmp.ptr, flags, @as(linux.mode_t, 0o600) }) catch |err|
+        return reportAt(a, why, err, tmp, null));
     var open = true;
     var done = false;
     defer {
@@ -735,17 +821,56 @@ pub fn atomicWriteAt(a: Allocator, dir: sys.fd_t, name: []const u8, data: []cons
         }
     }
     // openat applies the umask to the create, so the exact mode the
-    // caller names is set on the descriptor before anything is written
-    _ = try op(ops.fchmod, .{ fd, mode });
-    try writeTemp(fd, data);
-    _ = try op(ops.fsync, .{fd});
+    // caller names is set on the descriptor before anything is written.
+    // os.fchmod, os.write, os.fsync and os.close name no file.
+    _ = op(ops.fchmod, .{ fd, mode }) catch |err| return reportAt(a, why, err, null, null);
+    writeTemp(fd, data) catch |err| return reportAt(a, why, err, null, null);
+    _ = op(ops.fsync, .{fd}) catch |err| return reportAt(a, why, err, null, null);
     // Once, before the rename. A later failure must not close again.
     open = false;
-    try closeTemp(fd);
+    closeTemp(fd) catch |err| return reportAt(a, why, err, null, null);
     var zn: [sys.path_max:0]u8 = undefined;
-    _ = try op(ops.renameat, .{ dir, ztmp.ptr, dir, (try sys.z(&zn, name)).ptr });
+    const zname = try sys.z(&zn, name);
+    // os.replace names the temporary, then the destination.
+    _ = op(ops.renameat, .{ dir, ztmp.ptr, dir, zname.ptr }) catch |err| return reportAt(a, why, err, tmp, name);
     done = true;
-    try sys.fsync(dir);
+    try publishNameParent(a, dir, name, why);
+}
+
+/// Python's text for one failed step. Null `why` returns `err` and
+/// allocates nothing. The free of an old message and the allocation of
+/// the new one sit between the failed call and the caller's read of
+/// `sys.last_errno`, so that errno is restored around them. `failOs`
+/// reads it while building the text.
+fn reportAt(a: Allocator, why: ?*Why, err: sys.Error, path: ?[]const u8, path2: ?[]const u8) sys.Error {
+    if (why) |w| {
+        const saved = sys.last_errno;
+        defer sys.last_errno = saved;
+        w.deinit(a);
+        sys.last_errno = saved;
+        // failOs returns the same sys.Error it was given.
+        const kept: sys.Error = @errorCast(failOs(a, w, err, path, path2));
+        return kept;
+    }
+    return err;
+}
+
+/// Open, sync and close the directory that receives `name`. The steps
+/// match `fsx.fsyncNameParent`, split so each one can fill `why`. The
+/// open names that directory. The fsync and the close name no file.
+fn publishNameParent(a: Allocator, dir: sys.fd_t, name: []const u8, why: ?*Why) sys.Error!void {
+    const parent = std.fs.path.dirname(name) orelse ".";
+    const parent_dir = fsx.openDir(dir, parent, true) catch |err| return reportAt(a, why, err, parent, null);
+    var open = true;
+    errdefer if (open) {
+        // The error being returned keeps its errno.
+        const saved = sys.last_errno;
+        defer sys.last_errno = saved;
+        _ = fsx.publish_ops.close(parent_dir);
+    };
+    sys.fsync(parent_dir) catch |err| return reportAt(a, why, err, null, null);
+    open = false;
+    _ = sys.result(fsx.publish_ops.close(parent_dir)) catch |err| return reportAt(a, why, err, null, null);
 }
 
 fn discard(tmp: []const u8, created: fsx.Stat) void {
@@ -1037,10 +1162,567 @@ test "atomicWriteAt publishes the exact mode under any umask" {
     }
 }
 
+test "atomicWriteAt publishes a nested file in its own directory" {
+    const gpa = std.testing.allocator;
+    var pb: [sys.path_max]u8 = undefined;
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const base = try std.mem.print(&pb, "{s}/.zig-cache/zig-common-atomic-nested-{d}", .{ cwd, linux.getpid() });
+    fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = linux.mkdirat(fsx.cwd, (try sys.z(&zb, base)).ptr, 0o700);
+    const dir = try fsx.openDir(fsx.cwd, base, false);
+    defer {
+        fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+        sys.close(dir);
+    }
+    _ = linux.mkdirat(dir, (try sys.z(&zb, "sub")).ptr, 0o700);
+    const Check = struct {
+        fn temps(alloc: Allocator, parent: sys.fd_t) !void {
+            const sub = try fsx.openDir(parent, "sub", false);
+            defer sys.close(sub);
+            var it = try fsx.DirIter.init(alloc, sub);
+            defer it.deinit(alloc);
+            while (try it.next()) |e| {
+                try std.testing.expect(std.mem.indexOf(u8, e.name, ".tmp") == null);
+                try std.testing.expect(!std.mem.startsWith(u8, e.name, ".metrics."));
+                try std.testing.expect(!std.mem.startsWith(u8, e.name, ".other."));
+            }
+        }
+    };
+    const created = try sys.openat(dir, "sub/metrics", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+    try sys.writeAll(created, "old\n");
+    sys.close(created);
+
+    // 0o077 would leave a created file at 0o600. The published mode is the
+    // one named here, and the temporary file has to live in `sub`.
+    const old_umask: u32 = @intCast(linux.syscall1(.umask, 0o077));
+    defer _ = linux.syscall1(.umask, old_umask);
+    try atomicWriteAt(gpa, dir, "sub/metrics", "new\n", 0o644);
+    try std.testing.expectEqual(@as(u32, 0o644), (try fsx.statAt(dir, "sub/metrics", false)).perm());
+    {
+        const f = try fsx.openRegular(dir, "sub/metrics", false);
+        defer sys.close(f.fd);
+        const text = try fsx.readAll(gpa, f.fd, 32);
+        defer gpa.free(text);
+        try std.testing.expectEqualStrings("new\n", text);
+    }
+    try std.testing.expectError(error.NotFound, fsx.statAt(dir, ".sub", false));
+    try Check.temps(gpa, dir);
+
+    const saved_write = ops.*;
+    defer ops.* = saved_write;
+    const FailWrite = struct {
+        fn write(_: sys.fd_t, _: []const u8) usize {
+            return @bitCast(-@as(isize, @backingInt(linux.E.NOSPC)));
+        }
+    };
+    ops.write = FailWrite.write;
+    try std.testing.expectError(error.NoSpace, atomicWriteAt(gpa, dir, "sub/other", "x\n", 0o644));
+    try std.testing.expectEqual(linux.E.NOSPC, sys.last_errno);
+    try std.testing.expectError(error.NotFound, fsx.statAt(dir, "sub/other", false));
+    try Check.temps(gpa, dir);
+    ops.* = saved_write;
+
+    const sub_id = try fsx.statAt(dir, "sub", false);
+    const DirClose = struct {
+        var dev: u64 = 0;
+        var ino: u64 = 0;
+        var saw: bool = false;
+        var n: usize = 0;
+        fn close(fd: sys.fd_t) usize {
+            const match = if (fsx.fstat(fd)) |st|
+                st.isDir() and st.dev == dev and st.ino == ino
+            else |_|
+                false;
+            const rc = linux.close(fd);
+            if (!match) return rc;
+            n += 1;
+            saw = true;
+            return @bitCast(-@as(isize, @backingInt(linux.E.IO)));
+        }
+    };
+    DirClose.dev = sub_id.dev;
+    DirClose.ino = sub_id.ino;
+    DirClose.saw = false;
+    DirClose.n = 0;
+    const saved_publish = fsx.publish_ops.*;
+    defer fsx.publish_ops.* = saved_publish;
+    fsx.publish_ops.close = DirClose.close;
+    try std.testing.expectError(error.Unexpected, atomicWriteAt(gpa, dir, "sub/metrics", "third\n", 0o640));
+    try std.testing.expect(DirClose.saw);
+    try std.testing.expectEqual(@as(usize, 1), DirClose.n);
+    try std.testing.expectEqual(linux.E.IO, sys.last_errno);
+    try std.testing.expectEqual(@as(u32, 0o640), (try fsx.statAt(dir, "sub/metrics", false)).perm());
+    {
+        const f = try fsx.openRegular(dir, "sub/metrics", false);
+        defer sys.close(f.fd);
+        const text = try fsx.readAll(gpa, f.fd, 32);
+        defer gpa.free(text);
+        try std.testing.expectEqualStrings("third\n", text);
+    }
+    try Check.temps(gpa, dir);
+}
+
+test "atomicWriteAt refuses an absolute name or a .. component" {
+    const gpa = std.testing.allocator;
+    var pb: [sys.path_max]u8 = undefined;
+    var abs_buf: [sys.path_max]u8 = undefined;
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const base = try std.mem.print(&pb, "{s}/.zig-cache/zig-common-atomic-escape-{d}", .{ cwd, linux.getpid() });
+    const abs = try std.mem.print(&abs_buf, "{s}/.zig-cache/zig-common-atomic-abs-{d}", .{ cwd, linux.getpid() });
+    fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+    sys.unlinkat(fsx.cwd, abs, 0) catch {};
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = linux.mkdirat(fsx.cwd, (try sys.z(&zb, base)).ptr, 0o700);
+    const root = try fsx.openDir(fsx.cwd, base, false);
+    defer {
+        fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+        sys.unlinkat(fsx.cwd, abs, 0) catch {};
+        sys.close(root);
+    }
+    _ = linux.mkdirat(root, (try sys.z(&zb, "jail")).ptr, 0o700);
+    _ = linux.mkdirat(root, (try sys.z(&zb, "jail/sub")).ptr, 0o700);
+    _ = linux.mkdirat(root, (try sys.z(&zb, "outside")).ptr, 0o700);
+    const jail = try fsx.openDir(root, "jail", false);
+    defer sys.close(jail);
+
+    // `sub/../../outside/pwned` and `../x` leave `jail`. The absolute path
+    // names a file outside this scratch directory. Each is refused, and
+    // none of those files is created.
+    try std.testing.expect(!std.mem.startsWith(u8, abs, base));
+    try std.testing.expectError(error.InvalidArgument, atomicWriteAt(gpa, jail, "sub/../../outside/pwned", "no\n", 0o644));
+    try std.testing.expectError(error.NotFound, fsx.statAt(root, "outside/pwned", false));
+    try std.testing.expectError(error.InvalidArgument, atomicWriteAt(gpa, jail, "../x", "no\n", 0o644));
+    try std.testing.expectError(error.NotFound, fsx.statAt(root, "x", false));
+    try std.testing.expectError(error.InvalidArgument, atomicWriteAt(gpa, jail, abs, "no\n", 0o644));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, abs, false));
+
+    // `a..b` and `..x` are file names. `sub/metrics` is published in `sub`.
+    const old_umask: u32 = @intCast(linux.syscall1(.umask, 0o077));
+    defer _ = linux.syscall1(.umask, old_umask);
+    try atomicWriteAt(gpa, jail, "a..b", "dots\n", 0o644);
+    try std.testing.expectEqual(@as(u32, 0o644), (try fsx.statAt(jail, "a..b", false)).perm());
+    {
+        const f = try fsx.openRegular(jail, "a..b", false);
+        defer sys.close(f.fd);
+        const text = try fsx.readAll(gpa, f.fd, 32);
+        defer gpa.free(text);
+        try std.testing.expectEqualStrings("dots\n", text);
+    }
+    try atomicWriteAt(gpa, jail, "..x", "lead\n", 0o644);
+    try std.testing.expectEqual(@as(u32, 0o644), (try fsx.statAt(jail, "..x", false)).perm());
+    {
+        const f = try fsx.openRegular(jail, "..x", false);
+        defer sys.close(f.fd);
+        const text = try fsx.readAll(gpa, f.fd, 32);
+        defer gpa.free(text);
+        try std.testing.expectEqualStrings("lead\n", text);
+    }
+    try atomicWriteAt(gpa, jail, "sub/metrics", "ok\n", 0o644);
+    try std.testing.expectEqual(@as(u32, 0o644), (try fsx.statAt(jail, "sub/metrics", false)).perm());
+    {
+        const f = try fsx.openRegular(jail, "sub/metrics", false);
+        defer sys.close(f.fd);
+        const text = try fsx.readAll(gpa, f.fd, 32);
+        defer gpa.free(text);
+        try std.testing.expectEqualStrings("ok\n", text);
+    }
+    try std.testing.expectError(error.NotFound, fsx.statAt(jail, ".sub", false));
+    const Check = struct {
+        fn temps(alloc: Allocator, parent: sys.fd_t) !void {
+            var it = try fsx.DirIter.init(alloc, parent);
+            defer it.deinit(alloc);
+            while (try it.next()) |entry| {
+                try std.testing.expect(std.mem.indexOf(u8, entry.name, ".tmp") == null);
+            }
+        }
+    };
+    try Check.temps(gpa, jail);
+    const sub = try fsx.openDir(jail, "sub", false);
+    defer sys.close(sub);
+    try Check.temps(gpa, sub);
+    const outside = try fsx.openDir(root, "outside", false);
+    defer sys.close(outside);
+    try Check.temps(gpa, outside);
+    try std.testing.expectError(error.NotFound, fsx.statAt(outside, "pwned", false));
+    try std.testing.expectError(error.NotFound, fsx.statAt(root, "x", false));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, abs, false));
+}
+
+test "atomicWriteAtWhy names each failed step the way Python does" {
+    const gpa = std.testing.allocator;
+    var pb: [sys.path_max]u8 = undefined;
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const base = try std.mem.print(&pb, "{s}/.zig-cache/zig-common-at-why-{d}", .{ cwd, linux.getpid() });
+    fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = linux.mkdirat(fsx.cwd, (try sys.z(&zb, base)).ptr, 0o700);
+    const dir = try fsx.openDir(fsx.cwd, base, false);
+    defer {
+        fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+        sys.close(dir);
+    }
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(dir, "sub", 0o700)));
+
+    // Texts measured from Python 3.14.10. os.open names its path.
+    // os.fchmod, os.write, os.fsync and os.close name no file.
+    // os.replace names the source and then the destination.
+    // Opening a parent names that directory. fsync of the directory
+    // descriptor names no file, and neither does its close.
+    const Check = struct {
+        fn py(alloc: Allocator, msg: []const u8, text: []const u8, path: []const u8, path2: ?[]const u8) !void {
+            const q1 = try pytext.reprStrAlloc(alloc, path);
+            defer alloc.free(q1);
+            if (path2) |second| {
+                const q2 = try pytext.reprStrAlloc(alloc, second);
+                defer alloc.free(q2);
+                const want = try std.fmt.allocPrint(alloc, "{s}: {s} -> {s}", .{ text, q1, q2 });
+                defer alloc.free(want);
+                try std.testing.expectEqualStrings(want, msg);
+            } else {
+                const want = try std.fmt.allocPrint(alloc, "{s}: {s}", .{ text, q1 });
+                defer alloc.free(want);
+                try std.testing.expectEqualStrings(want, msg);
+            }
+        }
+
+        fn bare(msg: []const u8, text: []const u8) !void {
+            try std.testing.expectEqualStrings(text, msg);
+            try std.testing.expect(std.mem.indexOf(u8, msg, "'") == null);
+        }
+
+        fn bytes(alloc: Allocator, parent: sys.fd_t, name: []const u8, text: []const u8) !void {
+            const f = try fsx.openRegular(parent, name, false);
+            defer sys.close(f.fd);
+            const got = try fsx.readAll(alloc, f.fd, 32);
+            defer alloc.free(got);
+            try std.testing.expectEqualStrings(text, got);
+        }
+
+        fn temps(alloc: Allocator, parent: sys.fd_t) !void {
+            var it = try fsx.DirIter.init(alloc, parent);
+            defer it.deinit(alloc);
+            while (try it.next()) |entry| {
+                try std.testing.expect(std.mem.indexOf(u8, entry.name, ".tmp") == null);
+            }
+        }
+    };
+
+    var why: Why = .{};
+    defer why.deinit(gpa);
+    try std.testing.expectError(error.InvalidArgument, atomicWriteAtWhy(gpa, dir, "../x", "no\n", 0o644, &why));
+    try std.testing.expectEqualStrings("", why.msg);
+
+    // The allocation-free entry point never asks the allocator for memory.
+    try atomicWriteAt(std.testing.failing_allocator, dir, "bare", "b\n", 0o644);
+    try Check.bytes(gpa, dir, "bare", "b\n");
+    try atomicWriteAtWhy(std.testing.failing_allocator, dir, "nullwhy", "n\n", 0o644, null);
+    try Check.bytes(gpa, dir, "nullwhy", "n\n");
+
+    try atomicWriteAtWhy(gpa, dir, "metrics", "old\n", 0o644, &why);
+    try std.testing.expectEqualStrings("", why.msg);
+    try atomicWriteAtWhy(gpa, dir, "sub/metrics", "old\n", 0o644, &why);
+    try std.testing.expectEqualStrings("", why.msg);
+
+    const Hook = struct {
+        var buf: [sys.path_max]u8 = undefined;
+        var len: usize = 0;
+        var fail_open = false;
+        var fail_fchmod = false;
+        var fail_write = false;
+        var fail_fsync = false;
+        var fail_close = false;
+        var fail_rename = false;
+        var hide_parent = false;
+        var proc_parent = false;
+
+        fn reset() void {
+            fail_open = false;
+            fail_fchmod = false;
+            fail_write = false;
+            fail_fsync = false;
+            fail_close = false;
+            fail_rename = false;
+            hide_parent = false;
+            proc_parent = false;
+            len = 0;
+        }
+
+        fn saved() []const u8 {
+            return buf[0..len];
+        }
+
+        fn e(errno: linux.E) usize {
+            return @bitCast(-@as(isize, @backingInt(errno)));
+        }
+
+        fn openat(dir_: sys.fd_t, path: [*:0]const u8, flags: sys.O, mode: linux.mode_t) usize {
+            const p = std.mem.span(path);
+            const n = @min(p.len, buf.len);
+            @memcpy(buf[0..n], p[0..n]);
+            len = n;
+            if (fail_open) return e(.IO);
+            return linux.openat(dir_, path, flags, mode);
+        }
+
+        fn fchmod(fd: sys.fd_t, mode: u32) usize {
+            if (fail_fchmod) return e(.IO);
+            return linux.fchmod(fd, @intCast(mode));
+        }
+
+        fn write(fd: sys.fd_t, bytes_: []const u8) usize {
+            if (fail_write) return e(.NOSPC);
+            return linux.write(fd, bytes_.ptr, bytes_.len);
+        }
+
+        fn fsync(fd: sys.fd_t) usize {
+            if (fail_fsync) return e(.IO);
+            return linux.fsync(fd);
+        }
+
+        fn close(fd: sys.fd_t) usize {
+            const rc = linux.close(fd);
+            if (fail_close) return e(.IO);
+            return rc;
+        }
+
+        fn renameat(old_dir: sys.fd_t, old_path: [*:0]const u8, new_dir: sys.fd_t, new_path: [*:0]const u8) usize {
+            if (fail_rename) return e(.IO);
+            const rc = linux.renameat(old_dir, old_path, new_dir, new_path);
+            if (linux.errno(rc) != .SUCCESS) return rc;
+            if (hide_parent or proc_parent) {
+                _ = linux.renameat(old_dir, "sub", old_dir, "sub.hidden");
+                if (proc_parent) _ = linux.symlinkat("/proc", old_dir, "sub");
+            }
+            return rc;
+        }
+    };
+    const saved_ops = ops.*;
+    defer ops.* = saved_ops;
+    const saved_pub = fsx.publish_ops.*;
+    defer fsx.publish_ops.* = saved_pub;
+    ops.* = .{
+        .openat = Hook.openat,
+        .fchmod = Hook.fchmod,
+        .write = Hook.write,
+        .fsync = Hook.fsync,
+        .close = Hook.close,
+        .renameat = Hook.renameat,
+    };
+
+    // A failure of atomicWriteAt still allocates nothing.
+    Hook.fail_write = true;
+    try std.testing.expectError(error.NoSpace, atomicWriteAt(std.testing.failing_allocator, dir, "metrics", "x\n", 0o644));
+    try std.testing.expectEqual(linux.E.NOSPC, sys.last_errno);
+    try Check.bytes(gpa, dir, "metrics", "old\n");
+    Hook.reset();
+
+    Hook.fail_open = true;
+    try std.testing.expectError(error.Unexpected, atomicWriteAtWhy(gpa, dir, "metrics", "x\n", 0o644, &why));
+    try std.testing.expectEqual(linux.E.IO, sys.last_errno);
+    try std.testing.expect(Hook.len > 0);
+    try Check.py(gpa, why.msg, "[Errno 5] Input/output error", Hook.saved(), null);
+    try Check.bytes(gpa, dir, "metrics", "old\n");
+    why.deinit(gpa);
+    Hook.reset();
+
+    Hook.fail_fchmod = true;
+    try std.testing.expectError(error.Unexpected, atomicWriteAtWhy(gpa, dir, "metrics", "x\n", 0o644, &why));
+    try std.testing.expectEqual(linux.E.IO, sys.last_errno);
+    try Check.bare(why.msg, "[Errno 5] Input/output error");
+    try Check.bytes(gpa, dir, "metrics", "old\n");
+    why.deinit(gpa);
+    Hook.reset();
+
+    Hook.fail_write = true;
+    try std.testing.expectError(error.NoSpace, atomicWriteAtWhy(gpa, dir, "metrics", "x\n", 0o644, &why));
+    try std.testing.expectEqual(linux.E.NOSPC, sys.last_errno);
+    try Check.bare(why.msg, "[Errno 28] No space left on device");
+    try Check.bytes(gpa, dir, "metrics", "old\n");
+    why.deinit(gpa);
+    // The system error is kept when the message cannot be allocated.
+    Hook.fail_write = true;
+    try std.testing.expectError(error.NoSpace, atomicWriteAtWhy(std.testing.failing_allocator, dir, "metrics", "x\n", 0o644, &why));
+    try std.testing.expectEqual(linux.E.NOSPC, sys.last_errno);
+    try std.testing.expectEqualStrings("refused", why.msg);
+    why.deinit(gpa);
+    Hook.reset();
+
+    Hook.fail_fsync = true;
+    try std.testing.expectError(error.Unexpected, atomicWriteAtWhy(gpa, dir, "metrics", "x\n", 0o644, &why));
+    try std.testing.expectEqual(linux.E.IO, sys.last_errno);
+    try Check.bare(why.msg, "[Errno 5] Input/output error");
+    try Check.bytes(gpa, dir, "metrics", "old\n");
+    why.deinit(gpa);
+    Hook.reset();
+
+    Hook.fail_close = true;
+    try std.testing.expectError(error.Unexpected, atomicWriteAtWhy(gpa, dir, "metrics", "x\n", 0o644, &why));
+    try std.testing.expectEqual(linux.E.IO, sys.last_errno);
+    try Check.bare(why.msg, "[Errno 5] Input/output error");
+    try Check.bytes(gpa, dir, "metrics", "old\n");
+    why.deinit(gpa);
+    Hook.reset();
+
+    Hook.fail_rename = true;
+    try std.testing.expectError(error.Unexpected, atomicWriteAtWhy(gpa, dir, "metrics", "x\n", 0o644, &why));
+    try std.testing.expectEqual(linux.E.IO, sys.last_errno);
+    try std.testing.expect(Hook.len > 0);
+    try Check.py(gpa, why.msg, "[Errno 5] Input/output error", Hook.saved(), "metrics");
+    try Check.bytes(gpa, dir, "metrics", "old\n");
+    why.deinit(gpa);
+    Hook.reset();
+    try Check.temps(gpa, dir);
+
+    // 1: parent directory renamed away. 2: parent replaced with a /proc link.
+    var restore: u8 = 0;
+    defer {
+        if (restore == 2) _ = linux.unlinkat(dir, "sub", 0);
+        if (restore != 0) _ = linux.renameat(dir, "sub.hidden", dir, "sub");
+    }
+
+    Hook.hide_parent = true;
+    restore = 1;
+    try std.testing.expectError(error.NotFound, atomicWriteAtWhy(gpa, dir, "sub/metrics", "second\n", 0o644, &why));
+    try std.testing.expectEqual(linux.E.NOENT, sys.last_errno);
+    try Check.py(gpa, why.msg, "[Errno 2] No such file or directory", "sub", null);
+    why.deinit(gpa);
+    Hook.reset();
+    _ = linux.renameat(dir, "sub.hidden", dir, "sub");
+    restore = 0;
+    try Check.bytes(gpa, dir, "sub/metrics", "second\n");
+
+    Hook.proc_parent = true;
+    restore = 2;
+    try std.testing.expectError(error.InvalidArgument, atomicWriteAtWhy(gpa, dir, "sub/metrics", "sync\n", 0o644, &why));
+    try std.testing.expectEqual(linux.E.INVAL, sys.last_errno);
+    try Check.bare(why.msg, "[Errno 22] Invalid argument");
+    why.deinit(gpa);
+    Hook.reset();
+    _ = linux.unlinkat(dir, "sub", 0);
+    _ = linux.renameat(dir, "sub.hidden", dir, "sub");
+    restore = 0;
+    try Check.bytes(gpa, dir, "sub/metrics", "sync\n");
+    try Check.temps(gpa, dir);
+    const sub = try fsx.openDir(dir, "sub", false);
+    defer sys.close(sub);
+    try Check.temps(gpa, sub);
+
+    const DirClose = struct {
+        var dev: u64 = 0;
+        var ino: u64 = 0;
+        fn close(fd: sys.fd_t) usize {
+            const match = if (fsx.fstat(fd)) |st|
+                st.isDir() and st.dev == dev and st.ino == ino
+            else |_|
+                false;
+            const rc = linux.close(fd);
+            if (!match) return rc;
+            return @bitCast(-@as(isize, @backingInt(linux.E.IO)));
+        }
+    };
+    const id = try fsx.fstat(dir);
+    DirClose.dev = id.dev;
+    DirClose.ino = id.ino;
+    fsx.publish_ops.close = DirClose.close;
+    try std.testing.expectError(error.Unexpected, atomicWriteAtWhy(gpa, dir, "metrics", "third\n", 0o640, &why));
+    try std.testing.expectEqual(linux.E.IO, sys.last_errno);
+    try Check.bare(why.msg, "[Errno 5] Input/output error");
+    try std.testing.expectEqual(@as(u32, 0o640), (try fsx.statAt(dir, "metrics", false)).perm());
+    try Check.bytes(gpa, dir, "metrics", "third\n");
+    why.deinit(gpa);
+    fsx.publish_ops.* = saved_pub;
+    try Check.temps(gpa, dir);
+}
+
 test "the umask is read without changing it" {
     const old: u32 = @intCast(linux.syscall1(.umask, 0o027));
     defer _ = linux.syscall1(.umask, old);
     try std.testing.expectEqual(@as(?u32, 0o027), umaskFromProc());
     try std.testing.expectEqual(@as(u32, 0o027), currentUmask());
     try std.testing.expectEqual(@as(u32, 0o640), fileMode("/nonexistent/zig-common-umask-test"));
+}
+
+fn chmodAt(path: []const u8, mode: u32) void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = sys.z(&zb, path) catch return;
+    _ = linux.fchmodat(linux.AT.FDCWD, z.ptr, mode);
+}
+
+const MetaDir = struct { dir: []const u8 };
+
+fn blockMetadataDir(ctx: ?*anyopaque, step: []const u8) void {
+    if (!std.mem.endsWith(u8, step, ".fsync")) return;
+    const box: *const MetaDir = @ptrCast(@alignCast(ctx.?));
+    chmodAt(box.dir, 0);
+}
+
+/// The refusal `atomicWrite` owes for a failed open of `path`. `label` is
+/// the read or recheck sentence. Python 3.14.10's text for that open, when
+/// the directory mode denies search, is `[Errno 13] Permission denied`
+/// followed by `repr` of `path`.
+fn metadataOpenRefusal(a: Allocator, label: []const u8, path: []const u8) ![]u8 {
+    const quoted = try pytext.reprStrAlloc(a, path);
+    defer a.free(quoted);
+    return std.fmt.allocPrint(a, "{s} {s}: [Errno 13] Permission denied: {s}", .{ label, path, quoted });
+}
+
+test "a failed metadata open quotes the path the way Python does" {
+    if (linux.geteuid() == 0) return;
+    const gpa = std.testing.allocator;
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const base = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/atomic-meta-read-{d}", .{ cwd, linux.getpid() });
+    defer gpa.free(base);
+    const meta_dir = try std.fmt.allocPrint(gpa, "{s}/meta", .{base});
+    defer gpa.free(meta_dir);
+    const source = try std.fmt.allocPrint(gpa, "{s}/policy", .{meta_dir});
+    defer gpa.free(source);
+    const dest = try std.fmt.allocPrint(gpa, "{s}/out", .{base});
+    defer gpa.free(dest);
+    try makedirs(meta_dir);
+    defer fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+    defer chmodAt(meta_dir, 0o700);
+    const created = try sys.openat(fsx.cwd, source, .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+    sys.close(created);
+    chmodAt(meta_dir, 0);
+    const expected = try metadataOpenRefusal(gpa, "cannot read access metadata for", source);
+    defer gpa.free(expected);
+    var why: Why = .{};
+    defer why.deinit(gpa);
+    try std.testing.expectError(error.Refused, atomicWrite(gpa, dest, "x", .{ .metadata_from = source }, &why));
+    try std.testing.expectEqualStrings(expected, why.msg);
+}
+
+test "a failed metadata recheck quotes the path the way Python does" {
+    if (linux.geteuid() == 0) return;
+    const gpa = std.testing.allocator;
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const base = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/atomic-meta-recheck-{d}", .{ cwd, linux.getpid() });
+    defer gpa.free(base);
+    const meta_dir = try std.fmt.allocPrint(gpa, "{s}/meta", .{base});
+    defer gpa.free(meta_dir);
+    const source = try std.fmt.allocPrint(gpa, "{s}/policy", .{meta_dir});
+    defer gpa.free(source);
+    const dest = try std.fmt.allocPrint(gpa, "{s}/out", .{base});
+    defer gpa.free(dest);
+    try makedirs(meta_dir);
+    defer fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+    defer chmodAt(meta_dir, 0o700);
+    const created = try sys.openat(fsx.cwd, source, .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+    sys.close(created);
+    const expected = try metadataOpenRefusal(gpa, "cannot recheck access metadata for", source);
+    defer gpa.free(expected);
+    var box: MetaDir = .{ .dir = meta_dir };
+    var why: Why = .{};
+    defer why.deinit(gpa);
+    try std.testing.expectError(error.Refused, atomicWrite(gpa, dest, "x", .{
+        .metadata_from = source,
+        .faults = .{ .ctx = @ptrCast(&box), .reach_fn = blockMetadataDir },
+    }, &why));
+    try std.testing.expectEqualStrings(expected, why.msg);
 }

@@ -466,6 +466,98 @@ test "types.parsePyFloat and types.parseNonNegativeU128 edge cases" {
     try std.testing.expectError(error.BelowZero, argparse.types.parseNonNegativeU128("-1"));
     try std.testing.expectError(error.NotAnInteger, argparse.types.parseNonNegativeU128("1__0"));
     try std.testing.expectError(error.NotAnInteger, argparse.types.parseNonNegativeU128("abc"));
+
+    // float() and int() keep U+001C..U+001F. str.strip() removes them, so a
+    // padded zero must not become 0 or -0.
+    try std.testing.expectEqual(@as(?f64, null), argparse.types.parsePyFloat("\x1c5"));
+    try std.testing.expectEqual(@as(?f64, null), argparse.types.parsePyFloat("5\x1f"));
+    try std.testing.expectEqual(@as(?f64, null), argparse.types.parsePyFloat("\x1f-0"));
+    try std.testing.expectEqual(@as(?f64, null), argparse.types.parsePyFloat(" \x1e5"));
+    try std.testing.expectEqual(@as(?f64, 5.0), argparse.types.parsePyFloat("\x0b5"));
+    try std.testing.expect(std.math.signbit(argparse.types.parsePyFloat("\x0b-0").?));
+    try std.testing.expectError(error.NotAnInteger, argparse.types.parseNonNegativeU128("\x1c0"));
+    try std.testing.expectError(error.NotAnInteger, argparse.types.parseNonNegativeU128("\x1c-0"));
+    try std.testing.expectError(error.NotAnInteger, argparse.types.parseNonNegativeU128("1\x1d"));
+    try std.testing.expectEqual(@as(u128, 0), try argparse.types.parseNonNegativeU128("\x0b-0"));
+    try std.testing.expectEqual(@as(u128, 0), try argparse.types.parseNonNegativeU128("\u{00a0}-0"));
+}
+
+test "an information separator does not pad a timeout or a byte count" {
+    const gpa = std.testing.allocator;
+    {
+        var out = try argparse.parse(gpa, &validated_spec, &.{ "--grace-hours", "\x1f0" });
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("argument --grace-hours: invalid float value: '\\x1f0'", out.usage_error.message);
+    }
+    {
+        var out = try argparse.parse(gpa, &validated_spec, &.{ "--lock-timeout", "\x1e-0" });
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("argument -f/--lock-timeout: invalid float value: '\\x1e-0'", out.usage_error.message);
+    }
+    {
+        var out = try argparse.parse(gpa, &validated_spec, &.{ "--min-free-bytes", "\x1c0" });
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("argument --min-free-bytes: invalid integer value: '\\x1c0'", out.usage_error.message);
+    }
+}
+
+test "parsePyFloat accepts an underscored value longer than 512 bytes" {
+    // "1" + ("_0" * 520) + "e-400" is 1e120. Dropping the underscores
+    // leaves 526 bytes, which the fixed scratch buffer used to refuse.
+    var grouped: [1 + 520 * 2 + 5]u8 = undefined;
+    grouped[0] = '1';
+    var n: usize = 1;
+    for (0..520) |_| {
+        grouped[n] = '_';
+        grouped[n + 1] = '0';
+        n += 2;
+    }
+    @memcpy(grouped[n..][0.."e-400".len], "e-400");
+    n += "e-400".len;
+
+    var plain: [1 + 520 + 5]u8 = undefined;
+    plain[0] = '1';
+    @memset(plain[1 .. 1 + 520], '0');
+    @memcpy(plain[1 + 520 ..][0.."e-400".len], "e-400");
+
+    const want = argparse.types.parsePyFloat(plain[0 .. 1 + 520 + 5]) orelse return error.TestUnexpectedResult;
+    const got = argparse.types.parsePyFloat(grouped[0..n]) orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(want, got);
+}
+
+fn withDigitUnderscores(dst: []u8, src: []const u8) usize {
+    var n: usize = 0;
+    var prev_digit = false;
+    for (src) |c| {
+        const digit = c >= '0' and c <= '9';
+        if (digit and prev_digit) {
+            dst[n] = '_';
+            n += 1;
+        }
+        dst[n] = c;
+        n += 1;
+        prev_digit = digit;
+    }
+    return n;
+}
+
+test "parsePyFloat rounds a long underscored halfway value to even" {
+    const head = "1.00000000000000011102230246251565404236316680908203125";
+    var bare: [head.len + 900]u8 = undefined;
+    @memcpy(bare[0..head.len], head);
+    @memset(bare[head.len..], '0');
+
+    var grouped: [bare.len * 2]u8 = undefined;
+    const n = withDigitUnderscores(&grouped, &bare);
+    try std.testing.expectEqual(@as(usize, 1907), n);
+    const tie = argparse.types.parsePyFloat(grouped[0..n]) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 0x3ff0000000000000), @as(u64, @bitCast(tie)));
+
+    bare[bare.len - 1] = '1';
+    const n_above = withDigitUnderscores(&grouped, &bare);
+    try std.testing.expectEqual(@as(usize, 1907), n_above);
+    const above = argparse.types.parsePyFloat(grouped[0..n_above]) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 0x3ff0000000000001), @as(u64, @bitCast(above)));
 }
 
 test "differential regressions: registered short option with spaces and non-adjacent -- separator" {
@@ -967,5 +1059,158 @@ test "UsageError.deinit and freeing message directly do not leak under std.testi
         const out = try argparse.parse(gpa, &ff_short, &.{"-azb"});
         try std.testing.expectEqualStrings("-zb", out.usage_error.kind.unknown_option);
         gpa.free(out.usage_error.message);
+    }
+}
+
+test "-= is an abbreviated explicit value when abbreviations are enabled" {
+    const gpa = std.testing.allocator;
+
+    // Python 3.14 treats the prefix before '=' as the option string. For a
+    // token such as `-=a` that prefix is `-`, which matches every option
+    // string. Several matches are an ambiguous-option error (exit 2), and
+    // that error is reported ahead of a missing required argument.
+    {
+        var out = try argparse.parse(gpa, &top_spec, &.{"-=a"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), out.usage_error.exit_code);
+        try std.testing.expectEqualStrings(
+            "ambiguous option: -=a could match -h, --help, --version",
+            out.usage_error.message,
+        );
+        try std.testing.expectEqualStrings("-=a", out.usage_error.kind.ambiguous_option);
+    }
+    {
+        var out = try argparse.parse(gpa, &top_spec, &.{ "probe", "-=a" });
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), out.usage_error.exit_code);
+        try std.testing.expectEqualStrings(
+            "ambiguous option: -=a could match -h, --help, --path, --json",
+            out.usage_error.message,
+        );
+    }
+    {
+        const required_spec: argparse.CommandSpec = .{
+            .prog = "tool",
+            .usage = "usage: tool\n",
+            .help = "usage: tool\n",
+            .options = &.{.{ .name = "file", .short = 'f', .kind = .value, .required = true }},
+        };
+        var out = try argparse.parse(gpa, &required_spec, &.{"-=a"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), out.usage_error.exit_code);
+        try std.testing.expectEqualStrings(
+            "ambiguous option: -=a could match -h, --help, -f, --file",
+            out.usage_error.message,
+        );
+    }
+
+    // One option string: the text after '=' is the explicit value, so
+    // parse returns that value instead of an exit 2 usage error.
+    const file_spec: argparse.CommandSpec = .{
+        .prog = "tool",
+        .usage = "usage: tool\n",
+        .help = "usage: tool\n",
+        .add_help = false,
+        .options = &.{.{ .name = "file", .kind = .value }},
+    };
+    {
+        var out = try argparse.parse(gpa, &file_spec, &.{"-=hello"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("hello", out.ok.value("file").?);
+    }
+    {
+        var out = try argparse.parse(gpa, &file_spec, &.{"-="});
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("", out.ok.value("file").?);
+    }
+    {
+        var out = try argparse.parse(gpa, &file_spec, &.{"-=--"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("--", out.ok.value("file").?);
+    }
+    {
+        var out = try argparse.parse(gpa, &file_spec, &.{"-=a b"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("a b", out.ok.value("file").?);
+    }
+    {
+        var out = try argparse.parse(gpa, &file_spec, &.{ "-=a", "--file=b", "-=c" });
+        defer out.deinit(gpa);
+        try std.testing.expectEqualStrings("c", out.ok.value("file").?);
+    }
+
+    const choice_spec: argparse.CommandSpec = .{
+        .prog = "tool",
+        .usage = "usage: tool\n",
+        .help = "usage: tool\n",
+        .add_help = false,
+        .options = &.{.{ .name = "file", .kind = .value, .choices = &.{ "a", "b" } }},
+    };
+    {
+        var out = try argparse.parse(gpa, &choice_spec, &.{"-=c"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), out.usage_error.exit_code);
+        try std.testing.expectEqualStrings(
+            "argument --file: invalid choice: 'c' (choose from 'a', 'b')",
+            out.usage_error.message,
+        );
+    }
+
+    const flag_spec: argparse.CommandSpec = .{
+        .prog = "tool",
+        .usage = "usage: tool\n",
+        .help = "usage: tool\n",
+        .add_help = false,
+        .options = &.{.{ .name = "json", .kind = .flag }},
+    };
+    {
+        var out = try argparse.parse(gpa, &flag_spec, &.{"-=1"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), out.usage_error.exit_code);
+        try std.testing.expectEqualStrings(
+            "argument --json: ignored explicit argument '1'",
+            out.usage_error.message,
+        );
+    }
+    {
+        var out = try argparse.parse(gpa, &flag_spec, &.{"-="});
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), out.usage_error.exit_code);
+        try std.testing.expectEqualStrings(
+            "argument --json: ignored explicit argument ''",
+            out.usage_error.message,
+        );
+    }
+
+    const append_spec: argparse.CommandSpec = .{
+        .prog = "tool",
+        .usage = "usage: tool\n",
+        .help = "usage: tool\n",
+        .add_help = false,
+        .options = &.{.{ .name = "tag", .kind = .append }},
+    };
+    {
+        var out = try argparse.parse(gpa, &append_spec, &.{ "-=a", "-=b", "-=c" });
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 3), out.ok.values("tag").len);
+        try std.testing.expectEqualStrings("a", out.ok.values("tag")[0]);
+        try std.testing.expectEqualStrings("b", out.ok.values("tag")[1]);
+        try std.testing.expectEqualStrings("c", out.ok.values("tag")[2]);
+    }
+
+    // Abbreviations off: `-=hello` stays an unrecognized option and exits 2.
+    const exact_spec: argparse.CommandSpec = .{
+        .prog = "tool",
+        .usage = "usage: tool\n",
+        .help = "usage: tool\n",
+        .add_help = false,
+        .policy = .{ .allow_abbrev = false },
+        .options = &.{.{ .name = "file", .kind = .value }},
+    };
+    {
+        var out = try argparse.parse(gpa, &exact_spec, &.{"-=hello"});
+        defer out.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), out.usage_error.exit_code);
+        try std.testing.expectEqualStrings("unrecognized arguments: -=hello", out.usage_error.message);
     }
 }

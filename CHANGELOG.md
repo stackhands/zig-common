@@ -2,6 +2,94 @@
 
 <!-- towncrier release notes start -->
 
+## 0.16.0 (2026-12-04)
+
+### Features
+
+- `atomicWriteAtWhy` reports a failed open, descriptor call, rename, or parent sync from `atomicWriteAt` with the OSError text Python 3.14.10 prints. The open names the temporary file. `fchmod`, `write`, `fsync` and `close` name no file. The rename names the temporary and then the destination. Opening the parent directory names that directory, and the parent's fsync and close name no file. `atomicWriteAt` keeps its signature and allocates nothing.
+
+### Fixes
+
+- A failed `Builder.set` no longer keeps a name it did not store. The old call appended the name before it stored the value. The following `Builder.envp` call crashed on the missing value.
+- A failed open while reading access metadata includes the filename Python appends.
+- A nested `atomicWriteAt` name sent the temporary file to the wrong directory. A call with `sub/metrics` failed when `.sub` was absent. The temporary file now sits beside the destination, the published file keeps the requested mode, and the call syncs and closes that parent after the rename. atomicWriteAt now refuses an absolute name or a ".." component.
+- A write to a closed pipe no longer kills the process. The `cli.put` and `cli.Stdout` writers ignore the broken-pipe signal for that write and then restore it. The unchecked writer still drops the error, and the checked one reports it once and turns a zero status into 1.
+- An empty directory whose mode denies search is removed by `fsx.deleteTree`.
+  On `error.AccessDenied`, the directory mode is set to `0o700` and the removal is tried once more.
+  `tempfile.TemporaryDirectory` does the same cleanup.
+- Error text now escapes a nonprintable character the way Python's `repr` does. A line separator in a path used to pass through raw and break the line. The printable ranges are Unicode 16.0.0, the same data as Python 3.14.
+- Padding with U+001C through U+001F now makes a timeout, grace period, or byte count invalid. Python's `float()` and `int()` refuse those bytes. The Zig parsers used to drop them, as `str.strip()` does, and now refuse them too.
+- Relative PATH entries stay lexical in `which`.
+  A symlink in an entry remains in the absolute path.
+  The lookup joins that entry onto the working directory.
+  Lexical `..` removal stays when it names the file that was checked.
+- The wait after a closed pipe now sees a set cancel flag.
+  With `new_session` true, the call kills the group and returns `error.Canceled`.
+  With `new_session` false, the call signals only the child and returns `error.Canceled`.
+  With `timeout_ms` set, the old wait ran until the deadline and returned `error.TimedOut`.
+  A null `timeout_ms` has no deadline, and the old wait did not return `error.TimedOut`.
+- With abbreviations enabled, `-=value` is an abbreviation of every option string, as in Python 3.14.
+  Two or more matches give an ambiguous-option error with exit code 2, before a missing required argument.
+  One value option stores the text after `=`, and that text may be empty.
+- `argparse.types.parsePyFloat` accepts a Python float with `_` digit separators at any length.
+  It used to return `null` once the digits passed 512 bytes, the same result as for invalid syntax.
+  An exact halfway value with those separators rounds to even, as the same digits do without `_`.
+- `fsx.DirIter` returns `error.Unexpected` for a malformed directory record.
+  The name stays inside the record and ends at the first zero byte.
+  `deleteTree` and the tree copy already return that error, so a partial walk does not report success.
+- `open` treats a path of only slashes as the filesystem root, including `//` and `///`, and stores it as `/` with an empty ancestor list.
+
+  `Root.ancestors` lists the filesystem root first and then each directory above the opened directory. The opened directory is left out, and the filesystem root's own list stays empty.
+
+  `child` copies that list and appends the parent plus each directory a multi-component relative path opens before the last component.
+
+### Documentation
+
+- The `fsx.Timestamp` comment now matches each target's `linux.timespec`. Copying a statx time into it traps only where `timespec.sec` is narrower than 64 bits and the seconds do not fit, as for a file dated 2040.
+
+### Miscellaneous
+
+- Prepare `zig-common` `0.16.0` in `COMPAT.md` for `atomicWriteAtWhy`, which reports a failed `atomicWriteAt` step with the OSError text Python prints, and for `fsx.DirIter`, which returns `error.Unexpected` for a malformed directory record.
+
+
+## 0.15.0 (2026-11-29)
+
+### Features
+
+- A directory tree can be opened once and then renamed, listed, and
+  written through that descriptor. `openat2` refuses a symlink in the
+  path. When the kernel does not provide that call, the open walks one
+  component at a time and checks the inode.
+
+### Fixes
+
+- `commitRename` returns `Torn` only after `RENAME_EXCHANGE` has returned
+  and the inodes do not match. A slot that differs before that call is
+  still `Changed`. When the destination inode is already the new file,
+  `writeAt` returns success and leaves a file planted on the temporary
+  name. Any other `Torn` is reported as `Changed`, and `writeAt` does not
+  rename again.
+- `fsx.Stat.atime`, `fsx.Stat.mtime` and `fsx.Stat.ctime` are now `fsx.Timestamp` (`i64` seconds and nanoseconds) on every target. Callers that built `linux.timespec` from those fields must now convert from `fsx.Timestamp`. A 32-bit target no longer aborts for a time past 2038. `fsx.utimensAt` uses `utimensat_time64` on a 32-bit target whose `utimensat` takes a 32-bit time, and `utimensat` on 64-bit targets and x32.
+
+### Miscellaneous
+
+- Prepare `zig-common` `0.15.0` in `COMPAT.md` for callers of `fsx.Stat.atime`, `fsx.Stat.mtime` and `fsx.Stat.ctime`, which are now `fsx.Timestamp`, and for `anchor`, which opens a directory tree from one root descriptor.
+
+
+## 0.14.1 (2026-11-29)
+
+### Fixes
+
+- A private state file can fill most of one path component with its name. `writePrivate` built its temporary name from that name, a process id and a random suffix. A name under 255 bytes could then fail with `error.NameTooLong`. Now the temporary name keeps the suffix. It drops the original name when the combined temporary name would pass 255 bytes.
+- Rewinding a directory with `lseek` does not compile on 32-bit Linux, where the 64-bit offset does not fit in a syscall register. Those targets use `llseek`, return the same failure value `lseek` would, and read the offset back on success; other targets still use `lseek`.
+- `fsx.absPath` now joins a relative path onto a working directory of `/` with one slash. `os.path.abspath` does the same. `fsx.TempDir` normalizes a relative candidate this way too. The old join gave `//...`, and `fsx.normPath` kept both slashes.
+- `json.toPy` now matches `json.loads` on duplicate object keys. It keeps the first index of a repeated key and stores the last value there. Keys match after escape decoding, so `\u0062` and `b` are one key. A dropped value stays undecoded, so a lone surrogate in it does not fail the document. Before this change the kept member moved to the later index.
+
+### Miscellaneous
+
+- Prepare `zig-common` `0.14.1` in `COMPAT.md` for the patch fixes to `fsx.absPath`, `json.toPy`, `state.writePrivate`, and directory rewind on 32-bit Linux.
+
+
 ## 0.14.0 (2026-11-26)
 
 ### Features
