@@ -132,6 +132,11 @@ Error sets: [[zig:zig_common.state.Error]], [[zig:zig_common.state.RootLock.Acqu
 |---------------------------------------------+---------------------------------------------------|
 | [[zig:zig_common.state.RootLock.acquire]]   | [[zig:zig_common.state.RootLock.AcquireError]]    |
 | [[zig:zig_common.state.RootLock.release]]   | [[zig:zig_common.sys.Error]]                      |
+| [[zig:zig_common.state.GroupLock.acquire]]  | [[zig:zig_common.state.GroupLock.AcquireError]]   |
+| [[zig:zig_common.state.GroupLock.acquireFd]]| [[zig:zig_common.state.GroupLock.AcquireError]]   |
+| [[zig:zig_common.state.GroupLock.release]]  | [[zig:zig_common.sys.Error]]                      |
+| [[zig:zig_common.state.callerInGroup]]      | none                                              |
+| [[zig:zig_common.state.groupOk]]            | none                                              |
 | [[zig:zig_common.state.privateOk]]          | none                                              |
 | [[zig:zig_common.state.openPrivate]]        | [[zig:zig_common.state.Error]]                    |
 | [[zig:zig_common.state.lockExclusive]]      | [[zig:zig_common.state.LockError]]                |
@@ -232,6 +237,78 @@ Error set: [[zig:zig_common.anchor.Error]] (=error{Changed, Torn}= and [[zig:zig
 | [[zig:zig_common.anchor.identical]]              | [[zig:zig_common.anchor.Error]]      |
 | [[zig:zig_common.anchor.openDir]]                | [[zig:zig_common.anchor.Error]]      |
 | [[zig:zig_common.anchor.write]]                  | [[zig:zig_common.anchor.Error]]      |
+
+*** =zig_common.elf=
+
+Error set: [[zig:zig_common.elf.ParseError]].
+
+| Function                                      | Error set                         |
+|-----------------------------------------------+-----------------------------------|
+| [[zig:zig_common.elf.Elf.dynstrRangeAliased]] | none                              |
+| [[zig:zig_common.elf.Elf.inDynstr]]           | none                              |
+| [[zig:zig_common.elf.parseFd]]                | [[zig:zig_common.elf.ParseError]] |
+| [[zig:zig_common.elf.parseBytes]]             | [[zig:zig_common.elf.ParseError]] |
+| [[zig:zig_common.elf.hostMachine]]            | none                              |
+| [[zig:zig_common.elf.machineName]]            | none                              |
+| [[zig:zig_common.elf.defaultLoader]]          | none                              |
+| [[zig:zig_common.elf.loaderRoot]]             | none                              |
+| [[zig:zig_common.elf.expandOrigin]]           | =Allocator.Error=                 |
+| [[zig:zig_common.elf.targetOf]]               | none                              |
+| [[zig:zig_common.elf.isHostPath]]             | none                              |
+| [[zig:zig_common.elf.parseLdSoConf]]          | =Allocator.Error=                 |
+| [[zig:zig_common.elf.staticNotes]]            | [[zig:zig_common.elf.ParseError]] |
+
+*** =zig_common.dirseal=
+
+Error set: [[zig:zig_common.dirseal.Error]].
+
+| Function                                     | Error set                           |
+|----------------------------------------------+-------------------------------------|
+| [[zig:zig_common.dirseal.Ticket.deinit]]     | none                                |
+| [[zig:zig_common.dirseal.openDirLong]]       | [[zig:zig_common.sys.Error]]        |
+| [[zig:zig_common.dirseal.arm]]               | [[zig:zig_common.dirseal.Error]]    |
+| [[zig:zig_common.dirseal.writeListsBack]]    | [[zig:zig_common.dirseal.Error]]    |
+| [[zig:zig_common.dirseal.syncFd]]            | [[zig:zig_common.dirseal.Error]]    |
+| [[zig:zig_common.dirseal.restore]]           | [[zig:zig_common.dirseal.Error]]    |
+| [[zig:zig_common.dirseal.commit]]            | [[zig:zig_common.dirseal.Error]]    |
+| [[zig:zig_common.dirseal.Hold.finish]]       | [[zig:zig_common.dirseal.Error]]    |
+| [[zig:zig_common.dirseal.Hold.abandon]]      | none                                |
+| [[zig:zig_common.dirseal.holdDirectory]]     | [[zig:zig_common.dirseal.Error]]    |
+| [[zig:zig_common.dirseal.writeHeld]]         | [[zig:zig_common.dirseal.Error]]    |
+| [[zig:zig_common.dirseal.restoreNamed]]      | [[zig:zig_common.dirseal.Error]]    |
+| [[zig:zig_common.dirseal.dropNamed]]         | [[zig:zig_common.dirseal.Error]]    |
+| [[zig:zig_common.dirseal.flushRestored]]     | [[zig:zig_common.dirseal.Error]]    |
+| [[zig:zig_common.dirseal.finishTree]]        | [[zig:zig_common.dirseal.Error]]    |
+| [[zig:zig_common.dirseal.finishPath]]        | [[zig:zig_common.dirseal.Error]]    |
+| [[zig:zig_common.dirseal.restoreOwnJournal]] | [[zig:zig_common.dirseal.Error]]    |
+
+*** =zig_common.relocate=
+
+Error set: [[zig:zig_common.relocate.Error]].
+
+| Function                                          | Error set                               |
+|---------------------------------------------------+-----------------------------------------|
+| [[zig:zig_common.relocate.isPycachePath]]         | none                                    |
+| [[zig:zig_common.relocate.prefixPair]]            | [[zig:zig_common.relocate.Error]]       |
+| [[zig:zig_common.relocate.replacePrefix]]         | [[zig:zig_common.relocate.Error]]       |
+| [[zig:zig_common.relocate.rewriteBinaryWithOptions]] | [[zig:zig_common.relocate.Error]]    |
+| [[zig:zig_common.relocate.rewriteBinary]]         | [[zig:zig_common.relocate.Error]]       |
+| [[zig:zig_common.relocate.rewriteBytes]]          | [[zig:zig_common.relocate.Error]]       |
+| [[zig:zig_common.relocate.relocateTree]]          | [[zig:zig_common.relocate.Error]]       |
+| [[zig:zig_common.relocate.relocateTreePinned]]    | [[zig:zig_common.relocate.Error]]       |
+| [[zig:zig_common.relocate.scanTree]]              | [[zig:zig_common.relocate.Error]]       |
+
+*** =zig_common.swap=
+
+Error set: [[zig:zig_common.swap.Error]].
+
+| Function                                      | Error set                       |
+|-----------------------------------------------+---------------------------------|
+| [[zig:zig_common.swap.realExchange]]          | none                            |
+| [[zig:zig_common.swap.realRename]]            | [[zig:zig_common.sys.Error]]    |
+| [[zig:zig_common.swap.fsyncPinned]]           | [[zig:zig_common.sys.Error]]    |
+| [[zig:zig_common.swap.recoverInterrupted]]    | [[zig:zig_common.swap.Error]]   |
+| [[zig:zig_common.swap.swapDirectories]]       | [[zig:zig_common.swap.Error]]   |
 
 #+begin_export rst
 .. toctree::
