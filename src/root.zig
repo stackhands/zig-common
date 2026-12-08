@@ -27,6 +27,14 @@ pub const atomic = @import("atomic.zig");
 pub const anchor = @import("anchor.zig");
 /// Events to syslog (RFC 5424) and systemd-journald.
 pub const syslog = @import("syslog.zig");
+/// ELF32 and ELF64 inspection, `.dynstr` alias detection, and EESSI path helpers.
+pub const elf = @import("elf.zig");
+/// Temporary owner-writable sealing for read-only directories with ACL preservation.
+pub const dirseal = @import("dirseal.zig");
+/// Prefix relocation for staged and imported trees, with ELF `.dynstr` and `.pyc` guards.
+pub const relocate = @import("relocate.zig");
+/// Crash-aware sibling directory exchange (`renameat2 RENAME_EXCHANGE` + fallback).
+pub const swap = @import("swap.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

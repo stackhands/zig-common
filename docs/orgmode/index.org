@@ -15,15 +15,16 @@
          <p class="sh-hero-sub">Shared zero-libc Linux primitives underneath the stackhands Zig tools</p>
        </div>
      </div>
-     <p class="sh-hero-tagline">Descriptor-checked file operations, POSIX/NFSv4/GPFS ACL-preserving atomic writes, process-group deadlines, in-place gzip for <code>.licensed-logs</code>, and Python-identical JSON/text handling shared by <code>eb-local</code>, <code>eb-keep-logs</code>, <code>eb-staged-rebuild</code>, and <code>eessi-arch-guard</code>.</p>
+     <p class="sh-hero-tagline">Descriptor-checked file operations, POSIX/NFSv4/GPFS ACL-preserving atomic writes, single-user and group locks, ELF inspection, prefix relocation, atomic directory swaps, process-group deadlines, in-place gzip for <code>.licensed-logs</code>, and Python-identical JSON/text handling shared by <code>eb-local</code>, <code>eb-keep-logs</code>, <code>eb-staged-rebuild</code>, and <code>eessi-arch-guard</code>.</p>
      <div class="sh-hero-pills">
        <span>Zig 0.17.1</span>
        <span>Zero libc</span>
        <span>O_NOFOLLOW + fstat</span>
        <span>ACL-safe atomic write</span>
+       <span>ELF · relocate · swap</span>
        <span>Process-group deadlines</span>
      </div>
-     <p class="sh-hero-flow">sys · fsx · anchor · atomic · state · proc · logs · env · json · pytext  ->  static stackhands binaries</p>
+     <p class="sh-hero-flow">sys · fsx · anchor · atomic · state · elf · dirseal · relocate · swap · proc · logs · env · json · pytext  ->  static stackhands binaries</p>
    </div>
 #+end_export
 
@@ -98,7 +99,7 @@ These pages follow Diátaxis: tutorials for learning, how-to guides for specific
 
 ** Consumers in stackhands
 
-- [[site:eb-local:index][eb-local]] (node-local scratch validation, RPATH dev shell, target listing and uninstall)
+- [[site:eb-local:index][eb-local]] (node-local scratch validation, RPATH dev shell, target listing/uninstall, and relocatable software closures)
 - [[site:eessi-arch-guard:index][eessi-arch-guard]] (3.5 ms Slurm =TaskProlog= and pre-submit guard)
 - [[site:eb-staged-rebuild:index][eb-staged-rebuild]] (atomic =renameat2= live swaps and journaled recovery)
 - [[site:eb-keep-logs:index][eb-keep-logs]] (failed build capture, =.licensed-logs=, and live log rotation)
