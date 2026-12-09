@@ -2,6 +2,24 @@
 
 <!-- towncrier release notes start -->
 
+## 0.17.0 (2026-12-08)
+
+### Fixes
+
+- Harden `relocate`, `syslog`, `elf`, `dirseal`, and `state` (`containsChunked` buffer bounds and `EINTR` handling, `publish` directory-seal cleanup, multi-occurrence aliased `.dynstr` guard, `MSG_NOSIGNAL` on stream syslog sends, `collectDynsymRefs` out-of-range section-link skip, `dirseal` allocator-backed error formatting and `EINTR` retries, and `GroupLock` sidecar link verification), and export shared `time`, `mountinfo`, `fsx.isDir`/`isFile`/`StatFs`/`statfs`/`fstatfs`/`sha256Hex`/`sha256Fd`, and `syslog.formatTarget` primitives.
+- `proc.groupAlive` returns false for a malformed `/proc` directory record.
+  `fsx.direntAt` is public, and `groupAlive` reads each record with it.
+  The name stays inside the record and ends at the first zero byte.
+
+### Documentation
+
+- COMPAT.md lists eb-local 2.0.0 to 2.4.0, built on 0.8.1 since its Zig port.
+
+### Miscellaneous
+
+- CI builds and tests the `main` of every tool built on the library (eb-keep-logs, eb-local, eb-staged-rebuild and eessi-arch-guard) against each commit, as COMPAT.md says, with `zig build --fork`; it built only eb-keep-logs, from its stale `zig` branch.
+
+
 ## 0.16.0 (2026-12-04)
 
 ### Features
