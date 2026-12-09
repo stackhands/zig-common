@@ -140,16 +140,7 @@ pub fn writeListsBack(a: Allocator, fd: sys.fd_t, acls: atomic.Acls, path: []con
 
 /// Flush `fd` through the access-list operations a test can replace.
 pub fn syncFd(fd: sys.fd_t, path: []const u8, why: *[]const u8) Error!void {
-    _ = path;
-    while (true) {
-        const failed = linux.errno(atomic.ops.fsync(fd));
-        if (failed == .INTR) continue;
-        if (failed != .SUCCESS) {
-            why.* = sys.describeErrno(failed);
-            return error.Refused;
-        }
-        return;
-    }
+    return fsyncAt(std.heap.page_allocator, fd, path, why);
 }
 
 /// Write the recorded lists, put the mode back, and write the lists again.
