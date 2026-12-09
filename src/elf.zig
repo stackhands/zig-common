@@ -237,7 +237,8 @@ fn collectDynsymRefs(
         const ent_raw = readAddr(class, sh[0..hdr_len], if (class.bits == 64) 56 else 36) catch return;
         const entsize = if (ent_raw != 0) ent_raw else sym_min;
         if (entsize < sym_min or sym_size > max_static_file) continue;
-        if (@as(u64, str_index) < shnum) {
+        if (@as(u64, str_index) >= shnum) continue;
+        {
             const soff = add(shoff, mul(str_index, shentsize) catch continue) catch continue;
             var strh: [64]u8 = undefined;
             reader.readExact(strh[0..hdr_len], soff) catch continue;
@@ -441,7 +442,9 @@ pub fn machineName(m: u16) []const u8 {
 /// Default dynamic loader relative path for a shared object without `PT_INTERP`.
 pub fn defaultLoader(machine: u16) ?[]const u8 {
     return switch (machine) {
+        3 => "lib/ld-linux.so.2",
         21 => "lib64/ld64.so.2",
+        40 => "lib/ld-linux-armhf.so.3",
         62 => "lib64/ld-linux-x86-64.so.2",
         183 => "lib/ld-linux-aarch64.so.1",
         243 => "lib/ld-linux-riscv64-lp64d.so.1",
@@ -832,4 +835,16 @@ test "parseBytes detects tail-merged dynstr suffix aliasing" {
     try std.testing.expect(e.dynstrRangeAliased(257, 257 + 31));
     // Non-overlapping span outside the aliased tail is not aliased
     try std.testing.expect(!e.dynstrRangeAliased(257 + 22, 257 + 31));
+}
+
+test "fuzz elf parseBytes" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [1024]u8 = undefined;
+            const n = smith.slice(&buf);
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            _ = parseBytes(arena_state.allocator(), buf[0..n]) catch {};
+        }
+    }.run, .{});
 }

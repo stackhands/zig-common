@@ -771,9 +771,7 @@ fn mapped(rc: usize) Error {
 }
 
 fn nowMs() i64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+    return @import("time.zig").monotonicMs();
 }
 
 test "the state root preflight matches lexists and isdir" {
@@ -1147,6 +1145,7 @@ pub const GroupLock = struct {
         errdefer sys.close(posix);
         try takeRecord(posix, deadline);
         if (!try isSoleGroupLink(dir, root, gate_name, gate, gid)) return error.GateNotGroupLock;
+        if (!try isSoleGroupLink(dir, root, sidecar_name, posix, gid)) return error.NotGroupLock;
         _ = lockCall(lock_ops.ftruncate, .{ gate, @as(i64, 0) }) catch |err| return noted(err, null);
         var buf: [24]u8 = undefined;
         const line = std.mem.print(&buf, "{d}\n", .{linux.getpid()}) catch unreachable;
@@ -1215,7 +1214,11 @@ pub const GroupLock = struct {
             var zn: [sys.path_max:0]u8 = undefined;
             const ztmp = try sys.z(&zt, tmp);
             const zname = try sys.z(&zn, name);
-            const link_rc = linux.linkat(dir, ztmp.ptr, dir, zname.ptr, 0);
+            const link_rc = while (true) {
+                const rc = linux.linkat(dir, ztmp.ptr, dir, zname.ptr, 0);
+                if (linux.errno(rc) == .INTR) continue;
+                break rc;
+            };
             const link_e = linux.errno(link_rc);
             if (link_e == .EXIST) {
                 // Another group member won the birth race; discard tmp and open winner.

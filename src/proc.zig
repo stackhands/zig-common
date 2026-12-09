@@ -317,9 +317,7 @@ pub fn resolveExecutable(gpa: Allocator, name: []const u8, path_env: ?[]const u8
 }
 
 fn nowMs() i64 {
-    var ts: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &ts);
-    return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+    return @import("time.zig").monotonicMs();
 }
 
 fn childExec(

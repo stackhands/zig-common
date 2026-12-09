@@ -83,12 +83,12 @@ pub fn arm(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path:
                 drop.deinit();
                 return err;
             };
-            fsyncAt(parent, parent_path, why) catch |err| {
+            fsyncAt(a, parent, parent_path, why) catch |err| {
                 var drop = got;
                 drop.deinit();
                 return err;
             };
-            chmodAt(fd, info.perm() | 0o300, path, why) catch |err| {
+            chmodAt(a, fd, info.perm() | 0o300, path, why) catch |err| {
                 var drop = got;
                 drop.deinit();
                 return err;
@@ -124,7 +124,7 @@ pub fn arm(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path:
         unlinkAt(parent, journal);
         return err;
     };
-    chmodAt(fd, info.perm() | 0o300, path, why) catch |err| {
+    chmodAt(a, fd, info.perm() | 0o300, path, why) catch |err| {
         acls.deinit(a);
         unlinkAt(parent, journal);
         a.free(journal);
@@ -140,14 +140,14 @@ pub fn writeListsBack(a: Allocator, fd: sys.fd_t, acls: atomic.Acls, path: []con
 
 /// Flush `fd` through the access-list operations a test can replace.
 pub fn syncFd(fd: sys.fd_t, path: []const u8, why: *[]const u8) Error!void {
-    return fsyncAt(fd, path, why);
+    return fsyncAt(std.heap.page_allocator, fd, path, why);
 }
 
 /// Write the recorded lists, put the mode back, and write the lists again.
 /// A mode change replaces the lists, so the second write is the one that stays.
 pub fn restore(a: Allocator, fd: sys.fd_t, ticket: *Ticket, path: []const u8, why: *[]const u8) Error!void {
     try writeLists(a, fd, ticket.acls, path, why);
-    try chmodAt(fd, ticket.mode, path, why);
+    try chmodAt(a, fd, ticket.mode, path, why);
     try writeLists(a, fd, ticket.acls, path, why);
     const st = fsx.fstat(fd) catch |err| return osFail(a, err, path, why);
     if (st.perm() != ticket.mode) {
@@ -161,7 +161,7 @@ pub fn restore(a: Allocator, fd: sys.fd_t, ticket: *Ticket, path: []const u8, wh
 pub fn commit(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, ticket: *Ticket, path: []const u8, why: *[]const u8) Error!void {
     defer ticket.deinit();
     try restore(a, fd, ticket, path, why);
-    try fsyncAt(fd, path, why);
+    try fsyncAt(a, fd, path, why);
     const parent_path = std.fs.path.dirname(path) orelse "/";
     try dropJournal(a, parent, parent_path, ticket.name, why);
 }
@@ -262,13 +262,13 @@ pub fn writeHeld(a: Allocator, dir: sys.fd_t, path: []const u8, data: []const u8
     var renamed = false;
     defer if (open) sys.close(fd);
     errdefer if (!renamed) unlinkAt(dir, tmp);
-    if (linux.errno(linux.fchmod(fd, @intCast(mode))) != .SUCCESS) return osErrno(a, sys.last_errno, path, why);
+    sys.fchmod(fd, @intCast(mode)) catch |err| return osFail(a, err, path, why);
     sys.writeAll(fd, data) catch |err| return osFail(a, err, path, why);
     if (meta) |m| try restoreFile(a, fd, m, path, why);
     const sync_step = std.fmt.allocPrint(a, "{s}.fsync", .{step}) catch return error.OutOfMemory;
     defer a.free(sync_step);
     if (faults.fails(sync_step)) return injected(a, sync_step, why);
-    try fsyncAt(fd, path, why);
+    try fsyncAt(a, fd, path, why);
     open = false;
     closeOnce(fd) catch |err| return osFail(a, err, path, why);
     const rename_step = std.fmt.allocPrint(a, "{s}.rename", .{step}) catch return error.OutOfMemory;
@@ -284,9 +284,9 @@ pub fn restoreNamed(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const 
     var ticket = (try load(a, parent, name, path, why)) orelse return false;
     defer ticket.deinit();
     const st = fsx.fstat(fd) catch |err| return osFail(a, err, path, why);
-    if (st.perm() & 0o200 == 0) try chmodAt(fd, st.perm() | 0o300, path, why);
+    if (st.perm() & 0o200 == 0) try chmodAt(a, fd, st.perm() | 0o300, path, why);
     try restore(a, fd, &ticket, path, why);
-    try fsyncAt(fd, path, why);
+    try fsyncAt(a, fd, path, why);
     return true;
 }
 
@@ -300,7 +300,7 @@ pub fn dropNamed(a: Allocator, parent: sys.fd_t, name: []const u8, parent_path: 
 
 /// Flush `fd`. When a journal names `path`, restore that journal first.
 pub fn flushRestored(a: Allocator, fd: sys.fd_t, path: []const u8, why: *[]const u8) Error!void {
-    const up = parentOf(path) orelse return fsyncAt(fd, path, why);
+    const up = parentOf(path) orelse return fsyncAt(a, fd, path, why);
     const parent = openNoFollow(up.dir) catch |err| return osFail(a, err, up.dir, why);
     defer sys.close(parent);
     if (try load(a, parent, up.name, path, why)) |got| {
@@ -314,18 +314,18 @@ pub fn flushRestored(a: Allocator, fd: sys.fd_t, path: []const u8, why: *[]const
                 ticket.deinit();
                 return err;
             };
-            fsyncAt(parent, up.dir, why) catch |err| {
+            fsyncAt(a, parent, up.dir, why) catch |err| {
                 ticket.deinit();
                 return err;
             };
-            chmodAt(fd, st.perm() | 0o300, path, why) catch |err| {
+            chmodAt(a, fd, st.perm() | 0o300, path, why) catch |err| {
                 ticket.deinit();
                 return err;
             };
         }
         return commit(a, fd, parent, &ticket, path, why);
     }
-    try fsyncAt(fd, path, why);
+    try fsyncAt(a, fd, path, why);
 }
 
 /// Restore every journal under `root`, deepest first, then the journal of
@@ -558,16 +558,16 @@ fn writeJournal(a: Allocator, dir: sys.fd_t, name: []const u8, body: []const u8,
     var open = true;
     defer if (open) sys.close(fd);
     errdefer unlinkAt(dir, tmp);
-    if (linux.errno(linux.fchmod(fd, 0o600)) != .SUCCESS) return osErrno(a, sys.last_errno, path, why);
+    sys.fchmod(fd, 0o600) catch |err| return osFail(a, err, path, why);
     sys.writeAll(fd, body) catch |err| return osFail(a, err, path, why);
-    try fsyncAt(fd, path, why);
+    try fsyncAt(a, fd, path, why);
     open = false;
     closeOnce(fd) catch |err| return osFail(a, err, path, why);
     sys.renameat(dir, tmp, dir, name) catch |err| return osFail(a, err, path, why);
     if (sync_dir) {
         const parent_path = std.fs.path.dirname(path) orelse "/";
         _ = try restoreOwnJournal(a, dir, parent_path, why);
-        try fsyncAt(dir, parent_path, why);
+        try fsyncAt(a, dir, parent_path, why);
     }
 }
 
@@ -589,12 +589,13 @@ pub fn restoreOwnJournal(a: Allocator, parent: sys.fd_t, parent_path: []const u8
     const st = fsx.fstat(parent) catch |err| return osFail(a, err, parent_path, why);
     const mode = st.perm();
     if (mode & 0o200 == 0) {
-        try chmodAt(parent, mode | 0o300, parent_path, why);
+        try chmodAt(a, parent, mode | 0o300, parent_path, why);
         writeLists(a, parent, ticket.acls, parent_path, why) catch |err| {
-            chmodAt(parent, mode, parent_path, why) catch {};
+            var cleanup_why: []const u8 = "";
+            chmodAt(a, parent, mode, parent_path, &cleanup_why) catch {};
             return err;
         };
-        try chmodAt(parent, mode, parent_path, why);
+        try chmodAt(a, parent, mode, parent_path, why);
     }
     const lists = try listsForLiveMode(a, ticket.acls, mode);
     defer if (posixAccessSlot()) |index| if (lists.present[index]) |bytes| {
@@ -645,14 +646,14 @@ fn fitPosixClassBits(bytes: []u8, mode: u32) void {
 fn dropJournal(a: Allocator, parent: sys.fd_t, parent_path: []const u8, journal: []const u8, why: *[]const u8) Error!void {
     sys.unlinkat(parent, journal, 0) catch |err| switch (err) {
         error.NotFound => {
-            if (try restoreOwnJournal(a, parent, parent_path, why)) try fsyncAt(parent, parent_path, why);
+            if (try restoreOwnJournal(a, parent, parent_path, why)) try fsyncAt(a, parent, parent_path, why);
             return;
         },
         error.AccessDenied => return dropLocked(a, parent, parent_path, journal, why),
         else => |e| return osFail(a, e, parent_path, why),
     };
     _ = try restoreOwnJournal(a, parent, parent_path, why);
-    try fsyncAt(parent, parent_path, why);
+    try fsyncAt(a, parent, parent_path, why);
 }
 
 fn dropLocked(a: Allocator, parent: sys.fd_t, parent_path: []const u8, journal: []const u8, why: *[]const u8) Error!void {
@@ -668,7 +669,7 @@ fn dropLocked(a: Allocator, parent: sys.fd_t, parent_path: []const u8, journal: 
             else => |e| return osFail(a, e, parent_path, why),
         };
         _ = try restoreOwnJournal(a, parent, parent_path, why);
-        return fsyncAt(parent, parent_path, why);
+        return fsyncAt(a, parent, parent_path, why);
     };
     sys.unlinkat(parent, journal, 0) catch |err| switch (err) {
         error.NotFound => {},
@@ -712,13 +713,23 @@ fn writeLists(a: Allocator, fd: sys.fd_t, want: atomic.Acls, path: []const u8, w
 
 fn restoreFile(a: Allocator, fd: sys.fd_t, meta: atomic.Metadata, path: []const u8, why: *[]const u8) Error!void {
     _ = path;
-    if (linux.errno(atomic.ops.fchown(fd, meta.info.uid, meta.info.gid)) != .SUCCESS) {
-        why.* = "cannot preserve ownership of a rewritten file";
-        return error.Refused;
+    while (true) {
+        const e = linux.errno(atomic.ops.fchown(fd, meta.info.uid, meta.info.gid));
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) {
+            why.* = "cannot preserve ownership of a rewritten file";
+            return error.Refused;
+        }
+        break;
     }
-    if (linux.errno(atomic.ops.fchmod(fd, meta.info.perm())) != .SUCCESS) {
-        why.* = "cannot preserve the mode of a rewritten file";
-        return error.Refused;
+    while (true) {
+        const e = linux.errno(atomic.ops.fchmod(fd, meta.info.perm()));
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) {
+            why.* = "cannot preserve the mode of a rewritten file";
+            return error.Refused;
+        }
+        break;
     }
     var inner: atomic.Why = .{};
     const now = atomic.readAcls(a, fd, &inner) catch {
@@ -728,9 +739,14 @@ fn restoreFile(a: Allocator, fd: sys.fd_t, meta: atomic.Metadata, path: []const 
     defer now.deinit(a);
     if (!now.eql(meta.acls)) {
         for (meta.acls.present, 0..) |present, i| if (present) |value| {
-            if (linux.errno(atomic.ops.fsetxattr(fd, atomic.acl_attributes[i], value)) != .SUCCESS) {
-                why.* = "cannot preserve access control of a rewritten file";
-                return error.Refused;
+            while (true) {
+                const e = linux.errno(atomic.ops.fsetxattr(fd, atomic.acl_attributes[i], value));
+                if (e == .INTR) continue;
+                if (e != .SUCCESS) {
+                    why.* = "cannot preserve access control of a rewritten file";
+                    return error.Refused;
+                }
+                break;
             }
             break;
         };
@@ -747,9 +763,14 @@ fn restoreFile(a: Allocator, fd: sys.fd_t, meta: atomic.Metadata, path: []const 
             break;
         };
         const i = extra orelse break;
-        if (linux.errno(atomic.ops.fremovexattr(fd, atomic.acl_attributes[i])) != .SUCCESS) {
-            why.* = "cannot preserve access control of a rewritten file";
-            return error.Refused;
+        while (true) {
+            const e = linux.errno(atomic.ops.fremovexattr(fd, atomic.acl_attributes[i]));
+            if (e == .INTR) continue;
+            if (e != .SUCCESS) {
+                why.* = "cannot preserve access control of a rewritten file";
+                return error.Refused;
+            }
+            break;
         }
     }
 }
@@ -842,20 +863,20 @@ fn xattrRemove(fd: sys.fd_t, name: [:0]const u8) linux.E {
     }
 }
 
-fn chmodAt(fd: sys.fd_t, mode: u32, path: []const u8, why: *[]const u8) Error!void {
+fn chmodAt(a: Allocator, fd: sys.fd_t, mode: u32, path: []const u8, why: *[]const u8) Error!void {
     while (true) {
         const failed = linux.errno(atomic.ops.fchmod(fd, mode));
         if (failed == .INTR) continue;
-        if (failed != .SUCCESS) return osErrno(std.heap.page_allocator, failed, path, why);
+        if (failed != .SUCCESS) return osErrno(a, failed, path, why);
         return;
     }
 }
 
-fn fsyncAt(fd: sys.fd_t, path: []const u8, why: *[]const u8) Error!void {
+fn fsyncAt(a: Allocator, fd: sys.fd_t, path: []const u8, why: *[]const u8) Error!void {
     while (true) {
         const failed = linux.errno(atomic.ops.fsync(fd));
         if (failed == .INTR) continue;
-        if (failed != .SUCCESS) return osErrno(std.heap.page_allocator, failed, path, why);
+        if (failed != .SUCCESS) return osErrno(a, failed, path, why);
         return;
     }
 }
