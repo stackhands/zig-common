@@ -143,13 +143,21 @@ pub fn syncFd(fd: sys.fd_t, path: []const u8, why: *[]const u8) Error!void {
     return fsyncAt(fd, path, why);
 }
 
-/// Write the recorded lists, put the mode back, and write the lists again.
-/// A mode change replaces the lists, so the second write is the one that stays.
+/// Put the mode back, then write the recorded lists where they differ.
+/// The mode goes first: on GPFS and NFSv4 an unlisted ACL is a view
+/// derived from the mode, and comparing it under the temporary writable
+/// mode would write it as a stored ACL that cannot be removed again. A
+/// list write that recomputes the mode (a POSIX mask) gets the mode put
+/// back and the lists written once more.
 pub fn restore(a: Allocator, fd: sys.fd_t, ticket: *Ticket, path: []const u8, why: *[]const u8) Error!void {
-    try writeLists(a, fd, ticket.acls, path, why);
     try chmodAt(fd, ticket.mode, path, why);
     try writeLists(a, fd, ticket.acls, path, why);
-    const st = fsx.fstat(fd) catch |err| return osFail(a, err, path, why);
+    var st = fsx.fstat(fd) catch |err| return osFail(a, err, path, why);
+    if (st.perm() != ticket.mode) {
+        try chmodAt(fd, ticket.mode, path, why);
+        try writeLists(a, fd, ticket.acls, path, why);
+        st = fsx.fstat(fd) catch |err| return osFail(a, err, path, why);
+    }
     if (st.perm() != ticket.mode) {
         why.* = "the mode of a sealed directory did not round-trip";
         return error.Refused;
@@ -951,4 +959,103 @@ test "dirseal holds a read-only directory, writes inside it, and restores its mo
     const f = try fsx.openRegular(fsx.cwd, target, false);
     defer sys.close(f.fd);
     try std.testing.expectEqualStrings("sealed\n", try fsx.readAll(a, f.fd, 64));
+}
+
+/// GPFS as measured on a cluster: with no stored ACL, `system.nfs4_acl`
+/// answers a view derived from the mode and nothing is listed. Writing
+/// that name stores an ACL, which is then listed as `system.gpfs_nfs4_acl`,
+/// and removing it is refused with EPERM.
+const GpfsVirtual = struct {
+    var keys: [16][2]u64 = undefined;
+    var vals: [16][64]u8 = undefined;
+    var lens: [16]usize = undefined;
+    var count: usize = 0;
+    var writes: usize = 0;
+
+    fn fail(e: linux.E) usize {
+        return @bitCast(-@as(isize, @backingInt(e)));
+    }
+    fn key(fd: sys.fd_t) [2]u64 {
+        const st = fsx.fstat(fd) catch unreachable;
+        return .{ st.dev, st.ino };
+    }
+    fn find(fd: sys.fd_t) ?usize {
+        const k = key(fd);
+        for (keys[0..count], 0..) |have, i| if (have[0] == k[0] and have[1] == k[1]) return i;
+        return null;
+    }
+    fn copy(buf: []u8, bytes: []const u8) usize {
+        @memcpy(buf[0..bytes.len], bytes);
+        return bytes.len;
+    }
+    fn list(fd: sys.fd_t, buf: []u8) usize {
+        if (find(fd) != null) return copy(buf, "system.gpfs_nfs4_acl\x00");
+        return 0;
+    }
+    fn get(fd: sys.fd_t, name: [:0]const u8, buf: []u8) usize {
+        const stored = find(fd);
+        if (std.mem.eql(u8, name, "system.nfs4_acl")) {
+            if (stored) |i| return copy(buf, vals[i][0..lens[i]]);
+            const st = fsx.fstat(fd) catch unreachable;
+            var tmp: [64]u8 = undefined;
+            return copy(buf, std.mem.print(&tmp, "derived {o}", .{st.perm()}) catch unreachable);
+        }
+        if (stored) |i| return copy(buf, vals[i][0..lens[i]]);
+        return fail(.NODATA);
+    }
+    fn set(fd: sys.fd_t, name: [:0]const u8, value: []const u8) usize {
+        if (!std.mem.eql(u8, name, "system.nfs4_acl")) return fail(.OPNOTSUPP);
+        writes += 1;
+        const i = find(fd) orelse blk: {
+            keys[count] = key(fd);
+            count += 1;
+            break :blk count - 1;
+        };
+        lens[i] = copy(&vals[i], value);
+        return 0;
+    }
+    fn remove(fd: sys.fd_t, name: [:0]const u8) usize {
+        _ = name;
+        if (find(fd) != null) return fail(.PERM);
+        return fail(.NODATA);
+    }
+};
+
+test "dirseal restores a GPFS directory without storing its mode-derived ACL" {
+    if (linux.geteuid() == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-dirseal-gpfs-{d}", .{ cwd, linux.getpid() });
+    const sub = try std.fmt.allocPrint(a, "{s}/locked", .{root});
+    var zb: [sys.path_max:0]u8 = undefined;
+    defer {
+        if (sys.z(&zb, sub)) |z| _ = linux.fchmodat(fsx.cwd, z.ptr, 0o755) else |_| {}
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    try atomic.makedirs(sub);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, sub)).ptr, 0o555)));
+
+    const old = atomic.ops.*;
+    defer atomic.ops.* = old;
+    GpfsVirtual.count = 0;
+    GpfsVirtual.writes = 0;
+    atomic.ops.flistxattr = GpfsVirtual.list;
+    atomic.ops.fgetxattr = GpfsVirtual.get;
+    atomic.ops.fsetxattr = GpfsVirtual.set;
+    atomic.ops.fremovexattr = GpfsVirtual.remove;
+
+    var why: []const u8 = "";
+    var hold = (try holdDirectory(a, sub, &why)).?;
+    const target = try std.fmt.allocPrint(a, "{s}/hello.txt", .{sub});
+    try writeHeld(a, hold.fd, target, "sealed\n", "test", .{}, &why);
+    hold.finish(sub, &why) catch |err| {
+        std.debug.print("finish: {s}\n", .{why});
+        return err;
+    };
+
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, sub, false)).perm());
+    try std.testing.expectEqual(@as(usize, 0), GpfsVirtual.writes);
 }
