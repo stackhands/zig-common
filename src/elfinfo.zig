@@ -19,15 +19,20 @@
 //! offset through the `PT_LOAD` segments, so a file whose section headers
 //! are stripped reads the same as one that has them.
 //!
-//! Section headers serve as the fallback, and one source never mixes with
-//! the other within a file. With `PT_DYNAMIC`, the dynamic route gives the
-//! symbols, the version definitions and needs, the version indexes and the
-//! copy relocations, and the sections are read for one thing only: the
-//! `.dynsym` size when neither hash table exists. Without `PT_DYNAMIC`, the
-//! sections give them: `.dynsym` and its string table, `SHT_GNU_verdef`,
+//! Section headers serve as the fallback, decided per item. The items are
+//! the symbol table, the version definitions, the version needs, the version
+//! indexes, and the relocations. For each, the dynamic tag gives it when the
+//! dynamic section has the tag: `DT_SYMTAB`, `DT_VERDEF`, `DT_VERNEED`,
+//! `DT_VERSYM`, `DT_RELA` or `DT_REL`. A present tag is never overridden by a
+//! section, and a present tag that is malformed is an error, not a reason to
+//! fall back. When the tag is absent, or the file has no `PT_DYNAMIC`, the
+//! matching section gives the item: `.dynsym`, `SHT_GNU_verdef`,
 //! `SHT_GNU_verneed`, `SHT_GNU_versym`, and the `SHT_RELA` and `SHT_REL`
-//! sections linked to `.dynsym`. The soname stays null without
-//! `PT_DYNAMIC`. `SHT_NOTE` sections serve a file with no program headers.
+//! sections linked to `.dynsym`. Tools that write a minimal dynamic section
+//! (needed libraries, string table, soname, run path) keep the rest in
+//! sections only. The `.dynsym` size also comes from its section header when
+//! neither hash table exists. The soname stays null without `PT_DYNAMIC`.
+//! `SHT_NOTE` sections serve a file with no program headers.
 //!
 //! ## What a tool that binds to a library needs
 //!
@@ -727,22 +732,24 @@ pub const Image = struct {
         };
     }
 
-    /// The version definitions. With `PT_DYNAMIC`, they are the `DT_VERDEF`
-    /// entries and nothing else. Without it, they are the `SHT_GNU_verdef`
-    /// section: `sh_info` gives the count and `sh_link` the string table.
-    /// The two sources are never mixed in one file. Empty when the chosen
-    /// source has none.
+    /// The version definitions. `DT_VERDEF` gives them when the dynamic
+    /// section has the tag, and a present tag is never overridden: a
+    /// malformed one is an error. When the tag is absent, or the file has no
+    /// `PT_DYNAMIC`, the `SHT_GNU_verdef` section gives them: `sh_info` is
+    /// the count and `sh_link` the string table. Tools that write a minimal
+    /// dynamic section keep the version tables in sections only. Empty when
+    /// neither source exists.
     pub fn versionDefs(self: Image) VersionDefIter {
         const dyn = self.dynamic() catch |e| return .{ .image = self, .failure = e };
-        if (dyn) |d| return d.versionDefs();
+        if (dyn) |d| if (d.verdef != null) return d.versionDefs();
         return self.sectionDefsChecked() catch |e| .{ .image = self, .failure = e };
     }
 
-    /// The version needs, from `DT_VERNEED` with `PT_DYNAMIC` and from the
-    /// `SHT_GNU_verneed` section without it, by the rule of `versionDefs`.
+    /// The version needs, per item by the rule of `versionDefs`: `DT_VERNEED`
+    /// when present, else the `SHT_GNU_verneed` section.
     pub fn versionNeeds(self: Image) VersionNeedIter {
         const dyn = self.dynamic() catch |e| return .{ .image = self, .failure = e };
-        if (dyn) |d| return d.versionNeeds();
+        if (dyn) |d| if (d.verneed != null) return d.versionNeeds();
         return self.sectionNeedsChecked() catch |e| .{ .image = self, .failure = e };
     }
 
@@ -769,23 +776,16 @@ pub const Image = struct {
             .defs = .{ .image = self },
             .needs = .{ .image = self },
         };
-        if (dyn) |d| {
-            if (d.versym) |va| {
-                if (self.rangeFrom(va)) |r| {
-                    t.versym = sliceOf(r, 0, @as(u64, count) * 2) catch null;
-                } else |_| {}
-            }
-            t.defs = d.versionDefs();
-            t.needs = d.versionNeeds();
-        } else {
-            t.defs = self.sectionDefsChecked() catch |e| .{ .image = self, .failure = e };
-            t.needs = self.sectionNeedsChecked() catch |e| .{ .image = self, .failure = e };
-            if (self.sectionOfKind(sht_gnu_versym) catch null) |vs| {
-                if (sliceOf(self.bytes, vs.offset, vs.size) catch null) |r| {
-                    t.versym = sliceOf(r, 0, @as(u64, count) * 2) catch null;
-                }
-            }
+        const dyn_versym: ?u64 = if (dyn) |d| d.versym else null;
+        if (dyn_versym) |va| {
+            const r = try self.rangeFrom(va);
+            t.versym = try sliceOf(r, 0, @as(u64, count) * 2);
+        } else if (try self.sectionOfKind(sht_gnu_versym)) |vs| {
+            const r = try sliceOf(self.bytes, vs.offset, vs.size);
+            t.versym = try sliceOf(r, 0, @as(u64, count) * 2);
         }
+        t.defs = self.versionDefs();
+        t.needs = self.versionNeeds();
         return t;
     }
 
@@ -825,46 +825,48 @@ pub const Image = struct {
     // ---- relocations --------------------------------------------------
 
     /// The copy relocations of an executable, each with the symbol it
-    /// copies. With `PT_DYNAMIC` they come from `DT_RELA` and `DT_REL` and
-    /// nothing else. Without it they come from the `SHT_RELA` and `SHT_REL`
-    /// sections whose `sh_link` is the `.dynsym` section, which is also the
-    /// symbol table. The two sources are never mixed in one file. A machine
-    /// whose copy relocation type is not in `copyRelocationType`, or a file
-    /// with neither source, yields none.
+    /// copies. The rule is per item. `DT_RELA` (with `DT_RELASZ`) gives the
+    /// `RELA` entries when the dynamic section has the tag, and `DT_REL`
+    /// gives the `REL` entries likewise; a present tag is never overridden,
+    /// and a malformed one is an error. When a tag is absent, or the file has
+    /// no `PT_DYNAMIC`, the `SHT_RELA` (respectively `SHT_REL`) sections
+    /// whose `sh_link` is the `.dynsym` section give those entries instead.
+    /// A machine whose copy relocation type is not in `copyRelocationType`,
+    /// or a file with neither source, yields none.
     pub fn copyRelocations(self: Image) Error!CopyRelocIter {
         const none: CopyRelocIter = .{ .image = self, .syms = undefined, .copy_type = 0, .stage = 3 };
         const copy_type = copyRelocationType(self.machine) orelse return none;
         const wide = self.class == .elf64;
         const rela_min: u64 = if (wide) 24 else 12;
         const rel_min: u64 = if (wide) 16 else 8;
-        if (try self.dynamic()) |d| {
-            const syms = try self.dynamicSymbols();
-            const rela = try d.relocTable(d.rela, d.relasz);
-            const rel = try d.relocTable(d.rel, d.relsz);
-            const rela_ent = if (d.relaent == 0) rela_min else d.relaent;
-            const rel_ent = if (d.relent == 0) rel_min else d.relent;
-            if (rela_ent < rela_min or rel_ent < rel_min) return error.Malformed;
-            const total = rela.len / rela_ent + rel.len / rel_ent;
-            if (total > max_relocations) return error.LimitExceeded;
-            return .{
-                .image = self,
-                .syms = syms,
-                .rela = rela,
-                .rel = rel,
-                .rela_ent = rela_ent,
-                .rel_ent = rel_ent,
-                .copy_type = copy_type,
-            };
+        const dyn = try self.dynamic();
+        var it: CopyRelocIter = .{ .image = self, .syms = try self.dynamicSymbols(), .copy_type = copy_type };
+        var total: u64 = 0;
+        if (dyn) |d| {
+            if (d.rela != null) {
+                it.rela = try d.relocTable(d.rela, d.relasz);
+                it.rela_ent = if (d.relaent == 0) rela_min else d.relaent;
+                if (it.rela_ent < rela_min) return error.Malformed;
+                total += it.rela.len / it.rela_ent;
+            }
+            if (d.rel != null) {
+                it.rel = try d.relocTable(d.rel, d.relsz);
+                it.rel_ent = if (d.relent == 0) rel_min else d.relent;
+                if (it.rel_ent < rel_min) return error.Malformed;
+                total += it.rel.len / it.rel_ent;
+            }
         }
-        const idx = (try self.dynsymIndex()) orelse return none;
-        return .{
-            .image = self,
-            .syms = try self.dynamicSymbols(),
-            .copy_type = copy_type,
-            .stage = 2,
-            .sections = true,
-            .dynsym_index = idx,
-        };
+        if (total > max_relocations) return error.LimitExceeded;
+        it.total = total;
+        it.sec_rela = if (dyn) |d| d.rela == null else true;
+        it.sec_rel = if (dyn) |d| d.rel == null else true;
+        if ((it.sec_rela or it.sec_rel)) {
+            if (try self.dynsymIndex()) |idx| {
+                it.sections = true;
+                it.dynsym_index = idx;
+            }
+        }
+        return it;
     }
 
     // ---- interface ----------------------------------------------------
@@ -1724,7 +1726,8 @@ pub const CopyReloc = struct {
 };
 
 /// Walks the copy relocations of `DT_RELA` and then `DT_REL`, or of the
-/// relocation sections linked to `.dynsym` when the file has no `PT_DYNAMIC`.
+/// relocation sections linked to `.dynsym` for an item whose dynamic tag is
+/// absent.
 pub const CopyRelocIter = struct {
     image: Image,
     syms: SymbolTable,
@@ -1739,6 +1742,8 @@ pub const CopyRelocIter = struct {
     /// 0: `DT_RELA`, 1: `DT_REL`, 2: relocation sections, 3: done.
     stage: u8 = 0,
     sections: bool = false,
+    sec_rela: bool = false,
+    sec_rel: bool = false,
     dynsym_index: u32 = 0,
     sec_index: usize = 0,
     total: u64 = 0,
@@ -1765,7 +1770,8 @@ pub const CopyRelocIter = struct {
                 while (self.sec_index < img.shnum) {
                     const s = try img.sectionHeader(self.sec_index);
                     self.sec_index += 1;
-                    if ((s.kind != sht_rela and s.kind != sht_rel) or s.link != self.dynsym_index) continue;
+                    if (s.link != self.dynsym_index) continue;
+                    if (!((s.kind == sht_rela and self.sec_rela) or (s.kind == sht_rel and self.sec_rel))) continue;
                     const wide = img.class == .elf64;
                     const min: u64 = if (s.kind == sht_rela) (if (wide) 24 else 12) else (if (wide) 16 else 8);
                     const ent = if (s.entsize == 0) min else s.entsize;
