@@ -73,9 +73,13 @@ Use this when a tool must know what a library or program binds to, or whether re
 3. For each name in =d.resized_objects=, look at the executables that link the library.
    =img.copyRelocations()= of such an executable lists the data symbols whose size it fixed at link time; a resized object that appears there breaks that executable.
 
-A file without a =PT_DYNAMIC= header (a relocatable-style file or one a tool wrote) reads through its section headers instead.
-=interface= and =copyRelocations= then take the version definitions from the =SHT_GNU_verdef= section, the version needs from =SHT_GNU_verneed=, the version indexes from =SHT_GNU_versym=, and the copy relocations from the =SHT_RELA= and =SHT_REL= sections linked to =.dynsym=; the soname is null.
-A file with =PT_DYNAMIC= uses the dynamic section alone: the sections are never mixed in.
+The reader chooses between the dynamic section and the section headers per item.
+The items are the symbol table, the version definitions, the version needs, the version indexes, and the relocations.
+When the dynamic section has the tag (=DT_SYMTAB=, =DT_VERDEF=, =DT_VERNEED=, =DT_VERSYM=, =DT_RELA=, =DT_REL=), the tag gives the item.
+A present tag is never overridden by a section, and a present tag that is malformed is an error, not a reason to fall back.
+When the tag is absent, or the file has no =PT_DYNAMIC= header, the matching section gives the item: =.dynsym=, =SHT_GNU_verdef=, =SHT_GNU_verneed=, =SHT_GNU_versym=, and the =SHT_RELA= and =SHT_REL= sections whose =sh_link= is =.dynsym=.
+Tools that write a minimal dynamic section (needed libraries, string table, soname, run path) keep the rest in sections only, and this rule reads those files.
+The soname is null without =PT_DYNAMIC=.
 
 =diff= sees names, object sizes and version definitions.
 It does not see function signatures, struct layouts, inline functions or behaviour.
