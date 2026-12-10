@@ -823,6 +823,12 @@ fn readOnce(a: Allocator, fd: sys.fd_t, path: []const u8, why: *[]const u8) Erro
         const rc = xattrGet(fd, name, &buf);
         const e = linux.errno(rc);
         if (e == .SUCCESS) {
+            // GPFS answers system.nfs4_acl for a directory with no stored
+            // ACL, as a view of the mode, and does not list it. Recorded
+            // and written back under another mode, that view would become
+            // a stored ACL that GPFS then refuses to remove. The mode
+            // carries it, so it is not part of the directory's lists.
+            if (isNfs4(name) and !listed[i]) continue;
             acls.present[i] = a.dupe(u8, buf[0..rc]) catch return error.OutOfMemory;
             continue;
         }
@@ -1077,5 +1083,64 @@ test "dirseal restores a GPFS directory without storing its mode-derived ACL" {
     };
 
     try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, sub, false)).perm());
+    try std.testing.expectEqual(@as(usize, 0), GpfsVirtual.writes);
+}
+
+test "a GPFS directory sealed while its sealed parent is held keeps no stored ACL" {
+    if (linux.geteuid() == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-dirseal-gpfs-nested-{d}", .{ cwd, linux.getpid() });
+    const parent_path = try std.fmt.allocPrint(a, "{s}/lib", .{root});
+    const child_path = try std.fmt.allocPrint(a, "{s}/lib/pkgconfig", .{root});
+    var zb: [sys.path_max:0]u8 = undefined;
+    defer {
+        if (sys.z(&zb, child_path)) |z| _ = linux.fchmodat(fsx.cwd, z.ptr, 0o755) else |_| {}
+        if (sys.z(&zb, parent_path)) |z| _ = linux.fchmodat(fsx.cwd, z.ptr, 0o755) else |_| {}
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    try atomic.makedirs(child_path);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, child_path)).ptr, 0o555)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, parent_path)).ptr, 0o555)));
+
+    const old = atomic.ops.*;
+    defer atomic.ops.* = old;
+    GpfsVirtual.count = 0;
+    GpfsVirtual.writes = 0;
+    atomic.ops.flistxattr = GpfsVirtual.list;
+    atomic.ops.fgetxattr = GpfsVirtual.get;
+    atomic.ops.fsetxattr = GpfsVirtual.set;
+    atomic.ops.fremovexattr = GpfsVirtual.remove;
+
+    var why: []const u8 = "";
+    const root_fd = try openDirLong(root, false);
+    defer sys.close(root_fd);
+    const parent_fd = try openDirLong(parent_path, false);
+    defer sys.close(parent_fd);
+    const child_fd = try openDirLong(child_path, false);
+    defer sys.close(child_fd);
+
+    // A deferred relocation holds lib writable while it seals pkgconfig:
+    // pkgconfig's journal is written into lib, and lib's own journal is
+    // put back on lib under lib's temporary writable mode.
+    var parent_ticket = (try armWith(a, parent_fd, root_fd, "lib", parent_path, .deferred, &why)).?;
+    var child_ticket = (armWith(a, child_fd, parent_fd, "pkgconfig", child_path, .deferred, &why) catch |err| {
+        std.debug.print("arm child: {s}\n", .{why});
+        return err;
+    }).?;
+    commit(a, child_fd, parent_fd, &child_ticket, child_path, &why) catch |err| {
+        std.debug.print("commit child: {s}\n", .{why});
+        return err;
+    };
+    commit(a, parent_fd, root_fd, &parent_ticket, parent_path, &why) catch |err| {
+        std.debug.print("commit parent: {s}\n", .{why});
+        return err;
+    };
+
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, parent_path, false)).perm());
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, child_path, false)).perm());
     try std.testing.expectEqual(@as(usize, 0), GpfsVirtual.writes);
 }
