@@ -386,8 +386,8 @@ fn build(gpa: Allocator, spec: Spec) ![]u8 {
     const interp_off = if (spec.interp) |s| place(&cur, s.len + 1, 1) else 0;
     const bid_off = place(&cur, bid.list.items.len, 8);
     const prop_off = place(&cur, prop.list.items.len, 8);
-    const str_off = place(&cur, str.list.items.len, 8);
     const sym_off = place(&cur, symtab.list.items.len, 8);
+    const str_off = place(&cur, str.list.items.len, 8);
     const versym_off = place(&cur, versym.list.items.len, 8);
     const verdef_off = place(&cur, verdef.list.items.len, 8);
     const verneed_off = place(&cur, verneed.list.items.len, 8);
@@ -523,8 +523,8 @@ fn build(gpa: Allocator, spec: Spec) ![]u8 {
     const blobs = [_]struct { off: usize, data: []const u8 }{
         .{ .off = bid_off, .data = bid.list.items },
         .{ .off = prop_off, .data = prop.list.items },
-        .{ .off = str_off, .data = str.list.items },
         .{ .off = sym_off, .data = symtab.list.items },
+        .{ .off = str_off, .data = str.list.items },
         .{ .off = versym_off, .data = versym.list.items },
         .{ .off = verdef_off, .data = verdef.list.items },
         .{ .off = verneed_off, .data = verneed.list.items },
@@ -949,7 +949,17 @@ test "GNU hash count with no defined symbols, one, and many buckets" {
         const b1 = try build(gpa, spec);
         defer gpa.free(b1);
         const d1 = (try (try elf.Image.parse(b1)).dynamic()).?;
-        try testing.expectEqual(@as(?u32, 3), try d1.gnuHashCount());
+        try expectNull(try d1.gnuHashCount());
+        const t1 = try (try elf.Image.parse(b1)).dynamicSymbols();
+        try testing.expectEqual(@as(u32, 3), t1.count);
+        try testing.expectEqual(elf.CountSource.symtab_gap, t1.source);
+        spec.sections = true;
+        const b1s = try build(gpa, spec);
+        defer gpa.free(b1s);
+        const t1s = try (try elf.Image.parse(b1s)).dynamicSymbols();
+        try testing.expectEqual(@as(u32, 3), t1s.count);
+        try testing.expectEqual(elf.CountSource.section, t1s.source);
+        spec.sections = false;
         spec.symbols = &one;
         const b2 = try build(gpa, spec);
         defer gpa.free(b2);

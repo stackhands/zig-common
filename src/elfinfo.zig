@@ -433,10 +433,12 @@ pub const Image = struct {
         return null;
     }
 
-    /// The program interpreter of `PT_INTERP`, or null without one.
+    /// The program interpreter of `PT_INTERP`, or null without one or with
+    /// one of size 0 (the header a split debug file keeps).
     pub fn interpreter(self: Image) Error!?[]const u8 {
         const ph = (try self.findProgramHeader(pt.interp)) orelse return null;
-        if (ph.filesz == 0 or ph.filesz > max_string_len + 1) return error.Malformed;
+        if (ph.filesz == 0) return null;
+        if (ph.filesz > max_string_len + 1) return error.Malformed;
         const raw = try sliceOf(self.bytes, ph.offset, ph.filesz);
         const end = std.mem.findScalar(u8, raw, 0) orelse return error.Malformed;
         return raw[0..end];
@@ -592,6 +594,7 @@ pub const Image = struct {
         if (i > max_dynamic_entries) return error.LimitExceeded;
         d.count = i;
         if (strtab_va) |va| {
+            d.strtab_addr = va;
             if (strsz) |sz| d.strtab = self.sliceVaddr(va, sz);
         }
         return d;
@@ -628,6 +631,15 @@ pub const Image = struct {
                     source = .gnu_hash;
                 } else if (try self.dynsymSection()) |sec| {
                     return self.tableFromSection(sec, d);
+                } else if (d.gnu_hash != null) {
+                    // An empty GNU hash table and no section headers: the
+                    // linker places .dynstr right after .dynsym.
+                    const strtab_va = d.strtab_addr orelse return error.Malformed;
+                    if (strtab_va <= va) return error.Malformed;
+                    const n = (strtab_va - va) / ent;
+                    if (n > max_symbols) return error.LimitExceeded;
+                    count = @intCast(n);
+                    source = .symtab_gap;
                 } else return error.Malformed;
                 const bytes = try self.sliceVaddr(va, @as(u64, count) * ent);
                 return self.finishTable(d, bytes, count, d.strtab, source);
@@ -867,6 +879,8 @@ pub const Dynamic = struct {
     /// The string table at `DT_STRTAB` of length `DT_STRSZ`, or the error
     /// that reading it gave. A file without either tag has `Malformed`.
     strtab: Error![]const u8,
+    /// `DT_STRTAB`, the virtual address of the string table.
+    strtab_addr: ?u64 = null,
     soname_off: ?u64 = null,
     rpath_off: ?u64 = null,
     runpath_off: ?u64 = null,
@@ -954,7 +968,10 @@ pub const Dynamic = struct {
 
     /// The number of dynamic symbols from `DT_GNU_HASH`: one more than the
     /// highest symbol index reachable from a bucket, found by walking the
-    /// chain of the last bucket to its end marker. Null without that table.
+    /// chain of the last bucket to its end marker. Null without that table,
+    /// and null when no bucket holds a symbol (an executable that exports
+    /// nothing): the table then says nothing about the undefined symbols
+    /// below `symoffset`, whose number the linker does not record there.
     pub fn gnuHashCount(self: Dynamic) Error!?u32 {
         const va = self.gnu_hash orelse return null;
         const img = self.image;
@@ -971,7 +988,7 @@ pub const Dynamic = struct {
             const v = try img.read(r, buckets_off + b * 4, u32);
             if (v > highest) highest = v;
         }
-        if (highest == 0) return symoffset;
+        if (highest == 0) return null;
         if (highest < symoffset) return error.Malformed;
         var idx: u64 = highest;
         while (true) {
@@ -1114,8 +1131,11 @@ pub fn expandOrigin(text: []const u8, origin_dir: []const u8, out: []u8) error{N
     return out[0..n];
 }
 
-/// What gave the length of a symbol table.
-pub const CountSource = enum { sysv_hash, gnu_hash, section, none };
+/// What gave the length of a symbol table: `DT_HASH`, a non-empty
+/// `DT_GNU_HASH`, the `.dynsym` section header, the distance from
+/// `DT_SYMTAB` to `DT_STRTAB` (only for an empty `DT_GNU_HASH` and no section
+/// headers), or nothing because the file has no symbol table.
+pub const CountSource = enum { sysv_hash, gnu_hash, section, symtab_gap, none };
 
 /// `st_info & 0xf`.
 pub const SymbolKind = enum(u8) {
