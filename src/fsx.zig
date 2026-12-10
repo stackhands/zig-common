@@ -229,6 +229,119 @@ pub fn selfExe(out: *[sys.path_max]u8) ?[]const u8 {
     return out[0..n];
 }
 
+/// True when `path` relative to `dir` exists and is a directory (`follow`
+/// controls whether a trailing symlink is followed).
+pub fn isDir(dir: fd_t, path: []const u8, follow: bool) bool {
+    const st = statAt(dir, path, follow) catch return false;
+    return st.isDir();
+}
+
+/// True when `path` relative to `dir` exists and is a regular file (`follow`
+/// controls whether a trailing symlink is followed).
+pub fn isFile(dir: fd_t, path: []const u8, follow: bool) bool {
+    const st = statAt(dir, path, follow) catch return false;
+    return st.isReg();
+}
+
+/// Linux filesystem statistics (uniform 64-bit fields across 32-bit and 64-bit
+/// Linux kernels).
+pub const StatFs = extern struct {
+    fs_type: i64,
+    block_size: i64,
+    blocks: u64,
+    blocks_free: u64,
+    blocks_available: u64,
+    files: u64,
+    files_free: u64,
+    fsid: [2]i32,
+    name_max: i64,
+    fragment_size: i64,
+    flags: i64,
+    spare: [4]i64,
+};
+
+const StatFs64_32 = extern struct {
+    fs_type: u32,
+    block_size: u32,
+    blocks: u64 align(4),
+    blocks_free: u64 align(4),
+    blocks_available: u64 align(4),
+    files: u64 align(4),
+    files_free: u64 align(4),
+    fsid: [2]i32,
+    name_max: u32,
+    fragment_size: u32,
+    flags: u32,
+    spare: [4]u32,
+
+    fn widen(self: StatFs64_32) StatFs {
+        return .{
+            .fs_type = self.fs_type,
+            .block_size = self.block_size,
+            .blocks = self.blocks,
+            .blocks_free = self.blocks_free,
+            .blocks_available = self.blocks_available,
+            .files = self.files,
+            .files_free = self.files_free,
+            .fsid = self.fsid,
+            .name_max = self.name_max,
+            .fragment_size = self.fragment_size,
+            .flags = self.flags,
+            .spare = .{ self.spare[0], self.spare[1], self.spare[2], self.spare[3] },
+        };
+    }
+};
+
+/// Query filesystem statistics for `path` via `statfs(2)` / `statfs64(2)`.
+pub fn statfs(path: []const u8) Error!StatFs {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const zp = try sys.z(&zb, path);
+    if (@sizeOf(usize) == 8) {
+        var out: StatFs = undefined;
+        _ = try sys.call(linux.syscall2, .{ linux.SYS.statfs, @intFromPtr(zp.ptr), @intFromPtr(&out) });
+        return out;
+    } else {
+        var raw: StatFs64_32 = undefined;
+        _ = try sys.call(linux.syscall3, .{ linux.SYS.statfs64, @intFromPtr(zp.ptr), @sizeOf(StatFs64_32), @intFromPtr(&raw) });
+        return raw.widen();
+    }
+}
+
+/// Query filesystem statistics for open descriptor `fd` via `fstatfs(2)` / `fstatfs64(2)`.
+pub fn fstatfs(fd: fd_t) Error!StatFs {
+    const fd_arg: usize = @bitCast(@as(isize, fd));
+    if (@sizeOf(usize) == 8) {
+        var out: StatFs = undefined;
+        _ = try sys.call(linux.syscall2, .{ linux.SYS.fstatfs, fd_arg, @intFromPtr(&out) });
+        return out;
+    } else {
+        var raw: StatFs64_32 = undefined;
+        _ = try sys.call(linux.syscall3, .{ linux.SYS.fstatfs64, fd_arg, @sizeOf(StatFs64_32), @intFromPtr(&raw) });
+        return raw.widen();
+    }
+}
+
+/// Lowercase hexadecimal SHA-256 digest of `bytes`.
+pub fn sha256Hex(bytes: []const u8) [64]u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+/// Streaming lowercase hexadecimal SHA-256 digest of all remaining bytes on `fd`.
+pub fn sha256Fd(fd: fd_t) Error![64]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const n = try sys.read(fd, &buf);
+        if (n == 0) break;
+        hasher.update(buf[0..n]);
+    }
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
 /// realpath(1) with -e: every component must exist; symbolic links are
 /// followed.
 pub fn realpath(dir: fd_t, path: []const u8, out: *[sys.path_max]u8) Error![]const u8 {
@@ -3377,4 +3490,32 @@ test "a directory record one byte short of its name offset is an error" {
     try std.testing.expect(reclen < n);
     putHeader(&buf, 0, 5, @intCast(reclen), linux.DT.REG);
     try std.testing.expectError(error.Unexpected, direntAt(&buf, 0, n));
+}
+
+test "isDir, isFile, statfs, fstatfs and sha256 helpers work on live paths" {
+    try std.testing.expect(isDir(cwd, ".", true));
+    try std.testing.expect(!isFile(cwd, ".", true));
+    const sf = try statfs(".");
+    try std.testing.expect(sf.block_size > 0);
+    const dir_fd = try openDir(cwd, ".", true);
+    defer sys.close(dir_fd);
+    const fsf = try fstatfs(dir_fd);
+    try std.testing.expectEqual(sf.fs_type, fsf.fs_type);
+    try std.testing.expectEqualStrings(
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        &sha256Hex(""),
+    );
+    try std.testing.expectEqualStrings(
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        &sha256Hex("hello"),
+    );
+    var pipe_fds: [2]fd_t = undefined;
+    _ = try sys.call(linux.pipe2, .{ &pipe_fds, linux.O{ .CLOEXEC = true } });
+    defer sys.close(pipe_fds[0]);
+    try sys.writeAll(pipe_fds[1], "hello");
+    sys.close(pipe_fds[1]);
+    try std.testing.expectEqualStrings(
+        "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        &try sha256Fd(pipe_fds[0]),
+    );
 }

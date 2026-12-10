@@ -2,6 +2,7 @@
 
 | zig-common | Zig | tools built on it |
 |---|---|---|
+| 0.17.0 | 0.17.1 | eb-local, eb-staged-rebuild, eb-keep-logs and eessi-arch-guard on their next releases (`mountinfo` and `time` shared modules, `fsx.ensureDir`, `relocate` and `dirseal` hardening, `elf` / `syslog` / `state` / `json` bounds checks, `docs/tools/test_export.py`); eb-keep-logs builds against it in CI |
 | 0.16.0 | 0.17.1 | eb-local, eb-keep-logs and eessi-arch-guard on their next releases (`atomicWriteAtWhy` reports a failed `atomicWriteAt` step with the OSError text Python prints; `fsx.DirIter` returns `error.Unexpected` for a malformed directory record); eb-keep-logs builds against it in CI |
 | 0.15.0 | 0.17.1 | eb-local, eb-keep-logs and eessi-arch-guard on their next releases (`fsx.Stat.atime`, `fsx.Stat.mtime` and `fsx.Stat.ctime` are `fsx.Timestamp`, `i64` seconds and nanoseconds; `anchor` opens a directory tree from one root descriptor); eb-keep-logs builds against it in CI |
 | 0.14.1 | 0.17.1 | eb-local, eb-keep-logs and eessi-arch-guard on their next releases (`fsx.absPath` joins a relative path onto `/` with one slash; `json.toPy` keeps a duplicate key at its first index; `state.writePrivate` keeps a name near 255 bytes; directory rewind compiles on 32-bit Linux); eb-keep-logs builds against it in CI |
