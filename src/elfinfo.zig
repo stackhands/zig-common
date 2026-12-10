@@ -184,14 +184,25 @@ pub const em = struct {
     pub const riscv: u16 = 243;
 };
 
-const sht_dynsym: u32 = 11;
-const sht_strtab: u32 = 3;
-const sht_note: u32 = 7;
-const sht_rela: u32 = 4;
-const sht_rel: u32 = 9;
-const sht_gnu_verdef: u32 = 0x6ffffffd;
-const sht_gnu_verneed: u32 = 0x6ffffffe;
-const sht_gnu_versym: u32 = 0x6fffffff;
+/// `sh_type` values.
+pub const sht = struct {
+    pub const strtab: u32 = 3;
+    pub const rela: u32 = 4;
+    pub const note: u32 = 7;
+    pub const rel: u32 = 9;
+    pub const dynsym: u32 = 11;
+    pub const gnu_verdef: u32 = 0x6ffffffd;
+    pub const gnu_verneed: u32 = 0x6ffffffe;
+    pub const gnu_versym: u32 = 0x6fffffff;
+};
+const sht_dynsym = sht.dynsym;
+const sht_strtab = sht.strtab;
+const sht_note = sht.note;
+const sht_rela = sht.rela;
+const sht_rel = sht.rel;
+const sht_gnu_verdef = sht.gnu_verdef;
+const sht_gnu_verneed = sht.gnu_verneed;
+const sht_gnu_versym = sht.gnu_versym;
 const nt_gnu_build_id: u32 = 3;
 const nt_gnu_property_type_0: u32 = 5;
 const ver_flg_base: u16 = 1;

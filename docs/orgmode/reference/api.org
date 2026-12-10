@@ -285,6 +285,8 @@ Error set: [[zig:zig_common.elfinfo.Error]]; =mapFile= returns [[zig:zig_common.
 | [[zig:zig_common.elfinfo.Image.neededLibraries]]   | [[zig:zig_common.elfinfo.Error]]                       |
 | [[zig:zig_common.elfinfo.Image.dynamicSymbols]]    | [[zig:zig_common.elfinfo.Error]]                       |
 | [[zig:zig_common.elfinfo.Image.notes]]             | none                                                   |
+| [[zig:zig_common.elfinfo.Image.versionDefs]] | none |
+| [[zig:zig_common.elfinfo.Image.versionNeeds]] | none |
 | [[zig:zig_common.elfinfo.Image.buildId]]           | [[zig:zig_common.elfinfo.Error]]                       |
 | [[zig:zig_common.elfinfo.Image.gnuProperties]]     | [[zig:zig_common.elfinfo.Error]]                       |
 | [[zig:zig_common.elfinfo.Image.copyRelocations]]   | [[zig:zig_common.elfinfo.Error]]                       |
