@@ -1144,4 +1144,3 @@ test "a GPFS directory sealed while its sealed parent is held keeps no stored AC
     try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, child_path, false)).perm());
     try std.testing.expectEqual(@as(usize, 0), GpfsVirtual.writes);
 }
-
