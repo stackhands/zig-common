@@ -187,7 +187,12 @@ test "fstat and statAt keep atime, mtime and ctime" {
         .{ .sec = mtime_2040, .nsec = nsec_exact },
     };
     const name: [*:0]const u8 = "dated";
-    try utimensAt(scratch.fd, name, &times);
+    // GPFS refuses a time before 1970 with EINVAL. The conversion above
+    // already ran; there is nothing on disk to compare.
+    utimensAt(scratch.fd, name, &times) catch |err| switch (err) {
+        error.InvalidArgument => return error.SkipZigTest,
+        else => |e| return e,
+    };
     const by_fd = try fstat(fd);
     const by_path = try statAt(scratch.fd, "dated", false);
     try std.testing.expectEqual(times[0].sec, by_fd.atime.sec);
