@@ -507,6 +507,7 @@ pub const Image = struct {
         if (self.shentsize < self.sectionHeaderSize()) return error.Malformed;
         const step = std.math.mul(u64, i, self.shentsize) catch return error.Malformed;
         const at = std.math.add(u64, self.shoff, step) catch return error.Truncated;
+        if (at > self.bytes.len) return error.Truncated;
         const b = self.bytes;
         return switch (self.class) {
             .elf64 => .{
@@ -556,7 +557,7 @@ pub const Image = struct {
         var strsz: ?u64 = null;
         var i: usize = 0;
         while (i < total) : (i += 1) {
-            if (i >= max_dynamic_entries) return error.LimitExceeded;
+            if (i > max_dynamic_entries) return error.LimitExceeded;
             const tag = try self.word(table, i * ws * 2);
             const val = try self.word(table, i * ws * 2 + ws);
             switch (tag) {
@@ -587,6 +588,7 @@ pub const Image = struct {
                 else => {},
             }
         }
+        if (i > max_dynamic_entries) return error.LimitExceeded;
         d.count = i;
         if (strtab_va) |va| {
             if (strsz) |sz| d.strtab = self.sliceVaddr(va, sz);
@@ -1308,6 +1310,7 @@ pub const VersionDefIter = struct {
         const img = self.image;
         const r = self.range;
         const at = self.pos;
+        if (at > r.len) return error.Truncated;
         const flags = try img.read(r, at + 2, u16);
         const ndx = try img.read(r, at + 4, u16);
         const cnt = try img.read(r, at + 6, u16);
@@ -1377,6 +1380,7 @@ pub const VersionNeededIter = struct {
         const img = self.image;
         const r = self.range;
         const at = self.pos;
+        if (at > r.len) return error.Truncated;
         const hash = try img.read(r, at, u32);
         const flags = try img.read(r, at + 4, u16);
         const other = try img.read(r, at + 6, u16);
@@ -1408,6 +1412,7 @@ pub const VersionNeedIter = struct {
         const img = self.image;
         const r = self.range;
         const at = self.pos;
+        if (at > r.len) return error.Truncated;
         const cnt = try img.read(r, at + 2, u16);
         const file_off = try img.read(r, at + 4, u32);
         const aux = try img.read(r, at + 8, u32);
@@ -1611,7 +1616,7 @@ pub const CopyRelocIter = struct {
         while (true) {
             const table = if (self.in_rel) self.rel else self.rela;
             const ent = if (self.in_rel) self.rel_ent else self.rela_ent;
-            if (self.pos + ent > table.len) {
+            if (ent > table.len or table.len - self.pos < ent) {
                 if (self.in_rel) return null;
                 self.in_rel = true;
                 self.pos = 0;
