@@ -16,6 +16,12 @@ pub const Error = error{ Refused, OutOfMemory };
 
 const default_acl = "system.posix_acl_default";
 
+/// When a seal's journal and directory are flushed. `each` flushes them
+/// as the seal is armed and committed, so a crash leaves a journal that
+/// restores the directory. `deferred` skips those flushes for a private
+/// tree that its caller flushes once before anyone else can see it.
+pub const Flush = enum { each, deferred };
+
 /// The mode and access lists recorded before a directory was made
 /// owner-writable. `name` is the journal's basename in the parent.
 pub const Ticket = struct {
@@ -24,6 +30,7 @@ pub const Ticket = struct {
     name: []const u8,
     a: Allocator,
     live: bool = true,
+    flush: Flush = .each,
 
     /// Free the lists and the journal name. The journal file stays.
     pub fn deinit(self: *Ticket) void {
@@ -66,6 +73,12 @@ pub fn openDirLong(path: []const u8, follow_last: bool) sys.Error!sys.fd_t {
 /// directory that holds it. Both stay open. Null when `fd` is already
 /// owner-writable and no journal names it.
 pub fn arm(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path: []const u8, why: *[]const u8) Error!?Ticket {
+    return armWith(a, fd, parent, name, path, .each, why);
+}
+
+/// `arm`, flushing the journal and the directories as `flush` says. The
+/// ticket carries `flush` to `commit`.
+pub fn armWith(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path: []const u8, flush: Flush, why: *[]const u8) Error!?Ticket {
     if (escapes(name)) {
         why.* = "a seal name escapes its directory";
         return error.Refused;
@@ -75,7 +88,9 @@ pub fn arm(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path:
         why.* = "a sealed directory is not a directory";
         return error.Refused;
     }
-    if (try load(a, parent, name, path, why)) |got| {
+    if (try load(a, parent, name, path, why)) |loaded| {
+        var got = loaded;
+        got.flush = flush;
         if (info.perm() & 0o200 == 0) {
             const parent_path = std.fs.path.dirname(path) orelse "/";
             _ = restoreOwnJournal(a, parent, parent_path, why) catch |err| {
@@ -83,7 +98,7 @@ pub fn arm(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path:
                 drop.deinit();
                 return err;
             };
-            fsyncAt(parent, parent_path, why) catch |err| {
+            flushAt(flush, parent, parent_path, why) catch |err| {
                 var drop = got;
                 drop.deinit();
                 return err;
@@ -112,7 +127,7 @@ pub fn arm(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path:
         a.free(journal);
         return err;
     };
-    writeJournal(a, parent, journal, body, held == null, path, why) catch |err| {
+    writeJournal(a, parent, journal, body, held == null, flush, path, why) catch |err| {
         acls.deinit(a);
         a.free(journal);
         if (held) |*h| h.release(why) catch {};
@@ -130,7 +145,7 @@ pub fn arm(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path:
         a.free(journal);
         return err;
     };
-    return .{ .mode = info.perm(), .acls = acls, .name = journal, .a = a };
+    return .{ .mode = info.perm(), .acls = acls, .name = journal, .a = a, .flush = flush };
 }
 
 /// Write `acls` onto `fd` without changing its mode.
@@ -169,9 +184,9 @@ pub fn restore(a: Allocator, fd: sys.fd_t, ticket: *Ticket, path: []const u8, wh
 pub fn commit(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, ticket: *Ticket, path: []const u8, why: *[]const u8) Error!void {
     defer ticket.deinit();
     try restore(a, fd, ticket, path, why);
-    try fsyncAt(fd, path, why);
+    try flushAt(ticket.flush, fd, path, why);
     const parent_path = std.fs.path.dirname(path) orelse "/";
-    try dropJournal(a, parent, parent_path, ticket.name, why);
+    try dropJournal(a, parent, parent_path, ticket.name, ticket.flush, why);
 }
 
 /// Open `path` without following its final component. Null when the
@@ -303,7 +318,7 @@ pub fn restoreNamed(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const 
 pub fn dropNamed(a: Allocator, parent: sys.fd_t, name: []const u8, parent_path: []const u8, why: *[]const u8) Error!void {
     const journal = try sealFileName(a, name);
     defer a.free(journal);
-    try dropJournal(a, parent, parent_path, journal, why);
+    try dropJournal(a, parent, parent_path, journal, .each, why);
 }
 
 /// Flush `fd`. When a journal names `path`, restore that journal first.
@@ -559,7 +574,7 @@ fn parseSeal(a: Allocator, text: []const u8, why: *[]const u8) Error!struct { mo
     return .{ .mode = mode, .acls = acls };
 }
 
-fn writeJournal(a: Allocator, dir: sys.fd_t, name: []const u8, body: []const u8, sync_dir: bool, path: []const u8, why: *[]const u8) Error!void {
+fn writeJournal(a: Allocator, dir: sys.fd_t, name: []const u8, body: []const u8, sync_dir: bool, flush: Flush, path: []const u8, why: *[]const u8) Error!void {
     const tmp = std.fmt.allocPrint(a, ".{s}.{d}.{d}.tmp", .{ name, linux.getpid(), nextStamp() }) catch return error.OutOfMemory;
     defer a.free(tmp);
     const fd = sys.openat(dir, tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600) catch |err| return osFail(a, err, path, why);
@@ -568,14 +583,14 @@ fn writeJournal(a: Allocator, dir: sys.fd_t, name: []const u8, body: []const u8,
     errdefer unlinkAt(dir, tmp);
     if (linux.errno(linux.fchmod(fd, 0o600)) != .SUCCESS) return osErrno(a, sys.last_errno, path, why);
     sys.writeAll(fd, body) catch |err| return osFail(a, err, path, why);
-    try fsyncAt(fd, path, why);
+    try flushAt(flush, fd, path, why);
     open = false;
     closeOnce(fd) catch |err| return osFail(a, err, path, why);
     sys.renameat(dir, tmp, dir, name) catch |err| return osFail(a, err, path, why);
     if (sync_dir) {
         const parent_path = std.fs.path.dirname(path) orelse "/";
         _ = try restoreOwnJournal(a, dir, parent_path, why);
-        try fsyncAt(dir, parent_path, why);
+        try flushAt(flush, dir, parent_path, why);
     }
 }
 
@@ -650,33 +665,33 @@ fn fitPosixClassBits(bytes: []u8, mode: u32) void {
     }
 }
 
-fn dropJournal(a: Allocator, parent: sys.fd_t, parent_path: []const u8, journal: []const u8, why: *[]const u8) Error!void {
+fn dropJournal(a: Allocator, parent: sys.fd_t, parent_path: []const u8, journal: []const u8, flush: Flush, why: *[]const u8) Error!void {
     sys.unlinkat(parent, journal, 0) catch |err| switch (err) {
         error.NotFound => {
-            if (try restoreOwnJournal(a, parent, parent_path, why)) try fsyncAt(parent, parent_path, why);
+            if (try restoreOwnJournal(a, parent, parent_path, why)) try flushAt(flush, parent, parent_path, why);
             return;
         },
-        error.AccessDenied => return dropLocked(a, parent, parent_path, journal, why),
+        error.AccessDenied => return dropLocked(a, parent, parent_path, journal, flush, why),
         else => |e| return osFail(a, e, parent_path, why),
     };
     _ = try restoreOwnJournal(a, parent, parent_path, why);
-    try fsyncAt(parent, parent_path, why);
+    try flushAt(flush, parent, parent_path, why);
 }
 
-fn dropLocked(a: Allocator, parent: sys.fd_t, parent_path: []const u8, journal: []const u8, why: *[]const u8) Error!void {
+fn dropLocked(a: Allocator, parent: sys.fd_t, parent_path: []const u8, journal: []const u8, flush: Flush, why: *[]const u8) Error!void {
     const up = parentOf(parent_path) orelse {
         why.* = "a sealed directory has no parent";
         return error.Refused;
     };
     const gfd = openNoFollow(up.dir) catch |err| return osFail(a, err, up.dir, why);
     defer sys.close(gfd);
-    var ticket = (try arm(a, parent, gfd, up.name, parent_path, why)) orelse {
+    var ticket = (try armWith(a, parent, gfd, up.name, parent_path, flush, why)) orelse {
         sys.unlinkat(parent, journal, 0) catch |err| switch (err) {
             error.NotFound => return,
             else => |e| return osFail(a, e, parent_path, why),
         };
         _ = try restoreOwnJournal(a, parent, parent_path, why);
-        return fsyncAt(parent, parent_path, why);
+        return flushAt(flush, parent, parent_path, why);
     };
     sys.unlinkat(parent, journal, 0) catch |err| switch (err) {
         error.NotFound => {},
@@ -857,6 +872,11 @@ fn chmodAt(fd: sys.fd_t, mode: u32, path: []const u8, why: *[]const u8) Error!vo
         if (failed != .SUCCESS) return osErrno(std.heap.page_allocator, failed, path, why);
         return;
     }
+}
+
+fn flushAt(flush: Flush, fd: sys.fd_t, path: []const u8, why: *[]const u8) Error!void {
+    if (flush == .deferred) return;
+    return fsyncAt(fd, path, why);
 }
 
 fn fsyncAt(fd: sys.fd_t, path: []const u8, why: *[]const u8) Error!void {

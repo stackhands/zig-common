@@ -423,6 +423,11 @@ pub fn fsync(fd: fd_t) Error!void {
     _ = try call(linux.fsync, .{fd});
 }
 
+/// syncfs(2): flush every file and directory of the filesystem holding `fd`.
+pub fn syncfs(fd: fd_t) Error!void {
+    _ = try call(linux.syncfs, .{fd});
+}
+
 /// unlinkat(2) of `path` relative to `dir`. `flags` is 0 for a file and
 /// `AT.REMOVEDIR` for an empty directory.
 pub fn unlinkat(dir: fd_t, path: []const u8, flags: u32) Error!void {

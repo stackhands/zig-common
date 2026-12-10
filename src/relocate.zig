@@ -53,6 +53,13 @@ pub const Options = struct {
     allow_equal_len_slash_pad: bool = true,
     /// Basenames skipped during tree walks (for example `.eb-staged-rebuild-complete`).
     skip_names: []const []const u8 = &.{},
+    /// `each` flushes every rewritten file and the directories around it as
+    /// it is published. `deferred` is for a private tree no one else reads
+    /// until the caller moves it into place: the per-file flushes are
+    /// skipped and the whole filesystem is flushed once (syncfs) before
+    /// relocation returns. On GPFS a flush costs about a second, and the
+    /// per-file flushes dominated a relocation of a few thousand files.
+    flush: dirseal.Flush = .each,
     /// Optional test fault hook fired before unlinking `.ebsr-ready` in multi-link commits.
     fail_ready_unlink: ?*const fn () bool = null,
 };
@@ -316,8 +323,12 @@ const Window = struct {
     parent: sys.fd_t = -1,
     ticket: ?dirseal.Ticket = null,
     a: Allocator,
+    /// Owned by a `Windows` cache: `finish` and `abandon` leave it open,
+    /// and the cache commits it once at the end of the relocation.
+    shared: bool = false,
 
     fn abandon(self: *Window) void {
+        if (self.shared) return;
         if (self.ticket) |*t| t.deinit();
         self.ticket = null;
         if (self.fd >= 0) sys.close(self.fd);
@@ -327,6 +338,7 @@ const Window = struct {
     }
 
     fn finish(self: *Window, directory: []const u8, why: *[]const u8) Error!void {
+        if (self.shared) return;
         if (self.ticket) |*t| {
             dirseal.commit(self.a, self.fd, self.parent, t, directory, why) catch |err| {
                 self.abandon();
@@ -335,6 +347,62 @@ const Window = struct {
             self.ticket = null;
         }
         self.abandon();
+    }
+};
+
+/// The directories a deferred relocation has made writable, each opened
+/// and sealed once and committed once when the relocation ends. A
+/// directory of a few hundred rewritten files is then sealed once rather
+/// than once per file.
+const Windows = struct {
+    a: Allocator,
+    held: std.StringArrayHashMapUnmanaged(Window) = .empty,
+
+    fn get(self: *Windows, directory: []const u8) ?Window {
+        var w = self.held.get(directory) orelse return null;
+        w.shared = true;
+        return w;
+    }
+
+    fn put(self: *Windows, directory: []const u8, window: Window) Error!Window {
+        const key = try self.a.dupe(u8, directory);
+        try self.held.put(self.a, key, window);
+        var w = window;
+        w.shared = true;
+        return w;
+    }
+
+    /// Commit every held window, deepest directory first, so a child's
+    /// journal is dropped while its parent is still writable. The first
+    /// failure is reported after the rest have been tried.
+    fn finishAll(self: *Windows, why: *[]const u8) Error!void {
+        const keys = self.held.keys();
+        const order = try self.a.alloc(usize, keys.len);
+        for (order, 0..) |*o, i| o.* = i;
+        std.mem.sort(usize, order, keys, deeperFirst);
+        var first: ?Error = null;
+        var first_why: []const u8 = "";
+        for (order) |i| {
+            var w = &self.held.values()[i];
+            w.shared = false;
+            var one: []const u8 = "";
+            w.finish(keys[i], &one) catch |err| if (first == null) {
+                first = err;
+                first_why = one;
+            };
+        }
+        self.held.clearRetainingCapacity();
+        if (first) |err| {
+            why.* = first_why;
+            return err;
+        }
+    }
+
+    fn deeperFirst(keys: [][]const u8, l: usize, r: usize) bool {
+        const dl = std.mem.count(u8, keys[l], "/");
+        const dr = std.mem.count(u8, keys[r], "/");
+        if (dl != dr) return dl > dr;
+        return std.mem.order(u8, keys[l], keys[r]) == .lt;
     }
 };
 
@@ -347,13 +415,21 @@ fn openParent(directory: []const u8) !struct { fd: sys.fd_t, name: []const u8 } 
     return .{ .fd = try dirseal.openDirLong(parent, false), .name = name };
 }
 
-fn openWritable(a: Allocator, anchor: Anchor, directory: []const u8, why: *[]const u8) Error!Window {
+fn openWritable(a: Allocator, anchor: Anchor, directory: []const u8, flush: dirseal.Flush, why: *[]const u8) Error!Window {
+    if (anchor.windows) |cache| {
+        if (cache.get(directory)) |w| return w;
+        return cache.put(directory, try openWindow(a, anchor, directory, flush, why));
+    }
+    return openWindow(a, anchor, directory, flush, why);
+}
+
+fn openWindow(a: Allocator, anchor: Anchor, directory: []const u8, flush: dirseal.Flush, why: *[]const u8) Error!Window {
     const fd = openAnchored(anchor, directory, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return failOs(a, why, err, directory);
     const parent = openParent(directory) catch |err| {
         sys.close(fd);
         return failOs(a, why, err, directory);
     };
-    const ticket = dirseal.arm(a, fd, parent.fd, parent.name, directory, why) catch |err| {
+    const ticket = dirseal.armWith(a, fd, parent.fd, parent.name, directory, flush, why) catch |err| {
         sys.close(fd);
         sys.close(parent.fd);
         return err;
@@ -512,7 +588,7 @@ fn commitNames(a: Allocator, anchor: Anchor, names: []const []const u8, ready: [
     if (names.len == 1) {
         const parent = std.fs.path.dirname(names[0]) orelse "/";
         renameAnchored(anchor, ready, names[0]) catch |err| return failOs(a, why, err, names[0]);
-        if (!heldDirectory(defer_dir, parent)) fsyncAnchored(anchor, parent) catch |err| return failOs(a, why, err, parent);
+        if (opts.flush == .each and !heldDirectory(defer_dir, parent)) fsyncAnchored(anchor, parent) catch |err| return failOs(a, why, err, parent);
         return;
     }
     for (names) |name| {
@@ -523,14 +599,14 @@ fn commitNames(a: Allocator, anchor: Anchor, names: []const []const u8, ready: [
             unlinkAnchored(anchor, temporary, 0) catch {};
             return failOs(a, why, err, name);
         };
-        if (!heldDirectory(defer_dir, parent)) fsyncAnchored(anchor, parent) catch |err| return failOs(a, why, err, parent);
+        if (opts.flush == .each and !heldDirectory(defer_dir, parent)) fsyncAnchored(anchor, parent) catch |err| return failOs(a, why, err, parent);
     }
     const ready_parent = std.fs.path.dirname(ready) orelse "/";
     if (comptime atomic.replaceable) {
         if (opts.fail_ready_unlink) |f| if (f()) return failOs(a, why, error.AccessDenied, ready);
     }
     unlinkAnchored(anchor, ready, 0) catch |err| return failOs(a, why, err, ready);
-    if (!heldDirectory(defer_dir, ready_parent)) fsyncAnchored(anchor, ready_parent) catch |err| return failOs(a, why, err, ready_parent);
+    if (opts.flush == .each and !heldDirectory(defer_dir, ready_parent)) fsyncAnchored(anchor, ready_parent) catch |err| return failOs(a, why, err, ready_parent);
 }
 
 fn publish(a: Allocator, anchor: Anchor, names: []const []const u8, image: []const u8, opts: Options, why: *[]const u8) Error!void {
@@ -546,7 +622,7 @@ fn publish(a: Allocator, anchor: Anchor, names: []const []const u8, image: []con
         why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
         return error.Refused;
     };
-    var window = try openWritable(a, anchor, parent, why);
+    var window = try openWritable(a, anchor, parent, opts.flush, why);
     const sealing = window.ticket != null;
     const defer_dir: ?[]const u8 = if (sealing) parent else null;
     const fd = openAnchored(anchor, partial, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600) catch |err| {
@@ -562,14 +638,14 @@ fn publish(a: Allocator, anchor: Anchor, names: []const []const u8, image: []con
     try punchZeros(a, fd, image, partial, why);
     try copyUserXattrs(a, src, fd, source, partial, why);
     try restoreAccess(a, fd, meta, why);
-    sys.fsync(fd) catch |err| return failOs(a, why, err, partial);
+    if (opts.flush == .each) sys.fsync(fd) catch |err| return failOs(a, why, err, partial);
     sys.close(fd);
     failed = false;
     renameAnchored(anchor, partial, ready) catch |err| {
         window.finish(parent, why) catch {};
         return failOs(a, why, err, ready);
     };
-    if (!sealing) fsyncAnchored(anchor, parent) catch |err| {
+    if (!sealing and opts.flush == .each) fsyncAnchored(anchor, parent) catch |err| {
         unlinkAnchored(anchor, ready, 0) catch {};
         window.finish(parent, why) catch {};
         return failOs(a, why, err, parent);
@@ -581,13 +657,13 @@ fn publish(a: Allocator, anchor: Anchor, names: []const []const u8, image: []con
     return window.finish(parent, why);
 }
 
-fn rewriteSymlink(a: Allocator, anchor: Anchor, path: []const u8, old: []const u8, new: []const u8, why: *[]const u8) Error!void {
+fn rewriteSymlink(a: Allocator, anchor: Anchor, path: []const u8, old: []const u8, new: []const u8, opts: Options, why: *[]const u8) Error!void {
     const target = readlinkAnchored(a, anchor, path) catch |err| return failOs(a, why, err, path);
     const updated = try replacePrefix(a, target, old, new, why);
     if (updated.count == 0) return;
     const parent = std.fs.path.dirname(path) orelse ".";
     const temporary = try std.fmt.allocPrint(a, "{s}/.{s}.{d}.ebsr-symlink", .{ parent, std.fs.path.basename(path), linux.getpid() });
-    var window = try openWritable(a, anchor, parent, why);
+    var window = try openWritable(a, anchor, parent, opts.flush, why);
     const sealing = window.ticket != null;
     symlinkAnchored(anchor, updated.bytes, temporary) catch {
         window.finish(parent, why) catch {};
@@ -599,7 +675,7 @@ fn rewriteSymlink(a: Allocator, anchor: Anchor, path: []const u8, old: []const u
         window.finish(parent, why) catch {};
         return failOs(a, why, err, path);
     };
-    if (!sealing) fsyncAnchored(anchor, parent) catch |err| {
+    if (!sealing and opts.flush == .each) fsyncAnchored(anchor, parent) catch |err| {
         window.finish(parent, why) catch {};
         return failOs(a, why, err, parent);
     };
@@ -625,6 +701,8 @@ fn isSkipped(name: []const u8, skip_names: []const []const u8) bool {
 const Anchor = struct {
     fd: sys.fd_t,
     path: []const u8,
+    /// Set for a deferred relocation: writable windows are kept open.
+    windows: ?*Windows = null,
 };
 
 const Parent = struct {
@@ -816,7 +894,7 @@ fn recoverTree(a: Allocator, anchor: Anchor, opts: Options, why: *[]const u8) Er
     for (readies.items) |ready| {
         const inode = readyInode(ready) orelse continue;
         const parent = std.fs.path.dirname(ready) orelse ".";
-        var window = try openWritable(a, anchor, parent, why);
+        var window = try openWritable(a, anchor, parent, opts.flush, why);
         const defer_dir: ?[]const u8 = if (window.ticket != null) parent else null;
         var names: std.ArrayList([]const u8) = .empty;
         namesOnInode(a, anchor, anchor.path, opts.skip_names, inode, ready, &names, why) catch |err| {
@@ -910,9 +988,24 @@ fn namesOnInode(a: Allocator, anchor: Anchor, root: []const u8, skip_names: []co
     for (subdirs.items) |dir| try namesOnInode(a, anchor, dir, skip_names, inode, ready, names, why);
 }
 
-fn relocateAnchored(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, opts: Options, why: *[]const u8) Error!void {
-    try dirseal.finishTree(a, anchor.path, why);
+fn relocateAnchored(a: Allocator, base: Anchor, old: []const u8, new: []const u8, opts: Options, why: *[]const u8) Error!void {
+    try dirseal.finishTree(a, base.path, why);
     if (std.mem.eql(u8, old, new)) return;
+    if (opts.flush == .each) return relocateWalk(a, base, old, new, opts, why);
+    var cache: Windows = .{ .a = a };
+    var anchor = base;
+    anchor.windows = &cache;
+    relocateWalk(a, anchor, old, new, opts, why) catch |err| {
+        // Put every directory's mode back; the walk's own reason stands.
+        var ignored: []const u8 = "";
+        cache.finishAll(&ignored) catch {};
+        return err;
+    };
+    try cache.finishAll(why);
+    sys.syncfs(anchor.fd) catch |err| return failOs(a, why, err, anchor.path);
+}
+
+fn relocateWalk(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, opts: Options, why: *[]const u8) Error!void {
     try recoverTree(a, anchor, opts, why);
     var groups: std.ArrayList(Group) = .empty;
     var links: std.ArrayList([]const u8) = .empty;
@@ -947,7 +1040,7 @@ fn relocateAnchored(a: Allocator, anchor: Anchor, old: []const u8, new: []const 
             if (opts.drop_stale_pycache) {
                 for (group.names.items) |p| {
                     const parent = std.fs.path.dirname(p) orelse ".";
-                    var window = try openWritable(a, anchor, parent, why);
+                    var window = try openWritable(a, anchor, parent, opts.flush, why);
                     unlinkAnchored(anchor, p, 0) catch |err| {
                         window.finish(parent, why) catch {};
                         return failOs(a, why, err, p);
@@ -961,7 +1054,7 @@ fn relocateAnchored(a: Allocator, anchor: Anchor, old: []const u8, new: []const 
         if (std.mem.eql(u8, updated, data)) continue;
         try publish(a, anchor, group.names.items, updated, opts, why);
     }
-    for (links.items) |link| if (std.mem.eql(u8, kindAnchored(anchor, link), "symlink")) try rewriteSymlink(a, anchor, link, old, new, why);
+    for (links.items) |link| if (std.mem.eql(u8, kindAnchored(anchor, link), "symlink")) try rewriteSymlink(a, anchor, link, old, new, opts, why);
 }
 
 /// Rewrite all references to `old` inside `root` to `new`.
@@ -1134,4 +1227,105 @@ test "scanTree and relocateTree drop stale pycache and rewrite text, symlinks, a
     const link_after = try readlinkAnchored(a, .{ .fd = fsx.cwd, .path = cwd }, link_path);
     try std.testing.expectEqualStrings("/projects/group-alpha/eessi-local/share", link_after);
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, pyc_path, false));
+}
+
+const SealCount = struct {
+    var dir_chmods: usize = 0;
+    var fsyncs: usize = 0;
+    fn chmod(fd: sys.fd_t, mode: u32) usize {
+        const st = fsx.fstat(fd) catch unreachable;
+        if (st.isDir()) dir_chmods += 1;
+        return linux.fchmod(fd, mode);
+    }
+    fn fsync(fd: sys.fd_t) usize {
+        fsyncs += 1;
+        return linux.fsync(fd);
+    }
+};
+
+fn sealedTree(a: Allocator, root: []const u8, files: usize, pycs: usize) !void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const lib = try std.fmt.allocPrint(a, "{s}/lib", .{root});
+    const py = try std.fmt.allocPrint(a, "{s}/lib/__pycache__", .{root});
+    try atomic.makedirs(py);
+    for (0..files) |i| {
+        const p = try std.fmt.allocPrint(a, "{s}/f{d}.txt", .{ lib, i });
+        const fd = try sys.openat(fsx.cwd, p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "prefix=/home/a/eb/lib\n");
+    }
+    for (0..pycs) |i| {
+        const p = try std.fmt.allocPrint(a, "{s}/m{d}.cpython-312.pyc", .{ py, i });
+        const fd = try sys.openat(fsx.cwd, p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "magic\x00/home/a/eb/lib/m.py\x00");
+    }
+    _ = try sys.result(linux.fchmodat(fsx.cwd, (try sys.z(&zb, py)).ptr, 0o555));
+    _ = try sys.result(linux.fchmodat(fsx.cwd, (try sys.z(&zb, lib)).ptr, 0o555));
+}
+
+fn unsealTree(a: Allocator, root: []const u8) void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    for ([_][]const u8{ "lib", "lib/__pycache__" }) |rel| {
+        const p = std.fmt.allocPrint(a, "{s}/{s}", .{ root, rel }) catch return;
+        if (sys.z(&zb, p)) |z| _ = linux.fchmodat(fsx.cwd, z.ptr, 0o755) else |_| {}
+    }
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+}
+
+test "a deferred relocation seals each read-only directory once and flushes once" {
+    if (linux.geteuid() == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+
+    const old_ops = atomic.ops.*;
+    defer atomic.ops.* = old_ops;
+    atomic.ops.fchmod = SealCount.chmod;
+    atomic.ops.fsync = SealCount.fsync;
+
+    const files = 20;
+    var dir_chmods: [2]usize = undefined;
+    var fsyncs: [2]usize = undefined;
+    for ([_]dirseal.Flush{ .each, .deferred }, 0..) |flush, k| {
+        const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-relocate-flush-{d}-{d}", .{ cwd, linux.getpid(), k });
+        defer unsealTree(a, root);
+        try sealedTree(a, root, files, 10);
+        SealCount.dir_chmods = 0;
+        SealCount.fsyncs = 0;
+        var why: []const u8 = "";
+        relocateTree(a, root, "/home/a/eb", "/apps/x/eb", .{ .drop_stale_pycache = true, .flush = flush }, &why) catch |err| {
+            std.debug.print("relocate ({s}): {s}\n", .{ @tagName(flush), why });
+            return err;
+        };
+        dir_chmods[k] = SealCount.dir_chmods;
+        fsyncs[k] = SealCount.fsyncs;
+
+        const lib = try std.fmt.allocPrint(a, "{s}/lib", .{root});
+        const py = try std.fmt.allocPrint(a, "{s}/lib/__pycache__", .{root});
+        try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, lib, false)).perm());
+        try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, py, false)).perm());
+        for (0..files) |i| {
+            const p = try std.fmt.allocPrint(a, "{s}/f{d}.txt", .{ lib, i });
+            const f = try fsx.openRegular(fsx.cwd, p, false);
+            defer sys.close(f.fd);
+            try std.testing.expectEqualStrings("prefix=/apps/x/eb/lib\n", try fsx.readAll(a, f.fd, 64));
+        }
+        const pyc = try std.fmt.allocPrint(a, "{s}/m0.cpython-312.pyc", .{py});
+        try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, pyc, false));
+        // Both seals were committed: no journal is left behind.
+        const journals = [_][]const u8{
+            try std.fmt.allocPrint(a, "{s}/.lib.ebsr-seal", .{root}),
+            try std.fmt.allocPrint(a, "{s}/.__pycache__.ebsr-seal", .{lib}),
+        };
+        for (journals) |j| try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, j, false));
+    }
+    // Each rewrite or delete opened its own window: two directory chmods
+    // apiece. Deferred: two per directory, and no per-seal flush.
+    try std.testing.expect(dir_chmods[0] >= 2 * (files + 10));
+    try std.testing.expectEqual(@as(usize, 4), dir_chmods[1]);
+    try std.testing.expect(fsyncs[0] > 0);
+    try std.testing.expectEqual(@as(usize, 0), fsyncs[1]);
 }
