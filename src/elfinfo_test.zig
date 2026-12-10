@@ -1606,7 +1606,7 @@ test "a present but malformed dynamic tag is an error, not a fallback" {
         try testing.expectError(error.LimitExceeded, defs.next());
         var rel_spec = fullSpec(c);
         rel_spec.sections = true;
-        rel_spec.relasz = 1 << 40;
+        rel_spec.relasz = 1 << 30;
         const bytes2 = try build(gpa, rel_spec);
         defer gpa.free(bytes2);
         const img2 = try elf.Image.parse(bytes2);
