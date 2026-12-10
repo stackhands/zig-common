@@ -98,6 +98,8 @@ const Spec = struct {
     sysv_nchain: ?u32 = null,
     verdefnum: ?u64 = null,
     relasz: ?u64 = null,
+    /// Leave the version and relocation tags out of the dynamic section.
+    omit_dyn_tables: bool = false,
 };
 
 fn gnuHash(name: []const u8) u32 {
@@ -425,16 +427,17 @@ fn build(gpa: Allocator, spec: Spec) ![]u8 {
         try pairs.append(a, .{ .tag = 6, .val = va.at(sym_off) });
         try pairs.append(a, .{ .tag = 10, .val = str.list.items.len });
         try pairs.append(a, .{ .tag = 11, .val = symsz });
-        if (has_versions) try pairs.append(a, .{ .tag = elf.dt.versym, .val = va.at(versym_off) });
-        if (spec.verdefs.len > 0) {
+        const dyn_tables = !spec.omit_dyn_tables;
+        if (has_versions and dyn_tables) try pairs.append(a, .{ .tag = elf.dt.versym, .val = va.at(versym_off) });
+        if (spec.verdefs.len > 0 and dyn_tables) {
             try pairs.append(a, .{ .tag = elf.dt.verdef, .val = va.at(verdef_off) });
             try pairs.append(a, .{ .tag = elf.dt.verdefnum, .val = spec.verdefnum orelse spec.verdefs.len + 1 });
         }
-        if (spec.verneeds.len > 0) {
+        if (spec.verneeds.len > 0 and dyn_tables) {
             try pairs.append(a, .{ .tag = elf.dt.verneed, .val = va.at(verneed_off) });
             try pairs.append(a, .{ .tag = elf.dt.verneednum, .val = spec.verneeds.len });
         }
-        if (has_relocs) {
+        if (has_relocs and dyn_tables) {
             const rsz = spec.relasz orelse relocs.list.items.len;
             if (spec.reloc == .rela) {
                 try pairs.append(a, .{ .tag = elf.dt.rela, .val = va.at(rela_off) });
@@ -470,12 +473,18 @@ fn build(gpa: Allocator, spec: Spec) ![]u8 {
     const n_shstr = try addStr(&shstr, ".shstrtab");
     const n_bid = try addStr(&shstr, ".note.gnu.build-id");
     const n_prop = try addStr(&shstr, ".note.gnu.property");
+    const n_versym = try addStr(&shstr, ".gnu.version");
+    const n_verdef = try addStr(&shstr, ".gnu.version_d");
+    const n_verneed = try addStr(&shstr, ".gnu.version_r");
+    const n_reloc = try addStr(&shstr, ".rel.dyn");
     var shstr_off: usize = 0;
     var sh_off: usize = 0;
     var shnum: usize = 0;
     if (spec.sections) {
         shstr_off = place(&cur, shstr.list.items.len, 1);
-        shnum = 4 + @as(usize, @intFromBool(spec.build_id != null)) + @as(usize, @intFromBool(spec.props.len > 0));
+        shnum = 4 + @as(usize, @intFromBool(spec.build_id != null)) + @as(usize, @intFromBool(spec.props.len > 0)) +
+            @as(usize, @intFromBool(has_versions)) + @as(usize, @intFromBool(spec.verdefs.len > 0)) +
+            @as(usize, @intFromBool(spec.verneeds.len > 0)) + @as(usize, @intFromBool(has_relocs));
         sh_off = place(&cur, shnum * shsz, 8);
     }
 
@@ -549,6 +558,14 @@ fn build(gpa: Allocator, spec: Spec) ![]u8 {
         try putShdr(&out, n_shstr, 3, 0, shstr_off, shstr.list.items.len, 0, 0, 1, 0);
         if (spec.build_id != null) try putShdr(&out, n_bid, 7, 0, bid_off, bid.list.items.len, 0, 0, 4, 0);
         if (spec.props.len > 0) try putShdr(&out, n_prop, 7, 0, prop_off, prop.list.items.len, 0, 0, ws, 0);
+        if (has_versions) try putShdr(&out, n_versym, elf.sht.gnu_versym, 0, versym_off, versym.list.items.len, 1, 0, 2, 2);
+        if (spec.verdefs.len > 0) try putShdr(&out, n_verdef, elf.sht.gnu_verdef, 0, verdef_off, verdef.list.items.len, 2, @intCast(spec.verdefs.len + 1), 4, 0);
+        if (spec.verneeds.len > 0) try putShdr(&out, n_verneed, elf.sht.gnu_verneed, 0, verneed_off, verneed.list.items.len, 2, @intCast(spec.verneeds.len), 4, 0);
+        if (has_relocs) {
+            const is_rela = spec.reloc == .rela;
+            const ent: u64 = if (is_rela) (if (wide) 24 else 12) else (if (wide) 16 else 8);
+            try putShdr(&out, n_reloc, if (is_rela) 4 else 9, 0, if (is_rela) rela_off else rel_off, relocs.list.items.len, 1, 0, ws, ent);
+        }
     }
     return gpa.dupe(u8, out.list.items);
 }
@@ -918,7 +935,7 @@ test "dynamic symbols from the .dynsym section when no hash table exists" {
         const table2 = try (try elf.Image.parse(bytes2)).dynamicSymbols();
         try testing.expectEqual(elf.CountSource.section, table2.source);
         try testing.expectEqual(table.count, table2.count);
-        try expectNull((try table2.get(1)).version);
+        try expectFullSymbols(table2);
     }
 }
 
@@ -1418,6 +1435,137 @@ test "mapFile maps or reads a regular file within the limit" {
     try testing.expectError(error.NotRegularFile, elf.mapFile(gpa, scratch.fd, 1 << 20));
 }
 
+// ---- files without PT_DYNAMIC -------------------------------------------------
+
+fn sectionOnly(c: Combo, kind: RelocKind) Spec {
+    var spec = fullSpec(c);
+    spec.no_phdrs = true;
+    spec.sections = true;
+    spec.hash = .none;
+    spec.reloc = kind;
+    spec.e_type = 1;
+    return spec;
+}
+
+test "without PT_DYNAMIC, versions and copy relocations come from the sections" {
+    const gpa = testing.allocator;
+    for (combos) |c| {
+        for ([_]RelocKind{ .rela, .rel }) |kind| {
+            const bytes = try build(gpa, sectionOnly(c, kind));
+            defer gpa.free(bytes);
+            const img = try elf.Image.parse(bytes);
+            try expectNull(try img.dynamic());
+
+            var defs = img.versionDefs();
+            const base = (try defs.next()).?;
+            try testing.expect(base.base);
+            try testing.expectEqualStrings("libfix.so.1", base.name);
+            try testing.expectEqualStrings("FIX_1.0", (try defs.next()).?.name);
+            try testing.expectEqualStrings("FIX_2.0", (try defs.next()).?.name);
+            try expectNull(try defs.next());
+
+            var needs = img.versionNeeds();
+            const n = (try needs.next()).?;
+            try testing.expectEqualStrings("libc.so.6", n.file);
+            var vs = n.versions();
+            try testing.expectEqualStrings("GLIBC_2.2.5", (try vs.next()).?.name);
+            try testing.expectEqualStrings("GLIBC_2.34", (try vs.next()).?.name);
+            try expectNull(try needs.next());
+
+            const table = try img.dynamicSymbols();
+            try testing.expectEqual(elf.CountSource.section, table.source);
+            try expectFullSymbols(table);
+
+            try expectCopies(img, &.{"environ"}, 8);
+
+            const i = try img.interface(gpa);
+            defer i.deinit(gpa);
+            try expectNull(i.soname);
+            try testing.expectEqual(@as(usize, 2), i.versions.len);
+            try testing.expectEqualStrings("FIX_1.0", i.versions[0]);
+            try testing.expectEqualStrings("FIX_2.0", i.versions[1]);
+            try testing.expectEqual(@as(usize, 8), i.symbols.len);
+        }
+    }
+}
+
+test "without PT_DYNAMIC and without the sections, nothing is found" {
+    const gpa = testing.allocator;
+    var spec = sectionOnly(combos[0], .rela);
+    spec.verdefs = &.{};
+    spec.verneeds = &.{};
+    spec.copy_relocs = &.{};
+    var syms: [full_symbols.len]SymSpec = undefined;
+    for (full_symbols, 0..) |s, i| {
+        syms[i] = s;
+        syms[i].version = null;
+        syms[i].hidden = false;
+    }
+    spec.symbols = &syms;
+    const bytes = try build(gpa, spec);
+    defer gpa.free(bytes);
+    const img = try elf.Image.parse(bytes);
+    var defs = img.versionDefs();
+    try expectNull(try defs.next());
+    var needs = img.versionNeeds();
+    try expectNull(try needs.next());
+    try expectCopies(img, &.{}, 0);
+    const i = try img.interface(gpa);
+    defer i.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), i.versions.len);
+}
+
+test "with PT_DYNAMIC the sections are not consulted for versions or relocations" {
+    const gpa = testing.allocator;
+    for (combos) |c| {
+        var spec = fullSpec(c);
+        spec.sections = true;
+        spec.omit_dyn_tables = true;
+        const bytes = try build(gpa, spec);
+        defer gpa.free(bytes);
+        const img = try elf.Image.parse(bytes);
+        var defs = img.versionDefs();
+        try expectNull(try defs.next());
+        var needs = img.versionNeeds();
+        try expectNull(try needs.next());
+        try expectCopies(img, &.{}, 0);
+        const table = try img.dynamicSymbols();
+        try expectNull((try table.get(1)).version);
+        const i = try img.interface(gpa);
+        defer i.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), i.versions.len);
+        try expectStr("libfix.so.1", i.soname);
+    }
+}
+
+test "section route caps: version count and relocation sections beyond the file" {
+    const gpa = testing.allocator;
+    const bytes = try build(gpa, sectionOnly(combos[0], .rela));
+    defer gpa.free(bytes);
+    const img = try elf.Image.parse(bytes);
+    var it = try img.sections();
+    var idx: usize = 0;
+    var verdef_idx: ?usize = null;
+    var rela_idx: ?usize = null;
+    while (try it.next()) |sec| : (idx += 1) {
+        if (sec.kind == elf.sht.gnu_verdef) verdef_idx = idx;
+        if (sec.kind == 4) rela_idx = idx;
+    }
+    const copy = try gpa.dupe(u8, bytes);
+    defer gpa.free(copy);
+    // sh_info of the verdef section: offset 44 of a 64-byte ELF64 entry.
+    const vd_at: usize = @intCast(img.shoff + verdef_idx.? * 64 + 44);
+    std.mem.writeInt(u32, copy[vd_at..][0..4], elf.max_version_entries + 1, .little);
+    var defs = (try elf.Image.parse(copy)).versionDefs();
+    try testing.expectError(error.LimitExceeded, defs.next());
+    @memcpy(copy, bytes);
+    // sh_size of the rela section.
+    const ra_at: usize = @intCast(img.shoff + rela_idx.? * 64 + 32);
+    std.mem.writeInt(u64, copy[ra_at..][0..8], 1 << 40, .little);
+    var copies = try (try elf.Image.parse(copy)).copyRelocations();
+    try testing.expectError(error.Truncated, copies.next());
+}
+
 // ---- caps -------------------------------------------------------------------------------------
 
 test "caps: program headers, dynamic entries, symbols, versions, notes, strings" {
@@ -1569,6 +1717,13 @@ fn exercise(gpa: Allocator, bytes: []const u8) !void {
             _ = try drain(&vi, std.math.maxInt(u16));
         }
     }
+    var ivd = img.versionDefs();
+    _ = try drain(&ivd, elf.max_version_entries);
+    var ivn = img.versionNeeds();
+    while (ivn.next() catch null) |need| {
+        var vi = need.versions();
+        _ = try drain(&vi, std.math.maxInt(u16));
+    }
     if (img.dynamicSymbols()) |table| {
         var it = table.iterator();
         _ = try drain(&it, elf.max_symbols);
@@ -1611,6 +1766,12 @@ fn corruptionFixtures(gpa: Allocator, out: *std.ArrayList([]u8)) !void {
         rel_spec.hash = .none;
         rel_spec.props = &.{.{ .kind = 0xc0000002, .value = 3 }};
         try out.append(gpa, try build(gpa, rel_spec));
+        var rel2_spec = fullSpec(c);
+        rel2_spec.no_phdrs = true;
+        rel2_spec.sections = true;
+        rel2_spec.hash = .none;
+        rel2_spec.reloc = .rel;
+        try out.append(gpa, try build(gpa, rel2_spec));
     }
 }
 
