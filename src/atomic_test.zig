@@ -1473,7 +1473,7 @@ test "a replacement does not gain the parent's default ACL" {
         // GPFS stores the inherited ACL on the temporary file and refuses
         // to remove it (EPERM). The write must then refuse and leave the
         // old file, and nothing else, in place.
-        try testing.expectEqual(error.AccessDenied, failure);
+        try testing.expectEqual(error.Refused, failure);
         try testing.expectEqualStrings("old", readFile(path));
         const dfd = try fsx.openDir(fsx.cwd, dir, false);
         defer sys.close(dfd);
