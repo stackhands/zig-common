@@ -33,8 +33,25 @@ pub fn parsePen(raw: []const u8) ?[]const u8 {
     for (s) |c| if (c < '0' or c > '9') return null;
     const trimmed = std.mem.trimStart(u8, s, "0");
     if (trimmed.len == 0) return null;
-    _ = std.fmt.parseInt(u64, trimmed, 10) catch return null;
+    _ = std.fmt.parseInt(u128, trimmed, 10) catch return null;
     return trimmed;
+}
+
+/// Format a parsed target back into canonical URI form (`unix:///path`,
+/// `journal+unix:///path`, `udp://host:port`, `tcp://host:port`).
+pub fn formatTarget(arena: Allocator, target: Target) Allocator.Error![]u8 {
+    return switch (target.scheme) {
+        .rfc5424_unix => arena.print("unix://{s}", .{target.host_or_path}),
+        .journal_unix => arena.print("journal+unix://{s}", .{target.host_or_path}),
+        .rfc5424_udp => if (std.mem.findScalar(u8, target.host_or_path, ':') != null)
+            arena.print("udp://[{s}]:{d}", .{ target.host_or_path, target.port })
+        else
+            arena.print("udp://{s}:{d}", .{ target.host_or_path, target.port }),
+        .rfc5424_tcp => if (std.mem.findScalar(u8, target.host_or_path, ':') != null)
+            arena.print("tcp://[{s}]:{d}", .{ target.host_or_path, target.port })
+        else
+            arena.print("tcp://{s}:{d}", .{ target.host_or_path, target.port }),
+    };
 }
 
 pub const Param = struct {
@@ -251,7 +268,7 @@ fn setSockTimeout(fd: linux.fd_t) void {
 fn sendAllFd(fd: linux.fd_t, data: []const u8) bool {
     var off: usize = 0;
     while (off < data.len) {
-        const rc = linux.sendto(fd, data[off..].ptr, data.len - off, 0, null, 0);
+        const rc = linux.sendto(fd, data[off..].ptr, data.len - off, linux.MSG.NOSIGNAL, null, 0);
         switch (linux.errno(rc)) {
             .SUCCESS => {
                 if (rc == 0) return false;
@@ -514,4 +531,31 @@ test "send reports false for a target nobody listens on" {
     const a = arena_state.allocator();
     try std.testing.expect(!send(a, .{ .scheme = .rfc5424_unix, .host_or_path = "/nonexistent/zig-common/syslog.sock" }, "x"));
     try std.testing.expect(!send(a, .{ .scheme = .journal_unix, .host_or_path = "/nonexistent/zig-common/journal.sock" }, "x"));
+}
+
+test "formatTarget round-trips unix, journald, IPv4 and IPv6 targets and 20-digit PEN" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectEqualStrings("unix:///dev/log", try formatTarget(a, parseTarget("syslog").?));
+    try std.testing.expectEqualStrings("journal+unix:///run/systemd/journal/socket", try formatTarget(a, parseTarget("journald").?));
+    try std.testing.expectEqualStrings("udp://127.0.0.1:5140", try formatTarget(a, parseTarget("udp://127.0.0.1:5140").?));
+    try std.testing.expectEqualStrings("tcp://[::1]:1514", try formatTarget(a, parseTarget("tcp://[::1]:1514").?));
+    try std.testing.expectEqualStrings("99999999999999999999", parsePen("99999999999999999999").?);
+    try std.testing.expect(parsePen("999999999999999999991") == null);
+}
+
+test "fuzz syslog parseTarget and parsePen" {
+    try std.testing.fuzz({}, struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [256]u8 = undefined;
+            const n = smith.slice(&buf);
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            if (parseTarget(buf[0..n])) |t| {
+                _ = try formatTarget(arena_state.allocator(), t);
+            }
+            _ = parsePen(buf[0..n]);
+        }
+    }.run, .{});
 }
