@@ -1469,11 +1469,11 @@ test "a replacement does not gain the parent's default ACL" {
     const path = join(dir, "module.lua");
     writeFile(path, "old");
     if (!setPathXattr(dir, posix_default, accessAcl())) return error.SkipZigTest;
-    write(path, "new", replace) catch |err| {
+    write(path, "new", replace) catch |failure| {
         // GPFS stores the inherited ACL on the temporary file and refuses
         // to remove it (EPERM). The write must then refuse and leave the
         // old file, and nothing else, in place.
-        try testing.expectEqual(error.AccessDenied, err);
+        try testing.expectEqual(error.AccessDenied, failure);
         try testing.expectEqualStrings("old", readFile(path));
         const dfd = try fsx.openDir(fsx.cwd, dir, false);
         defer sys.close(dfd);
