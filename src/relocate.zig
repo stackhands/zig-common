@@ -1374,7 +1374,7 @@ test "a shortened path keeps its length with slashes, not NULs" {
     const old = "/home/alice/eessi-workflow-installs/0123456789abcdef";
     const new = "/project/team/eessi";
     // A sized literal, a bare prefix, and a prefix followed by a separator.
-    const data = "x\x00" ++ old ++ "/include\x00" ++ old ++ "\x00-L" ++ old ++ ":/usr\x00y";
+    const data = "x\x00" ++ old ++ "/include\x00" ++ old ++ "\x00LIBDIR=" ++ old ++ ":/usr\x00y";
     const out = try rewriteBinary(a, data, old, new, "bin/capnp", &why);
     try std.testing.expectEqual(data.len, out.len);
     const pad = old.len - new.len;
@@ -1390,9 +1390,9 @@ test "a shortened path keeps its length with slashes, not NULs" {
     try std.testing.expect(std.mem.allEqual(u8, second[new.len..], '/'));
     // ':' follows the prefix: the padding goes after its last '/'.
     const third = it.next().?;
-    try std.testing.expectEqualStrings("-L/project/team/", third[0..16]);
-    try std.testing.expect(std.mem.allEqual(u8, third[16 .. 16 + pad], '/'));
-    try std.testing.expectEqualStrings("eessi:/usr", third[16 + pad ..]);
+    try std.testing.expectEqualStrings("LIBDIR=/project/team/", third[0..21]);
+    try std.testing.expect(std.mem.allEqual(u8, third[21 .. 21 + pad], '/'));
+    try std.testing.expectEqualStrings("eessi:/usr", third[21 + pad ..]);
     try std.testing.expectEqualStrings("y", it.next().?);
     try std.testing.expect(std.mem.indexOf(u8, out[0 .. out.len - 2], "\x00\x00") == null);
 }
