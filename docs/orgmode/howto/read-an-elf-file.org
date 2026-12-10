@@ -1,0 +1,77 @@
+#+TITLE: Read an ELF file
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Read an ELF file
+
+Use this when a tool must know what a library or program binds to, or whether replacing a library breaks the programs built against it.
+=elfinfo= reads an Executable and Linkable Format (ELF) file from a byte slice and allocates nothing except in =interface=, =diff= and =mapFile=.
+
+** Before you start
+
+- The tool depends on zig-common; [[file:../tutorials/first-tool.org][the tutorial]] sets that up.
+- The file is a regular file you can open.
+
+** Find which directory satisfies each needed library
+
+1. Map the file and parse the header:
+
+   #+begin_src zig
+   const mapped = try common.elfinfo.mapFile(gpa, fd, 1 << 30);
+   defer mapped.deinit();
+   const img = try common.elfinfo.Image.parse(mapped.bytes);
+   #+end_src
+
+2. Split =DT_RPATH= and =DT_RUNPATH= into directories, expanding =$ORIGIN= with the directory of the file.
+   Entries with =$LIB= or =$PLATFORM= keep their text; their values belong to the loader.
+
+   #+begin_src zig
+   const dyn = (try img.dynamic()) orelse return;
+   if (try dyn.runpath()) |text| {
+       var it = common.elfinfo.runPathEntries(text);
+       while (it.next()) |entry| {
+           var buf: [4096]u8 = undefined;
+           const dir = try common.elfinfo.expandOrigin(entry.text, origin_dir, &buf);
+           // keep dir in a list when entry.lib and entry.platform are false
+       }
+   }
+   #+end_src
+
+3. Ask [[zig:zig_common.elfinfo.resolveNeeded]] for each name.
+   Pass =null= for a list the file does not have: a present =DT_RUNPATH= switches off =DT_RPATH= of the same file, as ld.so(8) describes.
+   The callback is your file system probe; the module does no file system access here.
+
+   #+begin_src zig
+   var needed = dyn.needed();
+   while (try needed.next()) |soname| {
+       const hit = common.elfinfo.resolveNeeded(soname, paths, ctx, holds);
+       // hit is null when no directory holds soname
+   }
+   #+end_src
+
+** Decide whether a library may be replaced
+
+1. Read the interface of both files:
+
+   #+begin_src zig
+   const old_if = try old_img.interface(gpa);
+   defer old_if.deinit(gpa);
+   const new_if = try new_img.interface(gpa);
+   defer new_if.deinit(gpa);
+   #+end_src
+
+2. Compare them:
+
+   #+begin_src zig
+   const d = try common.elfinfo.diff(gpa, old_if, new_if);
+   defer d.deinit(gpa);
+   if (!d.clean()) {
+       // d.missing_symbols, d.resized_objects, d.missing_versions
+   }
+   #+end_src
+
+3. For each name in =d.resized_objects=, look at the executables that link the library.
+   =img.copyRelocations()= of such an executable lists the data symbols whose size it fixed at link time; a resized object that appears there breaks that executable.
+
+=diff= sees names, object sizes and version definitions.
+It does not see function signatures, struct layouts, inline functions or behaviour.

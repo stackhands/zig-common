@@ -258,6 +258,80 @@ Error set: [[zig:zig_common.elf.ParseError]].
 | [[zig:zig_common.elf.parseLdSoConf]]          | =Allocator.Error=                 |
 | [[zig:zig_common.elf.staticNotes]]            | [[zig:zig_common.elf.ParseError]] |
 
+*** =zig_common.elfinfo=
+
+Error set: [[zig:zig_common.elfinfo.Error]]; =mapFile= returns [[zig:zig_common.elfinfo.MapError]].
+
+| Function                                           | Error set                                              |
+|----------------------------------------------------+--------------------------------------------------------|
+| [[zig:zig_common.elfinfo.Image.parse]]             | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.read]]              | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.word]]              | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.wordSize]]          | none                                                   |
+| [[zig:zig_common.elfinfo.Image.fileType]]          | none                                                   |
+| [[zig:zig_common.elfinfo.Image.programHeader]]     | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.programHeaders]]    | none                                                   |
+| [[zig:zig_common.elfinfo.Image.findProgramHeader]] | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.interpreter]]       | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.hasGnuStack]]       | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.executableStack]]   | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.hasGnuRelro]]       | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.vaddrToOffset]]     | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.sliceVaddr]]        | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.rangeFrom]]         | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.sectionHeader]]     | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.sections]]          | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.dynamic]]           | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.neededLibraries]]   | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.dynamicSymbols]]    | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.notes]]             | none                                                   |
+| [[zig:zig_common.elfinfo.Image.buildId]]           | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.gnuProperties]]     | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.copyRelocations]]   | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Image.interface]]         | [[zig:zig_common.elfinfo.Error]] and =Allocator.Error= |
+| [[zig:zig_common.elfinfo.ProgramHeaderIter.next]]  | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.SectionHeaderIter.next]]  | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.DynEntryIter.next]]       | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.NeededIter.next]]         | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Dynamic.entries]]         | none                                                   |
+| [[zig:zig_common.elfinfo.Dynamic.string]]          | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Dynamic.needed]]          | none                                                   |
+| [[zig:zig_common.elfinfo.Dynamic.soname]]          | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Dynamic.rpath]]           | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Dynamic.runpath]]         | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Dynamic.usesNewDtags]]    | none                                                   |
+| [[zig:zig_common.elfinfo.Dynamic.bindNow]]         | none                                                   |
+| [[zig:zig_common.elfinfo.Dynamic.isPie]]           | none                                                   |
+| [[zig:zig_common.elfinfo.Dynamic.declaresOrigin]]  | none                                                   |
+| [[zig:zig_common.elfinfo.Dynamic.sysvHashCount]]   | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Dynamic.gnuHashCount]]    | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Dynamic.versionDefs]]     | none                                                   |
+| [[zig:zig_common.elfinfo.Dynamic.versionNeeds]]    | none                                                   |
+| [[zig:zig_common.elfinfo.RunPathIter.next]]        | none                                                   |
+| [[zig:zig_common.elfinfo.runPathEntries]]          | none                                                   |
+| [[zig:zig_common.elfinfo.expandOrigin]]            | =error.NoSpaceLeft=                                    |
+| [[zig:zig_common.elfinfo.SymbolTable.get]]         | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.SymbolTable.iterator]]    | none                                                   |
+| [[zig:zig_common.elfinfo.SymbolIter.next]]         | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.VersionDefIter.next]]     | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.VersionNeed.versions]]    | none                                                   |
+| [[zig:zig_common.elfinfo.VersionNeededIter.next]]  | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.VersionNeedIter.next]]    | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.NoteReader.next]]         | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.NoteIter.next]]           | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.copyRelocationType]]      | none                                                   |
+| [[zig:zig_common.elfinfo.CopyRelocIter.next]]      | [[zig:zig_common.elfinfo.Error]]                       |
+| [[zig:zig_common.elfinfo.Interface.deinit]]        | none                                                   |
+| [[zig:zig_common.elfinfo.Diff.clean]]              | none                                                   |
+| [[zig:zig_common.elfinfo.Diff.deinit]]             | none                                                   |
+| [[zig:zig_common.elfinfo.diff]]                    | =Allocator.Error=                                      |
+| [[zig:zig_common.elfinfo.resolveNeeded]]           | none                                                   |
+| [[zig:zig_common.elfinfo.resolveAll]]              | =error.OutputTooSmall=                                 |
+| [[zig:zig_common.elfinfo.Mapped.deinit]]           | none                                                   |
+| [[zig:zig_common.elfinfo.Mapped.isMapped]]         | none                                                   |
+| [[zig:zig_common.elfinfo.mapFile]]                 | [[zig:zig_common.elfinfo.MapError]]                    |
+| [[zig:zig_common.elfinfo.mapFileWith]]             | [[zig:zig_common.elfinfo.MapError]]                    |
+
 *** =zig_common.dirseal=
 
 Error set: [[zig:zig_common.dirseal.Error]].
