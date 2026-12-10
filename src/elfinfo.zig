@@ -979,7 +979,8 @@ pub const Dynamic = struct {
             idx += 1;
             if (h & 1 != 0) break;
         }
-        return @intCast(idx);
+        const count: u32 = @intCast(idx);
+        return count;
     }
 
     /// The `DT_VERDEF` entries; empty without them.
