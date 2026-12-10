@@ -1501,7 +1501,7 @@ test "a relocation table that leaves the file is truncated, a GNU hash with absu
     try testing.expectError(error.Truncated, bad2.gnuHashCount());
 }
 
-// ---- robustness ---------------------------------------------------------------------------------
+// ---- corruption ---------------------------------------------------------------------------------
 
 fn drain(it: anytype, cap: usize) !usize {
     var n: usize = 0;
@@ -1581,7 +1581,7 @@ fn exercise(gpa: Allocator, bytes: []const u8) !void {
     } else |_| {}
 }
 
-fn robustnessFixtures(gpa: Allocator, out: *std.ArrayList([]u8)) !void {
+fn corruptionFixtures(gpa: Allocator, out: *std.ArrayList([]u8)) !void {
     for (combos) |c| {
         var gnu_spec = fullSpec(c);
         gnu_spec.props = &.{.{ .kind = 0xc0008002, .value = 6 }};
@@ -1611,7 +1611,7 @@ test "every readable file survives every prefix, every byte flip and seeded corr
         for (files.items) |f| gpa.free(f);
         files.deinit(gpa);
     }
-    try robustnessFixtures(gpa, &files);
+    try corruptionFixtures(gpa, &files);
     var prng = std.Random.DefaultPrng.init(0x5eed_e1f);
     const rand = prng.random();
     for (files.items) |bytes| {
@@ -1649,7 +1649,7 @@ test "uncorrupted fixtures read without error through every reader" {
         for (files.items) |f| gpa.free(f);
         files.deinit(gpa);
     }
-    try robustnessFixtures(gpa, &files);
+    try corruptionFixtures(gpa, &files);
     for (files.items) |bytes| {
         const img = try elf.Image.parse(bytes);
         var it = img.notes();
