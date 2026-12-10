@@ -1438,7 +1438,7 @@ test "caps: program headers, dynamic entries, symbols, versions, notes, strings"
     spec.sysv_nchain = elf.max_symbols;
     const b5 = try build(gpa, spec);
     defer gpa.free(b5);
-    try testing.expectError(error.Truncated, (try elf.Image.parse(b5)).dynamicSymbols());
+    try testing.expectError(error.Unmapped, (try elf.Image.parse(b5)).dynamicSymbols());
 
     spec = fullSpec(combos[0]);
     spec.verdefnum = elf.max_version_entries + 1;
@@ -1478,13 +1478,13 @@ test "caps: program headers, dynamic entries, symbols, versions, notes, strings"
     try testing.expectEqual(elf.max_string_len, (try (try (try elf.Image.parse(b9)).dynamic()).?.soname()).?.len);
 }
 
-test "a relocation table that leaves the file is truncated, a GNU hash with absurd buckets is capped" {
+test "a relocation table that leaves its segment is unmapped, a GNU hash with absurd buckets is capped" {
     const gpa = testing.allocator;
     var spec = fullSpec(combos[0]);
     spec.relasz = 1 << 30;
     const bytes = try build(gpa, spec);
     defer gpa.free(bytes);
-    try testing.expectError(error.Truncated, (try elf.Image.parse(bytes)).copyRelocations());
+    try testing.expectError(error.Unmapped, (try elf.Image.parse(bytes)).copyRelocations());
 
     const good = try build(gpa, fullSpec(combos[0]));
     defer gpa.free(good);

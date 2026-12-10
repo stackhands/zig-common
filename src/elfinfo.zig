@@ -74,8 +74,9 @@ const Endian = std.builtin.Endian;
 /// `UnsupportedVersion`: `EI_CLASS`, `EI_DATA` or `EI_VERSION` is not one
 /// this module reads. `Truncated`: a range lies outside the file. `Malformed`:
 /// a value is inconsistent (a size smaller than its record, a missing
-/// terminator, an index out of range). `Unmapped`: a virtual address is in
-/// no `PT_LOAD` segment. `LimitExceeded`: a count passes one of the caps.
+/// terminator, an index out of range). `Unmapped`: a virtual address range is
+/// not inside the file-backed part of one `PT_LOAD` segment. `LimitExceeded`:
+/// a count passes one of the caps.
 pub const Error = error{
     NotElf,
     UnsupportedClass,
