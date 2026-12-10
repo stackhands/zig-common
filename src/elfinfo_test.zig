@@ -1515,26 +1515,102 @@ test "without PT_DYNAMIC and without the sections, nothing is found" {
     try testing.expectEqual(@as(usize, 0), i.versions.len);
 }
 
-test "with PT_DYNAMIC the sections are not consulted for versions or relocations" {
+fn expectFullVersions(img: elf.Image, gpa: std.mem.Allocator) !void {
+    var defs = img.versionDefs();
+    try testing.expect((try defs.next()).?.base);
+    try testing.expectEqualStrings("FIX_1.0", (try defs.next()).?.name);
+    try testing.expectEqualStrings("FIX_2.0", (try defs.next()).?.name);
+    try expectNull(try defs.next());
+    var needs = img.versionNeeds();
+    const n = (try needs.next()).?;
+    try testing.expectEqualStrings("libc.so.6", n.file);
+    try expectNull(try needs.next());
+    try expectFullSymbols(try img.dynamicSymbols());
+    try expectCopies(img, &.{"environ"}, 8);
+    const i = try img.interface(gpa);
+    defer i.deinit(gpa);
+    try testing.expectEqual(@as(usize, 2), i.versions.len);
+}
+
+/// Overwrite one field of the first section header of `kind`. `info` and
+/// `size` are the two fields the tests change.
+fn patchSection(bytes: []u8, kind: u32, field: enum { size, info }, value: u64) !void {
+    const img = try elf.Image.parse(bytes);
+    var it = try img.sections();
+    var idx: usize = 0;
+    while (try it.next()) |sec| : (idx += 1) {
+        if (sec.kind != kind) continue;
+        const at: usize = @intCast(img.shoff + idx * img.shentsize);
+        if (img.class == .elf64) {
+            switch (field) {
+                .size => std.mem.writeInt(u64, bytes[at + 32 ..][0..8], value, img.endian),
+                .info => std.mem.writeInt(u32, bytes[at + 44 ..][0..4], @intCast(value), img.endian),
+            }
+        } else {
+            switch (field) {
+                .size => std.mem.writeInt(u32, bytes[at + 20 ..][0..4], @intCast(value), img.endian),
+                .info => std.mem.writeInt(u32, bytes[at + 28 ..][0..4], @intCast(value), img.endian),
+            }
+        }
+        return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "PT_DYNAMIC without the version and relocation tags falls back to the sections per item" {
+    const gpa = testing.allocator;
+    for (combos) |c| {
+        for ([_]RelocKind{ .rela, .rel }) |kind| {
+            var spec = fullSpec(c);
+            spec.sections = true;
+            spec.omit_dyn_tables = true;
+            spec.reloc = kind;
+            const bytes = try build(gpa, spec);
+            defer gpa.free(bytes);
+            const img = try elf.Image.parse(bytes);
+            try testing.expect((try img.dynamic()) != null);
+            try expectFullVersions(img, gpa);
+            const i = try img.interface(gpa);
+            defer i.deinit(gpa);
+            try expectStr("libfix.so.1", i.soname);
+        }
+    }
+}
+
+test "a present dynamic tag wins over different section contents" {
     const gpa = testing.allocator;
     for (combos) |c| {
         var spec = fullSpec(c);
         spec.sections = true;
-        spec.omit_dyn_tables = true;
+        const bytes = try build(gpa, spec);
+        defer gpa.free(bytes);
+        try patchSection(bytes, elf.sht.gnu_verdef, .info, 0);
+        try patchSection(bytes, elf.sht.gnu_verneed, .info, 0);
+        try patchSection(bytes, elf.sht.gnu_versym, .size, 0);
+        try patchSection(bytes, elf.sht.rela, .size, 0);
+        const img = try elf.Image.parse(bytes);
+        try expectFullVersions(img, gpa);
+    }
+}
+
+test "a present but malformed dynamic tag is an error, not a fallback" {
+    const gpa = testing.allocator;
+    for (combos) |c| {
+        var spec = fullSpec(c);
+        spec.sections = true;
+        spec.verdefnum = elf.max_version_entries + 1;
         const bytes = try build(gpa, spec);
         defer gpa.free(bytes);
         const img = try elf.Image.parse(bytes);
         var defs = img.versionDefs();
-        try expectNull(try defs.next());
-        var needs = img.versionNeeds();
-        try expectNull(try needs.next());
-        try expectCopies(img, &.{}, 0);
-        const table = try img.dynamicSymbols();
-        try expectNull((try table.get(1)).version);
-        const i = try img.interface(gpa);
-        defer i.deinit(gpa);
-        try testing.expectEqual(@as(usize, 0), i.versions.len);
-        try expectStr("libfix.so.1", i.soname);
+        try testing.expectError(error.LimitExceeded, defs.next());
+        var rel_spec = fullSpec(c);
+        rel_spec.sections = true;
+        rel_spec.relasz = 1 << 40;
+        const bytes2 = try build(gpa, rel_spec);
+        defer gpa.free(bytes2);
+        const img2 = try elf.Image.parse(bytes2);
+        try testing.expectError(error.Unmapped, img2.copyRelocations());
     }
 }
 
@@ -1772,6 +1848,16 @@ fn corruptionFixtures(gpa: Allocator, out: *std.ArrayList([]u8)) !void {
         rel2_spec.hash = .none;
         rel2_spec.reloc = .rel;
         try out.append(gpa, try build(gpa, rel2_spec));
+        var min_spec = fullSpec(c);
+        min_spec.sections = true;
+        min_spec.omit_dyn_tables = true;
+        try out.append(gpa, try build(gpa, min_spec));
+        var min_rel = fullSpec(c);
+        min_rel.sections = true;
+        min_rel.omit_dyn_tables = true;
+        min_rel.hash = .none;
+        min_rel.reloc = .rel;
+        try out.append(gpa, try build(gpa, min_rel));
     }
 }
 
