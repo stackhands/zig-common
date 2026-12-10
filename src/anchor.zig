@@ -1192,6 +1192,7 @@ test "a root refuses a symlink and a planted destination" {
     var note: []u8 = "";
     var root = try open(gpa, base, .{}, &note);
     defer root.deinit();
+    try needRenameFlags(root.fd);
     try std.testing.expect(root.ancestors.len > 0);
 
     var why: atomic.Why = .{};
@@ -1274,6 +1275,7 @@ test "a landed rename undoes onto the recorded inode" {
     var note: []u8 = "";
     var root = try open(gpa, base, .{}, &note);
     defer root.deinit();
+    try needRenameFlags(root.fd);
     var why: atomic.Why = .{};
     defer why.deinit(gpa);
     try write(&root, "src", "body\n", null, .{}, &why);
@@ -1370,6 +1372,27 @@ fn expectIds(got: []const Id, want: []const Id) !void {
     for (want, got) |w, g| try std.testing.expect(w.eql(g));
 }
 
+/// Skips a test that needs `renameat2` flags the filesystem under `dir`
+/// does not offer. GPFS and NFS return `EINVAL` for `RENAME_NOREPLACE` and
+/// `RENAME_EXCHANGE`, and `writeAt` then refuses rather than plain-rename.
+fn needRenameFlags(dir: fd_t) !void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    for ([_][]const u8{ ".probe-a", ".probe-b" }) |name| {
+        const fd = try sys.openat(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+        sys.close(fd);
+    }
+    defer for ([_][]const u8{ ".probe-a", ".probe-b", ".probe-c" }) |name| {
+        if (sys.z(&zb, name)) |z| _ = linux.unlinkat(dir, z.ptr, 0) else |_| {}
+    };
+    const exchange = linux.renameat2(dir, ".probe-a", dir, ".probe-b", .{ .EXCHANGE = true });
+    const noreplace = linux.renameat2(dir, ".probe-a", dir, ".probe-c", .{ .NOREPLACE = true });
+    for ([_]usize{ exchange, noreplace }) |rc| switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .INVAL, .OPNOTSUPP, .NOSYS => return error.SkipZigTest,
+        else => _ = try sys.result(rc),
+    };
+}
+
 fn scratch(gpa: Allocator, label: []const u8) !struct { base: []u8, root: Root } {
     const base = try baseJoin(gpa, linux.getpid(), label);
     var zb: [sys.path_max:0]u8 = undefined;
@@ -1414,6 +1437,7 @@ test "a mismatched exchange is Torn and writeAt does not rename again" {
     defer gpa.free(box.base);
     defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
     defer box.root.deinit();
+    try needRenameFlags(box.root.fd);
     const src = try sys.openat(box.root.fd, "src", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
     try sys.writeAll(src, "SRC\n");
     sys.close(src);
@@ -1447,6 +1471,7 @@ test "a mismatched exchange leaves a planted temporary name in place" {
     defer gpa.free(box.base);
     defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
     defer box.root.deinit();
+    try needRenameFlags(box.root.fd);
     const dst = try sys.openat(box.root.fd, "live.lua", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
     try sys.writeAll(dst, "OLD\n");
     sys.close(dst);
@@ -1771,6 +1796,7 @@ test "writeAt uses the metadata source mode when opts.mode is null" {
     defer gpa.free(box.base);
     defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
     defer box.root.deinit();
+    try needRenameFlags(box.root.fd);
     const meta = try sys.openat(box.root.fd, "meta", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
     try sys.fchmod(meta, 0o700);
     sys.close(meta);
@@ -1870,6 +1896,7 @@ test "undo of an exchange is Torn when the destination inode was swapped" {
     defer gpa.free(box.base);
     defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
     defer box.root.deinit();
+    try needRenameFlags(box.root.fd);
     const src = try sys.openat(box.root.fd, "src", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
     try sys.writeAll(src, "SRC\n");
     sys.close(src);
@@ -1904,6 +1931,7 @@ test "writeAt accepts a 255-byte destination name" {
     defer gpa.free(box.base);
     defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
     defer box.root.deinit();
+    try needRenameFlags(box.root.fd);
     var name: [255]u8 = undefined;
     @memset(&name, 'n');
     const dest = name[0..];
@@ -1948,6 +1976,7 @@ test "writeAt leaves a pre-existing .zig-common.new byte for byte" {
     defer gpa.free(box.base);
     defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
     defer box.root.deinit();
+    try needRenameFlags(box.root.fd);
     const sibling = try sys.openat(box.root.fd, ".zig-common.new", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o640);
     try sys.writeAll(sibling, "keep-me\n");
     sys.close(sibling);
@@ -1970,6 +1999,7 @@ test "writeAt of .zig-common.new lands the new bytes" {
     defer gpa.free(box.base);
     defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
     defer box.root.deinit();
+    try needRenameFlags(box.root.fd);
     const existing = try sys.openat(box.root.fd, ".zig-common.new", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
     try sys.writeAll(existing, "old\n");
     sys.close(existing);
@@ -1998,6 +2028,7 @@ test "writeAt replaces a mode-0200 file and keeps mode 0200" {
     defer gpa.free(box.base);
     defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
     defer box.root.deinit();
+    try needRenameFlags(box.root.fd);
     const live = try sys.openat(box.root.fd, "live", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
     try sys.writeAll(live, "old\n");
     try sys.fchmod(live, 0o200);
@@ -2136,6 +2167,7 @@ test "an allocation failure does not leave an unlogged rename" {
     defer gpa.free(box.base);
     defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
     defer box.root.deinit();
+    try needRenameFlags(box.root.fd);
     const src = try sys.openat(box.root.fd, "src", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
     try sys.writeAll(src, "SRC\n");
     sys.close(src);
@@ -2168,6 +2200,7 @@ test "an allocation failure does not leave an unlogged exchange" {
     defer gpa.free(box.base);
     defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
     defer box.root.deinit();
+    try needRenameFlags(box.root.fd);
     const src = try sys.openat(box.root.fd, "src", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
     try sys.writeAll(src, "SRC\n");
     sys.close(src);
