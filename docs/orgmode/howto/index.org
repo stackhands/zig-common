@@ -17,5 +17,6 @@ The title names the task.
    keep-private-state-in-tmp
    compress-and-mark-logs
    match-python-output
+   read-an-elf-file
    upgrade-zig-common
 #+end_export

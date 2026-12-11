@@ -234,7 +234,7 @@ pub fn rewriteBinaryWithOptions(
         } else if (updated.count > 0 and updated.bytes.len < orig_len) {
             const aliased = if (parsed_elf) |e| e.dynstrRangeAliased(begin, end) else false;
             if (aliased) {
-                if (opts.allow_equal_len_slash_pad) {
+                if (opts.allow_equal_len_slash_pad and updated.count == 1) {
                     // Preserve exact byte length so tail-merged suffix offsets remain valid.
                     // Only pad when a single prefix occurrence sits before the aliased tail.
                     const first_new = std.mem.indexOf(u8, updated.bytes, new);
@@ -570,14 +570,24 @@ fn copyUserXattrs(a: Allocator, src: fsx.fd_t, dst: fsx.fd_t, source: []const u8
 }
 
 fn restoreAccess(a: Allocator, fd: fsx.fd_t, meta: atomic.Metadata, why: *[]const u8) Error!void {
-    if (linux.errno(atomic.ops.fchown(fd, meta.info.uid, meta.info.gid)) != .SUCCESS) {
-        why.* = "cannot preserve ownership of a rewritten file";
-        return error.Refused;
+    while (true) {
+        const e = linux.errno(atomic.ops.fchown(fd, meta.info.uid, meta.info.gid));
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) {
+            why.* = "cannot preserve ownership of a rewritten file";
+            return error.Refused;
+        }
+        break;
     }
     const mode = meta.info.perm();
-    if (linux.errno(atomic.ops.fchmod(fd, mode)) != .SUCCESS) {
-        why.* = "cannot preserve the mode of a rewritten file";
-        return error.Refused;
+    while (true) {
+        const e = linux.errno(atomic.ops.fchmod(fd, mode));
+        if (e == .INTR) continue;
+        if (e != .SUCCESS) {
+            why.* = "cannot preserve the mode of a rewritten file";
+            return error.Refused;
+        }
+        break;
     }
     var inner: atomic.Why = .{};
     const now = atomic.readAcls(a, fd, &inner) catch {
@@ -586,9 +596,14 @@ fn restoreAccess(a: Allocator, fd: fsx.fd_t, meta: atomic.Metadata, why: *[]cons
     };
     if (!now.eql(meta.acls)) {
         for (meta.acls.present, 0..) |present, i| if (present) |value| {
-            if (linux.errno(atomic.ops.fsetxattr(fd, atomic.acl_attributes[i], value)) != .SUCCESS) {
-                why.* = "cannot preserve access control of a rewritten file";
-                return error.Refused;
+            while (true) {
+                const e = linux.errno(atomic.ops.fsetxattr(fd, atomic.acl_attributes[i], value));
+                if (e == .INTR) continue;
+                if (e != .SUCCESS) {
+                    why.* = "cannot preserve access control of a rewritten file";
+                    return error.Refused;
+                }
+                break;
             }
             break;
         };
@@ -662,32 +677,40 @@ fn publish(a: Allocator, anchor: Anchor, names: []const []const u8, image: []con
     const sealing = window.ticket != null;
     const defer_dir: ?[]const u8 = if (sealing) parent else null;
     const fd = openAnchored(anchor, partial, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600) catch |err| {
-        window.finish(parent, why) catch {};
+        var cleanup_why: []const u8 = "";
+        window.finish(parent, &cleanup_why) catch {};
         return failOs(a, why, err, partial);
     };
+    var fd_open = true;
     var failed = true;
     defer if (failed) {
-        sys.close(fd);
+        if (fd_open) sys.close(fd);
         unlinkAnchored(anchor, partial, 0) catch {};
+        var cleanup_why: []const u8 = "";
+        window.finish(parent, &cleanup_why) catch {};
     };
     sys.writeAll(fd, image) catch |err| return failOs(a, why, err, partial);
     try punchZeros(a, fd, image, partial, why);
     try copyUserXattrs(a, src, fd, source, partial, why);
     try restoreAccess(a, fd, meta, why);
     if (opts.flush == .each) sys.fsync(fd) catch |err| return failOs(a, why, err, partial);
-    sys.close(fd);
+    fd_open = false;
+    if (sys.result(linux.close(fd))) |_| {} else |err| return failOs(a, why, err, partial);
     failed = false;
     renameAnchored(anchor, partial, ready) catch |err| {
-        window.finish(parent, why) catch {};
+        var cleanup_why: []const u8 = "";
+        window.finish(parent, &cleanup_why) catch {};
         return failOs(a, why, err, ready);
     };
     if (!sealing and opts.flush == .each) fsyncAnchored(anchor, parent) catch |err| {
         unlinkAnchored(anchor, ready, 0) catch {};
-        window.finish(parent, why) catch {};
+        var cleanup_why: []const u8 = "";
+        window.finish(parent, &cleanup_why) catch {};
         return failOs(a, why, err, parent);
     };
     commitNames(a, anchor, names, ready, defer_dir, opts, why) catch |err| {
-        window.finish(parent, why) catch {};
+        var cleanup_why: []const u8 = "";
+        window.finish(parent, &cleanup_why) catch {};
         return err;
     };
     return window.finish(parent, why);
@@ -823,7 +846,7 @@ fn linkAnchored(anchor: Anchor, old_path: []const u8, new_path: []const u8) !voi
     var zn: [sys.path_max:0]u8 = undefined;
     const left = try sys.z(&zo, old_p.name);
     const right = try sys.z(&zn, new_p.name);
-    if (linux.errno(linux.linkat(old_p.fd, left.ptr, new_p.fd, right.ptr, 0)) != .SUCCESS) return error.Unexpected;
+    _ = try sys.call(linux.linkat, .{ old_p.fd, left.ptr, new_p.fd, right.ptr, @as(u32, 0) });
 }
 
 fn symlinkAnchored(anchor: Anchor, target: []const u8, path: []const u8) !void {
@@ -833,7 +856,7 @@ fn symlinkAnchored(anchor: Anchor, target: []const u8, path: []const u8) !void {
     var zn: [sys.path_max:0]u8 = undefined;
     const text = try sys.z(&zt, target);
     const name = try sys.z(&zn, parent.name);
-    if (linux.errno(linux.symlinkat(text.ptr, parent.fd, name.ptr)) != .SUCCESS) return error.Unexpected;
+    _ = try sys.call(linux.symlinkat, .{ text.ptr, parent.fd, name.ptr });
 }
 
 fn fsyncAnchored(anchor: Anchor, path: []const u8) !void {
@@ -895,21 +918,36 @@ fn containsChunked(fd: fsx.fd_t, old: []const u8) !bool {
     var carry: [4096]u8 = undefined;
     var carry_len: usize = 0;
     var buf: [64 * 1024]u8 = undefined;
+    const max_carry = old.len - 1;
     while (true) {
-        const n = linux.read(fd, &buf, buf.len);
-        if (linux.errno(n) != .SUCCESS) return error.Unexpected;
+        const n = try sys.read(fd, &buf);
         if (n == 0) return false;
         if (std.mem.indexOf(u8, buf[0..n], old) != null) return true;
         if (carry_len > 0) {
-            var window: [4096 + 256]u8 = undefined;
+            var window: [4096 * 2]u8 = undefined;
             const take = @min(old.len, n);
             @memcpy(window[0..carry_len], carry[0..carry_len]);
             @memcpy(window[carry_len .. carry_len + take], buf[0..take]);
             if (std.mem.indexOf(u8, window[0 .. carry_len + take], old) != null) return true;
         }
-        const keep = @min(old.len - 1, n);
-        if (keep > 0) @memcpy(carry[0..keep], buf[n - keep .. n]);
-        carry_len = keep;
+        if (max_carry == 0) {
+            carry_len = 0;
+        } else if (n >= max_carry) {
+            @memcpy(carry[0..max_carry], buf[n - max_carry .. n]);
+            carry_len = max_carry;
+        } else {
+            const total = carry_len + n;
+            if (total > max_carry) {
+                const drop = total - max_carry;
+                const keep_old = carry_len - drop;
+                if (keep_old > 0) std.mem.copyForwards(u8, carry[0..keep_old], carry[drop..carry_len]);
+                @memcpy(carry[keep_old .. keep_old + n], buf[0..n]);
+                carry_len = max_carry;
+            } else {
+                @memcpy(carry[carry_len .. carry_len + n], buf[0..n]);
+                carry_len = total;
+            }
+        }
     }
 }
 
@@ -1407,4 +1445,75 @@ test "a prefix with no inner slash still falls back to NUL padding" {
     try std.testing.expectEqual(data.len, out.len);
     try std.testing.expectEqualStrings("/p:z", out[0..4]);
     try std.testing.expect(std.mem.allEqual(u8, out[4..], 0));
+}
+
+test "containsChunked handles long needles across 64 KiB chunk boundaries without overflow" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const path = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-chunked-{d}.bin", .{ cwd, linux.getpid() });
+    defer sys.unlinkat(fsx.cwd, path, 0) catch {};
+
+    const needle = try a.alloc(u8, 2500);
+    @memset(needle, 'A');
+    needle[0] = 'S';
+    needle[needle.len - 1] = 'E';
+
+    // Place needle spanning the 64 KiB read boundary.
+    const total: usize = 64 * 1024 + 4096;
+    const payload = try a.alloc(u8, total);
+    @memset(payload, 'x');
+    @memcpy(payload[64 * 1024 - 1200 .. 64 * 1024 - 1200 + needle.len], needle);
+
+    {
+        const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        defer sys.close(fd);
+        try sys.writeAll(fd, payload);
+    }
+    const rfd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDONLY }, 0);
+    defer sys.close(rfd);
+    try std.testing.expect(try containsChunked(rfd, needle));
+}
+
+test "rewriteBinaryWithOptions refuses multi-occurrence aliased dynstr even with slash padding" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Synthetic ELF64 with .dynstr containing two occurrences of /old/prefix
+    // and a DT_NEEDED suffix aliased at the tail "libfoo.so".
+    const dynstr = "\x00/old/prefix/a:/old/prefix/lib/libfoo.so\x00";
+    var buf = std.mem.zeroes([512]u8);
+    @memcpy(buf[0..4], "\x7fELF");
+    buf[4] = 2;
+    buf[5] = 1;
+    std.mem.writeInt(u16, buf[16..18], 3, .little);
+    std.mem.writeInt(u16, buf[18..20], 62, .little);
+    std.mem.writeInt(u64, buf[32..40], 64, .little);
+    std.mem.writeInt(u16, buf[54..56], 56, .little);
+    std.mem.writeInt(u16, buf[56..58], 2, .little);
+    std.mem.writeInt(u32, buf[64..68], 1, .little); // PT_LOAD
+    std.mem.writeInt(u64, buf[64 + 32 ..][0..8], 512, .little);
+    std.mem.writeInt(u32, buf[120..124], 2, .little); // PT_DYNAMIC
+    std.mem.writeInt(u64, buf[120 + 8 ..][0..8], 176, .little);
+    std.mem.writeInt(u64, buf[120 + 32 ..][0..8], 80, .little);
+    std.mem.writeInt(u64, buf[176..184], 5, .little); // DT_STRTAB
+    std.mem.writeInt(u64, buf[184..192], 256, .little);
+    std.mem.writeInt(u64, buf[192..200], 10, .little); // DT_STRSZ
+    std.mem.writeInt(u64, buf[200..208], dynstr.len, .little);
+    std.mem.writeInt(u64, buf[208..216], 15, .little); // DT_RPATH
+    std.mem.writeInt(u64, buf[216..224], 1, .little);
+    std.mem.writeInt(u64, buf[224..232], 1, .little); // DT_NEEDED
+    std.mem.writeInt(u64, buf[232..240], 31, .little); // "libfoo.so"
+    std.mem.writeInt(u64, buf[240..248], 0, .little); // DT_NULL
+    @memcpy(buf[256 .. 256 + dynstr.len], dynstr);
+
+    var why: []const u8 = "";
+    try std.testing.expectError(
+        error.Refused,
+        rewriteBinaryWithOptions(a, &buf, "/old/prefix", "/new", "libtest.so", .{ .allow_equal_len_slash_pad = true }, &why),
+    );
 }
