@@ -1347,6 +1347,7 @@ test "resolver follows the loader's search order" {
         .{ "/run", "libd.so" },
         .{ "/def", "libd.so" },
         .{ "/def", "libe.so" },
+        .{ "/inh", "libf.so" },
     } };
     const rp = [_][]const u8{ "/none", "/rp" };
     const inh = [_][]const u8{"/inh"};
@@ -1360,11 +1361,21 @@ test "resolver follows the loader's search order" {
     const r2 = elf.resolveNeeded("libb.so", only_rpath, fs, fsHolds).?;
     try testing.expectEqual(elf.Source.inherited_rpath, r2.source);
 
-    // DT_RUNPATH present: DT_RPATH of the object is ignored, and the
-    // run path comes after LD_LIBRARY_PATH.
+    const rf = elf.resolveNeeded("libf.so", only_rpath, fs, fsHolds).?;
+    try testing.expectEqualStrings("/inh", rf.dir);
+    try testing.expectEqual(elf.Source.inherited_rpath, rf.source);
+
+    // DT_RUNPATH present: no DT_RPATH is searched, neither the object's
+    // own nor an inherited one, and the run path comes after
+    // LD_LIBRARY_PATH.
     const both: elf.SearchPaths = .{ .rpath = &rp, .runpath = &run, .inherited_rpath = &inh, .ld_library_path = &llp, .defaults = &def };
     const r3 = elf.resolveNeeded("liba.so", both, fs, fsHolds).?;
-    try testing.expectEqualStrings("/inh", r3.dir);
+    try testing.expectEqualStrings("/llp", r3.dir);
+    try testing.expectEqual(elf.Source.ld_library_path, r3.source);
+    const r3b = elf.resolveNeeded("libb.so", both, fs, fsHolds).?;
+    try testing.expectEqualStrings("/llp", r3b.dir);
+    // libf.so is held by the inherited DT_RPATH directory alone.
+    try expectNull(elf.resolveNeeded("libf.so", both, fs, fsHolds));
     const r4 = elf.resolveNeeded("libc.so", both, fs, fsHolds).?;
     try testing.expectEqualStrings("/llp", r4.dir);
     try testing.expectEqual(elf.Source.ld_library_path, r4.source);
