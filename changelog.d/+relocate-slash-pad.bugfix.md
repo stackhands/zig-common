@@ -1,1 +1,0 @@
-Relocation keeps a shortened path at its length with redundant `/` after the new prefix, not NUL bytes. A program that holds a path with its length compiled in, such as `capnp` with its include directory, read the NULs as part of the path and failed (`NUL character in path component`) after `closure promote`. NUL padding is kept only where no `/` can go.
