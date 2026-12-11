@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 0.18.1 (2026-12-11)
+
+### Fixes
+
+- `relocate.replacePrefix` rewrites a prefix that follows an option directly, as in `-L/prefix/lib`, `-I/prefix/include` and `-Wl,-R/prefix/lib`. Such an occurrence used to be taken for the tail of a longer path and left alone, so pkg-config files, libtool archives and `*-config` scripts of a relocated tree kept the old prefix in their flags.
+
+
 ## 0.18.0 (2026-12-11)
 
 ### Features
