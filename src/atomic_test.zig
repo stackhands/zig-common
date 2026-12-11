@@ -12,6 +12,7 @@ const linux = std.os.linux;
 const atomic = @import("atomic.zig");
 const sys = @import("sys.zig");
 const fsx = @import("fsx.zig");
+const anchor = @import("anchor.zig");
 const test_support = @import("test_support.zig");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -1468,7 +1469,19 @@ test "a replacement does not gain the parent's default ACL" {
     const path = join(dir, "module.lua");
     writeFile(path, "old");
     if (!setPathXattr(dir, posix_default, accessAcl())) return error.SkipZigTest;
-    try write(path, "new", replace);
+    write(path, "new", replace) catch |failure| {
+        // GPFS stores the inherited ACL on the temporary file and refuses
+        // to remove it (EPERM). The write must then refuse and leave the
+        // old file, and nothing else, in place.
+        try testing.expectEqual(error.Refused, failure);
+        try testing.expectEqualStrings("old", readFile(path));
+        const dfd = try fsx.openDir(fsx.cwd, dir, false);
+        defer sys.close(dfd);
+        const left = try anchor.list(A, dfd);
+        try testing.expectEqual(@as(usize, 1), left.len);
+        try testing.expectEqualStrings("module.lua", left[0].name);
+        return;
+    };
     try testing.expectEqual(linux.E.NODATA, getPathErrno(path, names[POSIX]));
     try testing.expectEqualStrings("new", readFile(path));
 }

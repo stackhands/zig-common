@@ -541,6 +541,9 @@ test "acquire tightens existing owned lock files to mode 0600" {
     sys.close(gate);
     const sidecar = try sys.openat(dir, ".lock.posix", .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true }, 0o644);
     sys.close(sidecar);
+    // The umask decides what 0o644 at creation leaves; set it outright.
+    for ([_][:0]const u8{ ".lock", ".lock.posix" }) |name|
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(dir, name.ptr, 0o644)));
     try testing.expectEqual(@as(u32, 0o644), (try fsx.statAt(dir, ".lock", false)).perm());
     try testing.expectEqual(@as(u32, 0o644), (try fsx.statAt(dir, ".lock.posix", false)).perm());
 

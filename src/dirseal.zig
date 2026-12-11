@@ -16,6 +16,12 @@ pub const Error = error{ Refused, OutOfMemory };
 
 const default_acl = "system.posix_acl_default";
 
+/// When a seal's journal and directory are flushed. `each` flushes them
+/// as the seal is armed and committed, so a crash leaves a journal that
+/// restores the directory. `deferred` skips those flushes for a private
+/// tree that its caller flushes once before anyone else can see it.
+pub const Flush = enum { each, deferred };
+
 /// The mode and access lists recorded before a directory was made
 /// owner-writable. `name` is the journal's basename in the parent.
 pub const Ticket = struct {
@@ -24,6 +30,7 @@ pub const Ticket = struct {
     name: []const u8,
     a: Allocator,
     live: bool = true,
+    flush: Flush = .each,
 
     /// Free the lists and the journal name. The journal file stays.
     pub fn deinit(self: *Ticket) void {
@@ -66,6 +73,12 @@ pub fn openDirLong(path: []const u8, follow_last: bool) sys.Error!sys.fd_t {
 /// directory that holds it. Both stay open. Null when `fd` is already
 /// owner-writable and no journal names it.
 pub fn arm(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path: []const u8, why: *[]const u8) Error!?Ticket {
+    return armWith(a, fd, parent, name, path, .each, why);
+}
+
+/// `arm`, flushing the journal and the directories as `flush` says. The
+/// ticket carries `flush` to `commit`.
+pub fn armWith(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path: []const u8, flush: Flush, why: *[]const u8) Error!?Ticket {
     if (escapes(name)) {
         why.* = "a seal name escapes its directory";
         return error.Refused;
@@ -75,7 +88,9 @@ pub fn arm(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path:
         why.* = "a sealed directory is not a directory";
         return error.Refused;
     }
-    if (try load(a, parent, name, path, why)) |got| {
+    if (try load(a, parent, name, path, why)) |loaded| {
+        var got = loaded;
+        got.flush = flush;
         if (info.perm() & 0o200 == 0) {
             const parent_path = std.fs.path.dirname(path) orelse "/";
             _ = restoreOwnJournal(a, parent, parent_path, why) catch |err| {
@@ -83,7 +98,7 @@ pub fn arm(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path:
                 drop.deinit();
                 return err;
             };
-            fsyncAt(a, parent, parent_path, why) catch |err| {
+            flushAt(a, flush, parent, parent_path, why) catch |err| {
                 var drop = got;
                 drop.deinit();
                 return err;
@@ -112,7 +127,7 @@ pub fn arm(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path:
         a.free(journal);
         return err;
     };
-    writeJournal(a, parent, journal, body, held == null, path, why) catch |err| {
+    writeJournal(a, parent, journal, body, held == null, flush, path, why) catch |err| {
         acls.deinit(a);
         a.free(journal);
         if (held) |*h| h.release(why) catch {};
@@ -130,7 +145,7 @@ pub fn arm(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path:
         a.free(journal);
         return err;
     };
-    return .{ .mode = info.perm(), .acls = acls, .name = journal, .a = a };
+    return .{ .mode = info.perm(), .acls = acls, .name = journal, .a = a, .flush = flush };
 }
 
 /// Write `acls` onto `fd` without changing its mode.
@@ -143,13 +158,21 @@ pub fn syncFd(fd: sys.fd_t, path: []const u8, why: *[]const u8) Error!void {
     return fsyncAt(std.heap.page_allocator, fd, path, why);
 }
 
-/// Write the recorded lists, put the mode back, and write the lists again.
-/// A mode change replaces the lists, so the second write is the one that stays.
+/// Put the mode back, then write the recorded lists where they differ.
+/// The mode goes first: on GPFS and NFSv4 an unlisted ACL is a view
+/// derived from the mode, and comparing it under the temporary writable
+/// mode would write it as a stored ACL that cannot be removed again. A
+/// list write that recomputes the mode (a POSIX mask) gets the mode put
+/// back and the lists written once more.
 pub fn restore(a: Allocator, fd: sys.fd_t, ticket: *Ticket, path: []const u8, why: *[]const u8) Error!void {
-    try writeLists(a, fd, ticket.acls, path, why);
     try chmodAt(a, fd, ticket.mode, path, why);
     try writeLists(a, fd, ticket.acls, path, why);
-    const st = fsx.fstat(fd) catch |err| return osFail(a, err, path, why);
+    var st = fsx.fstat(fd) catch |err| return osFail(a, err, path, why);
+    if (st.perm() != ticket.mode) {
+        try chmodAt(a, fd, ticket.mode, path, why);
+        try writeLists(a, fd, ticket.acls, path, why);
+        st = fsx.fstat(fd) catch |err| return osFail(a, err, path, why);
+    }
     if (st.perm() != ticket.mode) {
         why.* = "the mode of a sealed directory did not round-trip";
         return error.Refused;
@@ -161,9 +184,9 @@ pub fn restore(a: Allocator, fd: sys.fd_t, ticket: *Ticket, path: []const u8, wh
 pub fn commit(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, ticket: *Ticket, path: []const u8, why: *[]const u8) Error!void {
     defer ticket.deinit();
     try restore(a, fd, ticket, path, why);
-    try fsyncAt(a, fd, path, why);
+    try flushAt(a, ticket.flush, fd, path, why);
     const parent_path = std.fs.path.dirname(path) orelse "/";
-    try dropJournal(a, parent, parent_path, ticket.name, why);
+    try dropJournal(a, parent, parent_path, ticket.name, ticket.flush, why);
 }
 
 /// Open `path` without following its final component. Null when the
@@ -295,7 +318,7 @@ pub fn restoreNamed(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const 
 pub fn dropNamed(a: Allocator, parent: sys.fd_t, name: []const u8, parent_path: []const u8, why: *[]const u8) Error!void {
     const journal = try sealFileName(a, name);
     defer a.free(journal);
-    try dropJournal(a, parent, parent_path, journal, why);
+    try dropJournal(a, parent, parent_path, journal, .each, why);
 }
 
 /// Flush `fd`. When a journal names `path`, restore that journal first.
@@ -551,7 +574,7 @@ fn parseSeal(a: Allocator, text: []const u8, why: *[]const u8) Error!struct { mo
     return .{ .mode = mode, .acls = acls };
 }
 
-fn writeJournal(a: Allocator, dir: sys.fd_t, name: []const u8, body: []const u8, sync_dir: bool, path: []const u8, why: *[]const u8) Error!void {
+fn writeJournal(a: Allocator, dir: sys.fd_t, name: []const u8, body: []const u8, sync_dir: bool, flush: Flush, path: []const u8, why: *[]const u8) Error!void {
     const tmp = std.fmt.allocPrint(a, ".{s}.{d}.{d}.tmp", .{ name, linux.getpid(), nextStamp() }) catch return error.OutOfMemory;
     defer a.free(tmp);
     const fd = sys.openat(dir, tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600) catch |err| return osFail(a, err, path, why);
@@ -560,14 +583,14 @@ fn writeJournal(a: Allocator, dir: sys.fd_t, name: []const u8, body: []const u8,
     errdefer unlinkAt(dir, tmp);
     sys.fchmod(fd, 0o600) catch |err| return osFail(a, err, path, why);
     sys.writeAll(fd, body) catch |err| return osFail(a, err, path, why);
-    try fsyncAt(a, fd, path, why);
+    try flushAt(a, flush, fd, path, why);
     open = false;
     closeOnce(fd) catch |err| return osFail(a, err, path, why);
     sys.renameat(dir, tmp, dir, name) catch |err| return osFail(a, err, path, why);
     if (sync_dir) {
         const parent_path = std.fs.path.dirname(path) orelse "/";
         _ = try restoreOwnJournal(a, dir, parent_path, why);
-        try fsyncAt(a, dir, parent_path, why);
+        try flushAt(a, flush, dir, parent_path, why);
     }
 }
 
@@ -643,33 +666,33 @@ fn fitPosixClassBits(bytes: []u8, mode: u32) void {
     }
 }
 
-fn dropJournal(a: Allocator, parent: sys.fd_t, parent_path: []const u8, journal: []const u8, why: *[]const u8) Error!void {
+fn dropJournal(a: Allocator, parent: sys.fd_t, parent_path: []const u8, journal: []const u8, flush: Flush, why: *[]const u8) Error!void {
     sys.unlinkat(parent, journal, 0) catch |err| switch (err) {
         error.NotFound => {
-            if (try restoreOwnJournal(a, parent, parent_path, why)) try fsyncAt(a, parent, parent_path, why);
+            if (try restoreOwnJournal(a, parent, parent_path, why)) try flushAt(a, flush, parent, parent_path, why);
             return;
         },
-        error.AccessDenied => return dropLocked(a, parent, parent_path, journal, why),
+        error.AccessDenied => return dropLocked(a, parent, parent_path, journal, flush, why),
         else => |e| return osFail(a, e, parent_path, why),
     };
     _ = try restoreOwnJournal(a, parent, parent_path, why);
-    try fsyncAt(a, parent, parent_path, why);
+    try flushAt(a, flush, parent, parent_path, why);
 }
 
-fn dropLocked(a: Allocator, parent: sys.fd_t, parent_path: []const u8, journal: []const u8, why: *[]const u8) Error!void {
+fn dropLocked(a: Allocator, parent: sys.fd_t, parent_path: []const u8, journal: []const u8, flush: Flush, why: *[]const u8) Error!void {
     const up = parentOf(parent_path) orelse {
         why.* = "a sealed directory has no parent";
         return error.Refused;
     };
     const gfd = openNoFollow(up.dir) catch |err| return osFail(a, err, up.dir, why);
     defer sys.close(gfd);
-    var ticket = (try arm(a, parent, gfd, up.name, parent_path, why)) orelse {
+    var ticket = (try armWith(a, parent, gfd, up.name, parent_path, flush, why)) orelse {
         sys.unlinkat(parent, journal, 0) catch |err| switch (err) {
             error.NotFound => return,
             else => |e| return osFail(a, e, parent_path, why),
         };
         _ = try restoreOwnJournal(a, parent, parent_path, why);
-        return fsyncAt(a, parent, parent_path, why);
+        return flushAt(a, flush, parent, parent_path, why);
     };
     sys.unlinkat(parent, journal, 0) catch |err| switch (err) {
         error.NotFound => {},
@@ -821,6 +844,12 @@ fn readOnce(a: Allocator, fd: sys.fd_t, path: []const u8, why: *[]const u8) Erro
         const rc = xattrGet(fd, name, &buf);
         const e = linux.errno(rc);
         if (e == .SUCCESS) {
+            // GPFS answers system.nfs4_acl for a directory with no stored
+            // ACL, as a view of the mode, and does not list it. Recorded
+            // and written back under another mode, that view would become
+            // a stored ACL that GPFS then refuses to remove. The mode
+            // carries it, so it is not part of the directory's lists.
+            if (isNfs4(name) and !listed[i]) continue;
             acls.present[i] = a.dupe(u8, buf[0..rc]) catch return error.OutOfMemory;
             continue;
         }
@@ -870,6 +899,11 @@ fn chmodAt(a: Allocator, fd: sys.fd_t, mode: u32, path: []const u8, why: *[]cons
         if (failed != .SUCCESS) return osErrno(a, failed, path, why);
         return;
     }
+}
+
+fn flushAt(a: Allocator, flush: Flush, fd: sys.fd_t, path: []const u8, why: *[]const u8) Error!void {
+    if (flush == .deferred) return;
+    return fsyncAt(a, fd, path, why);
 }
 
 fn fsyncAt(a: Allocator, fd: sys.fd_t, path: []const u8, why: *[]const u8) Error!void {
@@ -972,4 +1006,162 @@ test "dirseal holds a read-only directory, writes inside it, and restores its mo
     const f = try fsx.openRegular(fsx.cwd, target, false);
     defer sys.close(f.fd);
     try std.testing.expectEqualStrings("sealed\n", try fsx.readAll(a, f.fd, 64));
+}
+
+/// GPFS as measured on a cluster: with no stored ACL, `system.nfs4_acl`
+/// answers a view derived from the mode and nothing is listed. Writing
+/// that name stores an ACL, which is then listed as `system.gpfs_nfs4_acl`,
+/// and removing it is refused with EPERM.
+const GpfsVirtual = struct {
+    var keys: [16][2]u64 = undefined;
+    var vals: [16][64]u8 = undefined;
+    var lens: [16]usize = undefined;
+    var count: usize = 0;
+    var writes: usize = 0;
+
+    fn fail(e: linux.E) usize {
+        return @bitCast(-@as(isize, @backingInt(e)));
+    }
+    fn key(fd: sys.fd_t) [2]u64 {
+        const st = fsx.fstat(fd) catch unreachable;
+        return .{ st.dev, st.ino };
+    }
+    fn find(fd: sys.fd_t) ?usize {
+        const k = key(fd);
+        for (keys[0..count], 0..) |have, i| if (have[0] == k[0] and have[1] == k[1]) return i;
+        return null;
+    }
+    fn copy(buf: []u8, bytes: []const u8) usize {
+        @memcpy(buf[0..bytes.len], bytes);
+        return bytes.len;
+    }
+    fn list(fd: sys.fd_t, buf: []u8) usize {
+        if (find(fd) != null) return copy(buf, "system.gpfs_nfs4_acl\x00");
+        return 0;
+    }
+    fn get(fd: sys.fd_t, name: [:0]const u8, buf: []u8) usize {
+        const stored = find(fd);
+        if (std.mem.eql(u8, name, "system.nfs4_acl")) {
+            if (stored) |i| return copy(buf, vals[i][0..lens[i]]);
+            const st = fsx.fstat(fd) catch unreachable;
+            var tmp: [64]u8 = undefined;
+            return copy(buf, std.mem.print(&tmp, "derived {o}", .{st.perm()}) catch unreachable);
+        }
+        if (stored) |i| return copy(buf, vals[i][0..lens[i]]);
+        return fail(.NODATA);
+    }
+    fn set(fd: sys.fd_t, name: [:0]const u8, value: []const u8) usize {
+        if (!std.mem.eql(u8, name, "system.nfs4_acl")) return fail(.OPNOTSUPP);
+        writes += 1;
+        const i = find(fd) orelse blk: {
+            keys[count] = key(fd);
+            count += 1;
+            break :blk count - 1;
+        };
+        lens[i] = copy(&vals[i], value);
+        return 0;
+    }
+    fn remove(fd: sys.fd_t, name: [:0]const u8) usize {
+        _ = name;
+        if (find(fd) != null) return fail(.PERM);
+        return fail(.NODATA);
+    }
+};
+
+test "dirseal restores a GPFS directory without storing its mode-derived ACL" {
+    if (linux.geteuid() == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-dirseal-gpfs-{d}", .{ cwd, linux.getpid() });
+    const sub = try std.fmt.allocPrint(a, "{s}/locked", .{root});
+    var zb: [sys.path_max:0]u8 = undefined;
+    defer {
+        if (sys.z(&zb, sub)) |z| _ = linux.fchmodat(fsx.cwd, z.ptr, 0o755) else |_| {}
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    try atomic.makedirs(sub);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, sub)).ptr, 0o555)));
+
+    const old = atomic.ops.*;
+    defer atomic.ops.* = old;
+    GpfsVirtual.count = 0;
+    GpfsVirtual.writes = 0;
+    atomic.ops.flistxattr = GpfsVirtual.list;
+    atomic.ops.fgetxattr = GpfsVirtual.get;
+    atomic.ops.fsetxattr = GpfsVirtual.set;
+    atomic.ops.fremovexattr = GpfsVirtual.remove;
+
+    var why: []const u8 = "";
+    var hold = (try holdDirectory(a, sub, &why)).?;
+    const target = try std.fmt.allocPrint(a, "{s}/hello.txt", .{sub});
+    try writeHeld(a, hold.fd, target, "sealed\n", "test", .{}, &why);
+    hold.finish(sub, &why) catch |err| {
+        std.debug.print("finish: {s}\n", .{why});
+        return err;
+    };
+
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, sub, false)).perm());
+    try std.testing.expectEqual(@as(usize, 0), GpfsVirtual.writes);
+}
+
+test "a GPFS directory sealed while its sealed parent is held keeps no stored ACL" {
+    if (linux.geteuid() == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-dirseal-gpfs-nested-{d}", .{ cwd, linux.getpid() });
+    const parent_path = try std.fmt.allocPrint(a, "{s}/lib", .{root});
+    const child_path = try std.fmt.allocPrint(a, "{s}/lib/pkgconfig", .{root});
+    var zb: [sys.path_max:0]u8 = undefined;
+    defer {
+        if (sys.z(&zb, child_path)) |z| _ = linux.fchmodat(fsx.cwd, z.ptr, 0o755) else |_| {}
+        if (sys.z(&zb, parent_path)) |z| _ = linux.fchmodat(fsx.cwd, z.ptr, 0o755) else |_| {}
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    try atomic.makedirs(child_path);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, child_path)).ptr, 0o555)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, parent_path)).ptr, 0o555)));
+
+    const old = atomic.ops.*;
+    defer atomic.ops.* = old;
+    GpfsVirtual.count = 0;
+    GpfsVirtual.writes = 0;
+    atomic.ops.flistxattr = GpfsVirtual.list;
+    atomic.ops.fgetxattr = GpfsVirtual.get;
+    atomic.ops.fsetxattr = GpfsVirtual.set;
+    atomic.ops.fremovexattr = GpfsVirtual.remove;
+
+    var why: []const u8 = "";
+    const root_fd = try openDirLong(root, false);
+    defer sys.close(root_fd);
+    const parent_fd = try openDirLong(parent_path, false);
+    defer sys.close(parent_fd);
+    const child_fd = try openDirLong(child_path, false);
+    defer sys.close(child_fd);
+
+    // A deferred relocation holds lib writable while it seals pkgconfig:
+    // pkgconfig's journal is written into lib, and lib's own journal is
+    // put back on lib under lib's temporary writable mode.
+    var parent_ticket = (try armWith(a, parent_fd, root_fd, "lib", parent_path, .deferred, &why)).?;
+    var child_ticket = (armWith(a, child_fd, parent_fd, "pkgconfig", child_path, .deferred, &why) catch |err| {
+        std.debug.print("arm child: {s}\n", .{why});
+        return err;
+    }).?;
+    commit(a, child_fd, parent_fd, &child_ticket, child_path, &why) catch |err| {
+        std.debug.print("commit child: {s}\n", .{why});
+        return err;
+    };
+    commit(a, parent_fd, root_fd, &parent_ticket, parent_path, &why) catch |err| {
+        std.debug.print("commit parent: {s}\n", .{why});
+        return err;
+    };
+
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, parent_path, false)).perm());
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, child_path, false)).perm());
+    try std.testing.expectEqual(@as(usize, 0), GpfsVirtual.writes);
 }

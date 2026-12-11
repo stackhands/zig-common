@@ -29,6 +29,9 @@ pub const anchor = @import("anchor.zig");
 pub const syslog = @import("syslog.zig");
 /// ELF32 and ELF64 inspection, `.dynstr` alias detection, and EESSI path helpers.
 pub const elf = @import("elf.zig");
+/// ELF files read from a byte slice: dynamic section, symbols with versions,
+/// GNU properties, copy relocations, interface diff, loader-order resolver.
+pub const elfinfo = @import("elfinfo.zig");
 /// Temporary owner-writable sealing for read-only directories with ACL preservation.
 pub const dirseal = @import("dirseal.zig");
 /// Prefix relocation for staged and imported trees, with ELF `.dynstr` and `.pyc` guards.
@@ -47,4 +50,5 @@ test {
     _ = @import("state_test.zig");
     _ = @import("proc_test.zig");
     _ = @import("argparse_test.zig");
+    _ = @import("elfinfo_test.zig");
 }
