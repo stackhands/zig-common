@@ -2,6 +2,23 @@
 
 <!-- towncrier release notes start -->
 
+## 0.18.0 (2026-12-11)
+
+### Features
+
+- `elfinfo` reads ELF32 and ELF64 files, little and big endian, from a byte slice. It returns the program headers and the dynamic section found through `PT_DYNAMIC`: needed libraries, soname, `DT_RPATH` and `DT_RUNPATH` with their `$ORIGIN`, `$LIB` and `$PLATFORM` tokens, and `DT_FLAGS` and `DT_FLAGS_1`. Dynamic symbols are sized by `DT_HASH` or `DT_GNU_HASH` and carry their `DT_VERSYM` versions. Version definitions and needs, GNU properties, the build id and the copy relocations of an executable have readers of their own.
+
+  `Image.interface` and `diff` compare the exported symbols, object sizes and version definitions of two libraries. `resolveNeeded` returns the first directory that contains a needed soname, in the loader's search order, without touching the file system. `mapFile` maps a file read-only with a size limit. Every read is bounds checked, every offset sum is overflow checked and every count has a named cap. The existing `elf` module does not change.
+
+  The reader picks the dynamic tag or the section per item: `Image.dynamicSymbols`, `Image.versionDefs`, `Image.versionNeeds`, the symbol versions and `Image.copyRelocations` use `DT_SYMTAB`, `DT_VERDEF`, `DT_VERNEED`, `DT_VERSYM` and `DT_RELA`/`DT_REL` when the dynamic section has the tag, and the `.dynsym`, `SHT_GNU_verdef`, `SHT_GNU_verneed`, `SHT_GNU_versym` and linked `SHT_RELA`/`SHT_REL` sections when the tag is absent or the file has no `PT_DYNAMIC`. A present tag is never overridden, and a malformed one is an error. This reads files from tools that write a minimal dynamic section.
+- `relocate.Options.flush = .deferred` relocates a private tree, one that its caller moves into place only after relocation, without flushing each file: every read-only directory is sealed once for the whole relocation instead of once per rewritten or deleted file, and the filesystem is flushed once (`syncfs`) before `relocateTree` returns. On GPFS each flush costs about a second, and a closure of a few thousand files spent most of an hour in them. `dirseal.armWith` takes the same flush policy; `.each`, the default, keeps the per-file flushes.
+
+### Fixes
+
+- Relocation keeps a shortened path at its length with redundant `/` after the new prefix, not NUL bytes. A program that holds a path with its length compiled in, such as `capnp` with its include directory, read the NULs as part of the path and failed (`NUL character in path component`) after `closure promote`. NUL padding is kept only where no `/` can go.
+- dirseal no longer records the system.nfs4_acl that GPFS answers, unlisted, for a directory with no stored ACL. That answer is a view of the mode; written back while a sealed parent was held writable (as a deferred relocation does), it became a stored ACL that GPFS refuses to remove, and relocation failed with EPERM.
+
+
 ## 0.17.0 (2026-12-08)
 
 ### Fixes

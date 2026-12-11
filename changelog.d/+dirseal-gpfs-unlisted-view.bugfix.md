@@ -1,1 +1,0 @@
-dirseal no longer records the system.nfs4_acl that GPFS answers, unlisted, for a directory with no stored ACL. That answer is a view of the mode; written back while a sealed parent was held writable (as a deferred relocation does), it became a stored ACL that GPFS refuses to remove, and relocation failed with EPERM.
