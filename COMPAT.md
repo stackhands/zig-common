@@ -2,6 +2,7 @@
 
 | zig-common | Zig | tools built on it |
 |---|---|---|
+| 0.18.1 | 0.17.1 | eb-local and eb-staged-rebuild on their next releases (`relocate` rewrites a prefix that follows an option directly, as in `-L/prefix/lib`); eb-keep-logs and eessi-arch-guard build against it unchanged |
 | 0.18.0 | 0.17.1 | eb-staged-rebuild and eb-local on their next releases (`elfinfo` reads ELF32 and ELF64 files of either byte order: dynamic section, exported interface, copy relocations, `resolveNeeded`; `relocate` pads a shortened path with `/` in place of NUL bytes and takes a deferred flush; `dirseal` carries a `Flush` policy); eb-keep-logs and eessi-arch-guard build against it unchanged |
 | 0.17.0 | 0.17.1 | eb-local, eb-staged-rebuild, eb-keep-logs and eessi-arch-guard on their next releases (`mountinfo` and `time` shared modules, `fsx.ensureDir`, `relocate` and `dirseal` hardening, `elf` / `syslog` / `state` / `json` bounds checks, `docs/tools/test_export.py`); eb-keep-logs builds against it in CI |
 | 0.16.0 | 0.17.1 | eb-local, eb-keep-logs and eessi-arch-guard on their next releases (`atomicWriteAtWhy` reports a failed `atomicWriteAt` step with the OSError text Python prints; `fsx.DirIter` returns `error.Unexpected` for a malformed directory record); eb-keep-logs builds against it in CI |
