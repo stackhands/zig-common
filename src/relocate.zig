@@ -2,7 +2,8 @@
 //!
 //! Two relocation modes are supported:
 //! - `Mode.cstring_in_place`: exact in-place C-string shortening for binary
-//!   files (NUL-padding shortened strings), matching `eb-staged-rebuild`.
+//!   files. A shortened path keeps its length with redundant `/` after the
+//!   new prefix; NUL padding is the fallback where no `/` can go.
 //! - `Mode.elf_safe`: guards against two classes of binary corruption when
 //!   relocating arbitrary EasyBuild/EESSI closures:
 //!   1. Python `.pyc`/`.pyo` bytecode embeds `old` inside length-prefixed
@@ -168,6 +169,33 @@ fn equalLenSlashPad(a: Allocator, src: []const u8, prefix_len: usize, target_len
     return out;
 }
 
+/// Pad `src`, a rewritten string that holds `new`, to `target_len` with
+/// redundant `/` inside the path, so the string keeps its length. A program
+/// can hold a path with its length compiled in (a C++ string literal, a
+/// `kj::StringPtr`), and then reads NUL padding as part of the path: the
+/// slashes are the same path to the kernel. The padding goes right after
+/// `new` when a `/` follows it or the string ends there, and otherwise after
+/// the last `/` inside `new`, never after a leading one. Returns null when
+/// there is no such place.
+fn slashPadAfterPrefix(a: Allocator, src: []const u8, new: []const u8, target_len: usize) Allocator.Error!?[]u8 {
+    if (src.len > target_len) return null;
+    const at = std.mem.indexOf(u8, src, new) orelse return null;
+    const end = at + new.len;
+    const cut = if (end == src.len or src[end] == '/')
+        end
+    else blk: {
+        const last = std.mem.lastIndexOfScalar(u8, src[at..end], '/') orelse return null;
+        if (last == 0) return null;
+        break :blk at + last + 1;
+    };
+    const pad = target_len - src.len;
+    var out = try a.alloc(u8, target_len);
+    @memcpy(out[0..cut], src[0..cut]);
+    @memset(out[cut .. cut + pad], '/');
+    @memcpy(out[cut + pad ..], src[cut..]);
+    return out;
+}
+
 /// Rewrite NUL-terminated C strings inside binary `data` using `opts`.
 pub fn rewriteBinaryWithOptions(
     a: Allocator,
@@ -238,6 +266,14 @@ pub fn rewriteBinaryWithOptions(
                 }
                 why.* = try a.print("{s} tail-merges strings in .dynstr across {s}; rebuild required instead of in-place rewrite", .{ path, old });
                 return error.Refused;
+            }
+            if (opts.allow_equal_len_slash_pad) {
+                if (try slashPadAfterPrefix(a, updated.bytes, new, orig_len)) |padded| {
+                    @memcpy(buf[begin..end], padded);
+                    if (end == buf.len) break;
+                    begin = end + 1;
+                    continue;
+                }
             }
             @memcpy(buf[begin .. begin + updated.bytes.len], updated.bytes);
             buf[begin + updated.bytes.len] = 0;
@@ -1366,6 +1402,49 @@ test "a deferred relocation seals each read-only directory once and flushes once
     try std.testing.expectEqual(@as(usize, 4), dir_chmods[1]);
     try std.testing.expect(fsyncs[0] > 0);
     try std.testing.expectEqual(@as(usize, 0), fsyncs[1]);
+}
+
+test "a shortened path keeps its length with slashes, not NULs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var why: []const u8 = "";
+    const old = "/home/alice/eessi-workflow-installs/0123456789abcdef";
+    const new = "/project/team/eessi";
+    // A sized literal, a bare prefix, and a prefix followed by a separator.
+    const data = "x\x00" ++ old ++ "/include\x00" ++ old ++ "\x00LIBDIR=" ++ old ++ ":/usr\x00y";
+    const out = try rewriteBinary(a, data, old, new, "bin/capnp", &why);
+    try std.testing.expectEqual(data.len, out.len);
+    const pad = old.len - new.len;
+    var it = std.mem.splitScalar(u8, out, 0);
+    try std.testing.expectEqualStrings("x", it.next().?);
+    const first = it.next().?;
+    try std.testing.expectEqualStrings(new, first[0..new.len]);
+    try std.testing.expect(std.mem.allEqual(u8, first[new.len .. new.len + pad], '/'));
+    try std.testing.expectEqualStrings("/include", first[new.len + pad ..]);
+    const second = it.next().?;
+    try std.testing.expectEqual(old.len, second.len);
+    try std.testing.expectEqualStrings(new, second[0..new.len]);
+    try std.testing.expect(std.mem.allEqual(u8, second[new.len..], '/'));
+    // ':' follows the prefix: the padding goes after its last '/'.
+    const third = it.next().?;
+    try std.testing.expectEqualStrings("LIBDIR=/project/team/", third[0..21]);
+    try std.testing.expect(std.mem.allEqual(u8, third[21 .. 21 + pad], '/'));
+    try std.testing.expectEqualStrings("eessi:/usr", third[21 + pad ..]);
+    try std.testing.expectEqualStrings("y", it.next().?);
+    try std.testing.expect(std.mem.indexOf(u8, out[0 .. out.len - 2], "\x00\x00") == null);
+}
+
+test "a prefix with no inner slash still falls back to NUL padding" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var why: []const u8 = "";
+    const data = "/long/old/prefix:z\x00";
+    const out = try rewriteBinary(a, data, "/long/old/prefix", "/p", "lib/x.so", &why);
+    try std.testing.expectEqual(data.len, out.len);
+    try std.testing.expectEqualStrings("/p:z", out[0..4]);
+    try std.testing.expect(std.mem.allEqual(u8, out[4..], 0));
 }
 
 test "containsChunked handles long needles across 64 KiB chunk boundaries without overflow" {
