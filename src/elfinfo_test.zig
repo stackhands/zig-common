@@ -1395,7 +1395,8 @@ test "resolver follows the loader's search order" {
 
     var out: [3]?elf.Resolution = undefined;
     try elf.resolveAll(&out, &.{ "liba.so", "libz.so", "libe.so" }, both, fs, fsHolds);
-    try testing.expectEqualStrings("/inh", out[0].?.dir);
+    try testing.expectEqualStrings("/llp", out[0].?.dir);
+    try testing.expectEqual(elf.Source.ld_library_path, out[0].?.source);
     try expectNull(out[1]);
     try testing.expectEqualStrings("/def", out[2].?.dir);
     var small: [1]?elf.Resolution = undefined;
