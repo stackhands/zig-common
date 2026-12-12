@@ -119,8 +119,22 @@ pub fn prefixPair(a: Allocator, staged: []const u8, live: []const u8, why: *[]co
     return .{ .old = old, .new = new };
 }
 
+/// The bytes before `index` are an option that takes its path with no
+/// separator, as in `-L/dir`, `-I/dir` and `-Wl,-R/dir`: a `-` and letters,
+/// with no path character and no `/` before the `-`. Compiler and linker
+/// flags in pkg-config files, libtool archives, `*-config` scripts and
+/// CMake files carry a prefix this way.
+fn afterOption(data: []const u8, index: usize) bool {
+    var i = index;
+    while (i > 0 and std.ascii.isAlphabetic(data[i - 1])) i -= 1;
+    if (i == index or i == 0 or data[i - 1] != '-') return false;
+    i -= 1;
+    return i == 0 or (!pathChar(data[i - 1]) and data[i - 1] != '/');
+}
+
 /// Replace whole path-boundary occurrences of `old` with `new`. Inserted text
-/// is never scanned again.
+/// is never scanned again. An absolute `old` directly after an option, as in
+/// `-L/old/lib`, is an occurrence too.
 pub fn replacePrefix(a: Allocator, data: []const u8, old: []const u8, new: []const u8, why: *[]const u8) Error!struct { bytes: []u8, count: usize } {
     if (std.mem.eql(u8, old, new)) return .{ .bytes = try a.dupe(u8, data), .count = 0 };
     if (old.len == 0) {
@@ -137,7 +151,7 @@ pub fn replacePrefix(a: Allocator, data: []const u8, old: []const u8, new: []con
     while (index < data.len) {
         if (std.mem.startsWith(u8, data[index..], old)) {
             const after = index + old.len;
-            const left_ok = index == 0 or !pathChar(data[index - 1]);
+            const left_ok = index == 0 or !pathChar(data[index - 1]) or (old[0] == '/' and afterOption(data, index));
             const right_ok = after >= data.len or !pathChar(data[after]);
             if (left_ok and right_ok) {
                 try out.appendSlice(a, new);
@@ -1433,6 +1447,33 @@ test "a shortened path keeps its length with slashes, not NULs" {
     try std.testing.expectEqualStrings("eessi:/usr", third[21 + pad ..]);
     try std.testing.expectEqualStrings("y", it.next().?);
     try std.testing.expect(std.mem.indexOf(u8, out[0 .. out.len - 2], "\x00\x00") == null);
+}
+
+test "replacePrefix takes a prefix directly after an option and leaves a longer path alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var why: []const u8 = "";
+    const cases = [_]struct { in: []const u8, out: []const u8, n: usize }{
+        .{ .in = "Libs: -L/old/p/lib -lz", .out = "Libs: -L/new/q/lib -lz", .n = 1 },
+        .{ .in = "-I/old/p/include", .out = "-I/new/q/include", .n = 1 },
+        .{ .in = "dependency_libs=' -L/old/p/lib -R/old/p/lib'", .out = "dependency_libs=' -L/new/q/lib -R/new/q/lib'", .n = 2 },
+        .{ .in = "-Wl,-rpath,/old/p/lib -Wl,-R/old/p/lib", .out = "-Wl,-rpath,/new/q/lib -Wl,-R/new/q/lib", .n = 2 },
+        .{ .in = "-isystem/old/p/include", .out = "-isystem/new/q/include", .n = 1 },
+        .{ .in = "prefix=/old/p", .out = "prefix=/new/q", .n = 1 },
+        // A longer path that ends in the prefix, and a longer name, are other paths.
+        .{ .in = "/srv/copy/old/p/lib", .out = "/srv/copy/old/p/lib", .n = 0 },
+        .{ .in = "copy/old/p/lib", .out = "copy/old/p/lib", .n = 0 },
+        .{ .in = "a-L/old/p", .out = "a-L/old/p", .n = 0 },
+        .{ .in = "dir/-L/old/p", .out = "dir/-L/old/p", .n = 0 },
+        .{ .in = "-L/old/pq/lib", .out = "-L/old/pq/lib", .n = 0 },
+        .{ .in = "-/old/p", .out = "-/old/p", .n = 0 },
+    };
+    for (cases) |c| {
+        const got = try replacePrefix(a, c.in, "/old/p", "/new/q", &why);
+        try std.testing.expectEqualStrings(c.out, got.bytes);
+        try std.testing.expectEqual(c.n, got.count);
+    }
 }
 
 test "a prefix with no inner slash still falls back to NUL padding" {
