@@ -1920,9 +1920,9 @@ fn removeTree(gpa: Allocator, dir: fd_t, name: []const u8, retried: bool) (Error
     };
 }
 
-/// Set mode `0o700` on `dir/name` without following a symbolic link.
-/// A failure is ignored. The removal that needed the mode reports its
-/// own error if the directory is still unreachable.
+/// Set mode `0o700` on the directory `dir/name` without following a
+/// symbolic link. A failure is ignored. The removal that needed the mode
+/// reports its own error if the directory is still unreachable.
 fn chmodOwned(dir: fd_t, name: []const u8) void {
     var zb: [sys.path_max:0]u8 = undefined;
     const z = sys.z(&zb, name) catch return;
@@ -1932,9 +1932,24 @@ fn chmodOwned(dir: fd_t, name: []const u8) void {
         .NOSYS => {},
         else => return,
     }
-    const st = statAt(dir, name, false) catch return;
-    if (st.isLink()) return;
-    _ = linux.fchmodat(dir, z.ptr, 0o700);
+    chmodOwnedPinned(dir, name);
+}
+
+/// `chmodOwned` for a kernel with no `fchmodat2` (before Linux 6.6). The
+/// name is opened once, `O_PATH|O_NOFOLLOW|O_DIRECTORY`, which needs no
+/// permission on the directory itself and never opens a symbolic link. The
+/// mode is then set on that descriptor's inode through `/proc/self/fd`,
+/// so a symbolic link put at `name` after the open changes nothing: an
+/// lstat followed by `fchmodat` on the name would follow it. Without
+/// `/proc` the mode stays as it is.
+fn chmodOwnedPinned(dir: fd_t, name: []const u8) void {
+    const fd = sys.openat(dir, name, .{ .PATH = true, .NOFOLLOW = true, .DIRECTORY = true }, 0) catch return;
+    defer sys.close(fd);
+    const st = fstat(fd) catch return;
+    if (!st.isDir()) return;
+    var link_buf: [64]u8 = undefined;
+    const link = std.mem.printSentinel(&link_buf, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable;
+    _ = linux.fchmodat(linux.AT.FDCWD, link.ptr, 0o700);
 }
 
 /// Set the mode of the directory `dir/name` with `fchmodat`, which every
@@ -2005,6 +2020,33 @@ test "deleteTree removes a temporary directory that denies search" {
     const text = try readAll(gpa, kept.fd, 16);
     defer gpa.free(text);
     try std.testing.expectEqualStrings("keep\n", text);
+}
+
+test "chmodOwnedPinned opens a mode-000 directory and does not follow a symlink" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-chmod-pinned");
+    defer scratch.deinit();
+    defer {
+        setDirMode(scratch.fd, "locked", 0o700) catch {};
+        setDirMode(scratch.fd, "target", 0o700) catch {};
+    }
+    try mkdirAt(scratch.fd, "locked");
+    try setDirMode(scratch.fd, "locked", 0);
+    chmodOwnedPinned(scratch.fd, "locked");
+    try std.testing.expectEqual(@as(u32, 0o700), (try statAt(scratch.fd, "locked", false)).perm());
+
+    // A symbolic link at the name: its target keeps its mode.
+    try mkdirAt(scratch.fd, "target");
+    try setDirMode(scratch.fd, "target", 0o500);
+    _ = try sys.call(linux.symlinkat, .{ "target", scratch.fd, "link" });
+    chmodOwnedPinned(scratch.fd, "link");
+    try std.testing.expectEqual(@as(u32, 0o500), (try statAt(scratch.fd, "target", false)).perm());
+
+    // A regular file is not a directory to widen.
+    try putBytes(scratch.fd, "file", "x\n");
+    const before = (try statAt(scratch.fd, "file", false)).perm();
+    chmodOwnedPinned(scratch.fd, "file");
+    try std.testing.expectEqual(before, (try statAt(scratch.fd, "file", false)).perm());
 }
 
 test "DirIter starts from the first entry on a reused descriptor" {
