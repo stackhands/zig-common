@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 0.18.2 (2026-12-12)
+
+### Fixes
+
+- `elfinfo.resolveNeeded` searches no `DT_RPATH` for an object that has `DT_RUNPATH`: the inherited list is skipped along with the object's own, as the loader does.
+
+
 ## 0.18.1 (2026-12-11)
 
 ### Fixes
