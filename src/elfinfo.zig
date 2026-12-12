@@ -1933,15 +1933,15 @@ pub const Source = enum { rpath, inherited_rpath, ld_library_path, runpath, defa
 /// The directories the loader searches for the dependencies of one object,
 /// each list in order and with `$ORIGIN` already expanded by the caller.
 ///
-/// The order is that of ld.so(8): `DT_RPATH` of the object (only when the
-/// object has no `DT_RUNPATH`), then the `DT_RPATH` of the objects that
-/// loaded it up to the executable (`inherited_rpath`, nearest first; an
-/// ancestor's `DT_RPATH` applies to the whole dependency tree below it,
-/// unless that ancestor also has `DT_RUNPATH`, which the caller leaves out),
-/// then `LD_LIBRARY_PATH`, then `DT_RUNPATH` of the object (which applies to
+/// The order is that of ld.so(8): `DT_RPATH` of the object, then the
+/// `DT_RPATH` of the objects that loaded it up to the executable
+/// (`inherited_rpath`, nearest first; an ancestor's `DT_RPATH` applies to
+/// the whole dependency tree below it, unless that ancestor also has
+/// `DT_RUNPATH`, which the caller leaves out), then `LD_LIBRARY_PATH`, then `DT_RUNPATH` of the object (which applies to
 /// its direct dependencies only, never to theirs), then the default
-/// directories. The cache `ld.so.cache` has no place here: the caller's
-/// `defaults` may list what it holds.
+/// directories. An object with `DT_RUNPATH` searches no `DT_RPATH` at all,
+/// neither its own nor an inherited one. The cache `ld.so.cache` has no
+/// place here: the caller's `defaults` may list what it holds.
 pub const SearchPaths = struct {
     /// `DT_RPATH` entries, or null when the object has none. Ignored when
     /// `runpath` is non-null.
@@ -1949,6 +1949,8 @@ pub const SearchPaths = struct {
     /// `DT_RUNPATH` entries, or null when the object has none. A present
     /// but empty list still disables `rpath`.
     runpath: ?[]const []const u8 = null,
+    /// `DT_RPATH` entries of the loading objects, nearest first. Ignored
+    /// when `runpath` is non-null.
     inherited_rpath: []const []const u8 = &.{},
     ld_library_path: []const []const u8 = &.{},
     defaults: []const []const u8 = &.{},
@@ -1970,8 +1972,8 @@ pub fn resolveNeeded(
     if (std.mem.findScalar(u8, soname, '/') != null) return null;
     if (paths.runpath == null) {
         if (paths.rpath) |list| for (list) |d| if (holds(ctx, d, soname)) return .{ .dir = d, .source = .rpath };
+        for (paths.inherited_rpath) |d| if (holds(ctx, d, soname)) return .{ .dir = d, .source = .inherited_rpath };
     }
-    for (paths.inherited_rpath) |d| if (holds(ctx, d, soname)) return .{ .dir = d, .source = .inherited_rpath };
     for (paths.ld_library_path) |d| if (holds(ctx, d, soname)) return .{ .dir = d, .source = .ld_library_path };
     if (paths.runpath) |list| for (list) |d| if (holds(ctx, d, soname)) return .{ .dir = d, .source = .runpath };
     for (paths.defaults) |d| if (holds(ctx, d, soname)) return .{ .dir = d, .source = .default };
