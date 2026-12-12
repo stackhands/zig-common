@@ -656,8 +656,13 @@ fn commitNames(a: Allocator, anchor: Anchor, names: []const []const u8, ready: [
         if (opts.flush == .each and !heldDirectory(defer_dir, parent)) fsyncAnchored(anchor, parent) catch |err| return failOs(a, why, err, parent);
         return;
     }
-    for (names) |name| {
+    const ready_parent = std.fs.path.dirname(ready) orelse "/";
+    // The names beside the ready file go last. An interrupted commit then
+    // always leaves a name on the old inode in the ready file's own
+    // directory, which is what `recoverTree` requires before it applies one.
+    for ([_]bool{ false, true }) |beside| for (names) |name| {
         const parent = std.fs.path.dirname(name) orelse ".";
+        if (std.mem.eql(u8, parent, ready_parent) != beside) continue;
         const temporary = try std.fmt.allocPrint(a, "{s}/.{s}.{d}.ebsr-link", .{ parent, std.fs.path.basename(name), linux.getpid() });
         linkAnchored(anchor, ready, temporary) catch |err| return failOs(a, why, err, name);
         renameAnchored(anchor, temporary, name) catch |err| {
@@ -665,8 +670,7 @@ fn commitNames(a: Allocator, anchor: Anchor, names: []const []const u8, ready: [
             return failOs(a, why, err, name);
         };
         if (opts.flush == .each and !heldDirectory(defer_dir, parent)) fsyncAnchored(anchor, parent) catch |err| return failOs(a, why, err, parent);
-    }
-    const ready_parent = std.fs.path.dirname(ready) orelse "/";
+    };
     if (comptime atomic.replaceable) {
         if (opts.fail_ready_unlink) |f| if (f()) return failOs(a, why, error.AccessDenied, ready);
     }
@@ -982,13 +986,31 @@ fn recoverTree(a: Allocator, anchor: Anchor, opts: Options, why: *[]const u8) Er
     for (readies.items) |ready| {
         const inode = readyInode(ready) orelse continue;
         const parent = std.fs.path.dirname(ready) orelse ".";
+        const ready_info = statAnchored(anchor, ready, false) catch |err| switch (err) {
+            error.NotFound => continue,
+            else => return failOs(a, why, err, ready),
+        };
+        var names: std.ArrayList([]const u8) = .empty;
+        try namesOnInode(a, anchor, anchor.path, opts.skip_names, ready_info.dev, inode, ready, &names, why);
+        // Nothing in the tree is changed until the ready file passes
+        // `readyRefusal`: a file that fails it is left where it is.
+        var target: ?fsx.Stat = null;
+        var beside = false;
+        for (names.items) |name| {
+            if (target == null) target = statAnchored(anchor, name, false) catch |err| return failOs(a, why, err, name);
+            if (std.mem.eql(u8, std.fs.path.dirname(name) orelse ".", parent)) beside = true;
+        }
+        var links: u64 = 1;
+        if (ready_info.nlink != 1) {
+            links = 0;
+            try linksInTree(a, anchor, anchor.path, ready_info.dev, ready_info.ino, &links, why);
+        }
+        if (readyRefusal(ready_info, target, linux.geteuid(), links, beside)) |reason| {
+            why.* = try a.print("{s} is not a rewrite this user left unfinished ({s}); it is left in place and not applied: check it and remove it", .{ ready, reason });
+            return error.Refused;
+        }
         var window = try openWritable(a, anchor, parent, opts.flush, why);
         const defer_dir: ?[]const u8 = if (window.ticket != null) parent else null;
-        var names: std.ArrayList([]const u8) = .empty;
-        namesOnInode(a, anchor, anchor.path, opts.skip_names, inode, ready, &names, why) catch |err| {
-            window.finish(parent, why) catch {};
-            return err;
-        };
         if (names.items.len == 0) {
             discardPath(a, anchor, ready, why) catch |err| {
                 window.finish(parent, why) catch {};
@@ -1049,7 +1071,65 @@ fn sweepReady(a: Allocator, anchor: Anchor, root: []const u8, found: *std.ArrayL
     for (subdirs.items) |dir| try sweepReady(a, anchor, dir, found, keep_ready, why);
 }
 
-fn namesOnInode(a: Allocator, anchor: Anchor, root: []const u8, skip_names: []const []const u8, inode: u64, ready: []const u8, names: *std.ArrayList([]const u8), why: *[]const u8) Error!void {
+/// Why `recoverTree` does not act on a `.<inode>.ebsr-ready` file, or null
+/// when it does. A directory inside the tree can be writable by someone
+/// else, who can put a file of that name there, so the name alone proves
+/// nothing. `ready` is the file, `target` a name still on the inode the file
+/// is named for (null when none is left, and the only action is removing the
+/// leftover name), `links` the names inside the tree on the ready file's own
+/// inode, itself included, and `beside` whether one of the target's names is
+/// in the ready file's directory.
+///
+/// `publish` writes the ready file beside the first name of its group, gives
+/// it the owner of the file it replaces, and links it to every name before
+/// it removes it, the names beside it last. So a ready file is acted on
+/// only when:
+/// - it is a regular file owned by the effective user, or by the owner of
+///   the file it replaces, who can rewrite that file anyway; root also
+///   removes a leftover with no target for any owner;
+/// - every link to it is inside the tree, which for a link count of 1 is
+///   the file itself: a file linked in from elsewhere is not a rewrite;
+/// - it is on the device of its target and one of the target's names is in
+///   its own directory, where write access already allows replacing that
+///   name.
+fn readyRefusal(ready: fsx.Stat, target: ?fsx.Stat, euid: linux.uid_t, links: u64, beside: bool) ?[]const u8 {
+    if (!ready.isReg()) return "it is not a regular file";
+    if (ready.nlink == 0 or ready.nlink != links) return "it has hard links outside the tree";
+    const of = target orelse {
+        if (ready.uid != euid and euid != 0) return "another user owns it";
+        return null;
+    };
+    if (ready.uid != euid and ready.uid != of.uid) return "another user owns it";
+    if (ready.dev != of.dev) return "the file it names is on another file system";
+    if (!beside) return "the file it names is in another directory";
+    return null;
+}
+
+/// Count the regular files under `root` on device `dev` with inode `inode`,
+/// private names included.
+fn linksInTree(a: Allocator, anchor: Anchor, root: []const u8, dev: u64, inode: u64, count: *u64, why: *[]const u8) Error!void {
+    var subdirs: std.ArrayList([]const u8) = .empty;
+    {
+        const fd = openAnchored(anchor, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return failOs(a, why, err, root);
+        defer sys.close(fd);
+        var it = fsx.DirIter.init(a, fd) catch |err| return failOs(a, why, err, root);
+        defer it.deinit(a);
+        while (true) {
+            const entry = it.next() catch |err| return failOs(a, why, err, root);
+            const item = entry orelse break;
+            const child = try std.fs.path.join(a, &.{ root, item.name });
+            const info = statAnchored(anchor, child, false) catch continue;
+            if (info.isDir()) {
+                try subdirs.append(a, child);
+            } else if (info.isReg() and info.dev == dev and info.ino == inode) {
+                count.* += 1;
+            }
+        }
+    }
+    for (subdirs.items) |dir| try linksInTree(a, anchor, dir, dev, inode, count, why);
+}
+
+fn namesOnInode(a: Allocator, anchor: Anchor, root: []const u8, skip_names: []const []const u8, dev: u64, inode: u64, ready: []const u8, names: *std.ArrayList([]const u8), why: *[]const u8) Error!void {
     var subdirs: std.ArrayList([]const u8) = .empty;
     {
         const fd = openAnchored(anchor, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return failOs(a, why, err, root);
@@ -1070,10 +1150,10 @@ fn namesOnInode(a: Allocator, anchor: Anchor, root: []const u8, skip_names: []co
             }
             if (!std.mem.eql(u8, kind, "file")) continue;
             const info = statAnchored(anchor, child, false) catch continue;
-            if (info.isReg() and info.ino == inode) try names.append(a, child);
+            if (info.isReg() and info.dev == dev and info.ino == inode) try names.append(a, child);
         }
     }
-    for (subdirs.items) |dir| try namesOnInode(a, anchor, dir, skip_names, inode, ready, names, why);
+    for (subdirs.items) |dir| try namesOnInode(a, anchor, dir, skip_names, dev, inode, ready, names, why);
 }
 
 fn relocateAnchored(a: Allocator, base: Anchor, old: []const u8, new: []const u8, opts: Options, why: *[]const u8) Error!void {
@@ -1146,6 +1226,16 @@ fn relocateWalk(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, 
 }
 
 /// Rewrite all references to `old` inside `root` to `new`.
+/// Rewrite all references to `old` under `root`.
+///
+/// A rewrite that an earlier call left unfinished is finished first: a
+/// `.<inode>.ebsr-ready` file replaces the names on that inode. The file is
+/// applied only when the calling user (or the owner of the file it replaces)
+/// owns it, every hard link to it is inside the tree, and a name it replaces
+/// is in its own directory on the same file system. Any other file of that
+/// name is left where it is and the call is refused with its path in `why`,
+/// so that a file someone else put into a writable directory of the tree is
+/// never published.
 pub fn relocateTree(a: Allocator, root: []const u8, old: []const u8, new: []const u8, opts: Options, why: *[]const u8) Error!void {
     if (std.mem.eql(u8, old, new)) return;
     const fd = dirseal.openDirLong(root, false) catch |err| return failOs(a, why, err, root);
@@ -1557,4 +1647,102 @@ test "rewriteBinaryWithOptions refuses multi-occurrence aliased dynstr even with
         error.Refused,
         rewriteBinaryWithOptions(a, &buf, "/old/prefix", "/new", "libtest.so", .{ .allow_equal_len_slash_pad = true }, &why),
     );
+}
+
+fn syntheticStat(uid: linux.uid_t, nlink: u32, dev: u64, ino: u64) fsx.Stat {
+    const zero: fsx.Timestamp = .{ .sec = 0, .nsec = 0 };
+    return .{ .mode = fsx.S.IFREG | 0o644, .uid = uid, .gid = 100, .nlink = nlink, .size = 0, .atime = zero, .mtime = zero, .dev = dev, .ino = ino };
+}
+
+test "readyRefusal accepts only a ready file its writer could have left" {
+    const euid: linux.uid_t = 1000;
+    const target = syntheticStat(euid, 1, 7, 40);
+    const ready = syntheticStat(euid, 1, 7, 41);
+    try std.testing.expect(readyRefusal(ready, target, euid, 1, true) == null);
+    // An interrupted hard-link commit: every link is a name in the tree.
+    try std.testing.expect(readyRefusal(syntheticStat(euid, 3, 7, 41), target, euid, 3, true) == null);
+    // A leftover with no name on the old inode is removed.
+    try std.testing.expect(readyRefusal(ready, null, euid, 1, false) == null);
+
+    // Another user's file, with and without a target.
+    try std.testing.expect(readyRefusal(syntheticStat(1001, 1, 7, 41), target, euid, 1, true) != null);
+    try std.testing.expect(readyRefusal(syntheticStat(1001, 1, 7, 41), null, euid, 1, false) != null);
+    // Root restores another user's file and gives the ready file to that
+    // user; a third user's file is still refused.
+    const theirs = syntheticStat(1001, 1, 7, 40);
+    try std.testing.expect(readyRefusal(syntheticStat(1001, 1, 7, 41), theirs, 0, 1, true) == null);
+    try std.testing.expect(readyRefusal(syntheticStat(1002, 1, 7, 41), theirs, 0, 1, true) != null);
+    // A link from outside the tree.
+    try std.testing.expect(readyRefusal(syntheticStat(euid, 2, 7, 41), target, euid, 1, true) != null);
+    try std.testing.expect(readyRefusal(syntheticStat(euid, 2, 7, 41), null, euid, 1, false) != null);
+    // Another device, another directory, and a file that is not regular.
+    try std.testing.expect(readyRefusal(syntheticStat(euid, 1, 8, 41), target, euid, 1, true) != null);
+    try std.testing.expect(readyRefusal(ready, target, euid, 1, false) != null);
+    var directory = ready;
+    directory.mode = fsx.S.IFDIR | 0o755;
+    try std.testing.expect(readyRefusal(directory, target, euid, 1, true) != null);
+}
+
+fn writeTestFile(path: []const u8, body: []const u8) !void {
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    defer sys.close(fd);
+    try sys.writeAll(fd, body);
+}
+
+fn readTestFile(a: Allocator, path: []const u8) ![]u8 {
+    const f = try fsx.openRegular(fsx.cwd, path, false);
+    defer sys.close(f.fd);
+    return fsx.readAll(a, f.fd, 4096);
+}
+
+test "a ready file in another directory than its target is refused and left in place" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-relocate-planted-{d}", .{ cwd, linux.getpid() });
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try atomic.makedirs(try std.fmt.allocPrint(a, "{s}/bin", .{root}));
+    try atomic.makedirs(try std.fmt.allocPrint(a, "{s}/share/open", .{root}));
+
+    const python = try std.fmt.allocPrint(a, "{s}/bin/python", .{root});
+    try writeTestFile(python, "#!/home/a/eb/bin/sh\n");
+    const ino = (try fsx.statAt(fsx.cwd, python, false)).ino;
+    const planted = try std.fmt.allocPrint(a, "{s}/share/open/.{d}.ebsr-ready", .{ root, ino });
+    try writeTestFile(planted, "#!/bin/planted\n");
+
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, relocateTree(a, root, "/home/a/eb", "/apps/x/eb", .{}, &why));
+    try std.testing.expect(std.mem.indexOf(u8, why, planted) != null);
+    try std.testing.expect(std.mem.indexOf(u8, why, "another directory") != null);
+    try std.testing.expectEqualStrings("#!/home/a/eb/bin/sh\n", try readTestFile(a, python));
+    try std.testing.expectEqualStrings("#!/bin/planted\n", try readTestFile(a, planted));
+}
+
+test "a ready file beside its target finishes the interrupted rewrite" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-relocate-resume-{d}", .{ cwd, linux.getpid() });
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try atomic.makedirs(try std.fmt.allocPrint(a, "{s}/bin", .{root}));
+
+    const python = try std.fmt.allocPrint(a, "{s}/bin/python", .{root});
+    try writeTestFile(python, "#!/home/a/eb/bin/sh\n");
+    const ino = (try fsx.statAt(fsx.cwd, python, false)).ino;
+    const ready = try std.fmt.allocPrint(a, "{s}/bin/.{d}.ebsr-ready", .{ root, ino });
+    try writeTestFile(ready, "#!/apps/x/eb/bin/sh\n");
+
+    var why: []const u8 = "";
+    relocateTree(a, root, "/home/a/eb", "/apps/x/eb", .{}, &why) catch |err| {
+        std.debug.print("relocate: {s}\n", .{why});
+        return err;
+    };
+    try std.testing.expectEqualStrings("#!/apps/x/eb/bin/sh\n", try readTestFile(a, python));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, ready, false));
 }
