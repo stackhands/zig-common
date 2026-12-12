@@ -15,6 +15,7 @@ The destination is the old path or the fully copied path, never a partial tree.
 - Choose a metadata policy with [[zig:zig_common.fsx.MoveAcrossOptions]]:
   - =strict=: fail if an ACL form cannot be represented at the destination.
   - =portable=: keep bytes, owner and mode, and allow ACL downgrade when the destination does not support the source form.
+- Expect a copy of another user's file to lose its set-id bits. When the tool may not give a copy the source's owner, the copy belongs to the tool's user and is written without set-user-ID; without set-group-ID too when its group differs from the source's. [[zig:zig_common.fsx.setIdSafeMode]] is the rule, for files and directories.
 
 ** Steps
 

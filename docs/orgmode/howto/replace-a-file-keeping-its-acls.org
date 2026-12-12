@@ -26,6 +26,8 @@ A reader sees the old file or the new one, never a part of either, and never the
    | [[zig:zig_common.atomic.atomicWrite]]  | owner, group, mode and every ACL form, read back before the rename     | a file whose access must not change, or not be replaced |
    | [[zig:zig_common.fsx.replaceContents]] | mode, the most native ACL form, and the owner when the tool may set it | a file in a directory the tool holds open               |
 
+   When =replaceContents= may not set the owner, the new file belongs to the tool's user and does not get the old file's set-user-ID bit, nor its set-group-ID bit when the group differs ([[zig:zig_common.fsx.setIdSafeMode]]).
+
    The steps that follow use =atomicWrite=.
 
 2. Call it with a [[zig:zig_common.atomic.Why]], which receives the reason for any failure, and free that with =deinit=:

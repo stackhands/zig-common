@@ -897,9 +897,13 @@ pub fn writeAt(
         // A directory, fifo, socket or device is not exchanged.
         if (!st.isReg()) return changed(a, why, label);
     }
-    const mode: u32 = opts.mode orelse blk: {
+    // The file whose mode is copied with no chown to its owner: set when
+    // neither `opts.mode` nor `metadata` gives the mode.
+    var mode_from: ?fsx.Stat = null;
+    const wanted: u32 = opts.mode orelse blk: {
         if (metadata) |m| break :blk m.info.perm();
-        break :blk atomic.createMode(if (dest == .present) try statAt(dir, name) else null);
+        if (dest == .present) mode_from = try statAt(dir, name);
+        break :blk atomic.createMode(mode_from);
     };
     {
         const step = try a.print("{s}.write", .{opts.step});
@@ -930,6 +934,9 @@ pub fn writeAt(
         return failed;
     };
     const created = idOf(created_st);
+    // The new file belongs to this process. A set-id bit of a replaced file
+    // that another user or group owns is not carried over to it.
+    const mode: u32 = if (mode_from) |from| fsx.setIdSafeMode(wanted, from, created_st) else wanted;
     atomic.ops.created(fd);
     var open_fd = true;
     var renamed = false;

@@ -22,7 +22,9 @@ pub const GzipError = sys.Error || Allocator.Error || error{WriteFailed};
 /// Replace `dir/name` with `dir/name.gz`, as `gzip -9 name` does: the header
 /// carries the original name and modification time, the compressed file
 /// gets the original's owner (when this process may set it), permission
-/// bits and access and modification times, and the original is removed.
+/// bits (less the set-id bits `fsx.setIdSafeMode` drops when the owner or
+/// group could not be kept) and access and modification times, and the
+/// original is removed.
 /// A file with other hard links, a symbolic link, a non-regular file and an
 /// existing `name.gz` are refused, as gzip refuses them.
 /// The compressed bytes go to a temporary file, which is flushed, synced
@@ -152,7 +154,7 @@ pub fn gzipInPlaceAtStep(gpa: Allocator, io: Io, dir: fsx.fd_t, name: []const u8
         error.AccessDenied => {},
         else => return err,
     };
-    try sys.fchmod(dst, @intCast(src.stat.perm()));
+    try fsx.fchmodFrom(dst, src.stat);
     // `linux.futimens` takes `linux.timespec`. Where those seconds are
     // a 32-bit `isize`, a stamp past 2038 does not fit. `fsx.utimensAt` uses
     // `utimensat_time64` when `linux.SYS` has that field, and
