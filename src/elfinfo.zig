@@ -7,8 +7,8 @@
 //! offset plus size is computed with overflow-checked arithmetic. Every
 //! count is capped by a named constant (`max_program_headers`,
 //! `max_dynamic_entries`, `max_symbols`, `max_version_entries`,
-//! `max_relocations`, `max_notes`, `max_properties`, `max_section_headers`,
-//! `max_string_len`), so a hostile file ends in an error and never in an
+//! `max_version_lookup_steps`, `max_relocations`, `max_notes`,
+//! `max_properties`, `max_section_headers`, `max_string_len`), so a hostile file ends in an error and never in an
 //! unbounded allocation or loop. Nothing here allocates except `interface`,
 //! `diff` and `mapFile`, which say so. Strings and slices a reader returns
 //! point into the input and live as long as it.
@@ -114,6 +114,12 @@ pub const max_symbols = 1 << 20;
 /// Most version definitions, version needs and needed versions one walk
 /// visits. A symbol's version lookup is bounded by it.
 pub const max_version_entries = 4096;
+/// Most version entries that the version lookups of one walk visit in
+/// total: the symbols a `SymbolIter` returns, or the copy relocations a
+/// `CopyRelocIter` returns. One lookup visits up to `max_version_entries`
+/// entries and a table holds up to `max_symbols` symbols; without this cap
+/// a crafted file makes a walk visit their product.
+pub const max_version_lookup_steps = 1 << 22;
 /// Most relocation entries of `DT_RELA` and `DT_REL` together.
 pub const max_relocations = 1 << 22;
 /// Most notes one note segment or section yields.
@@ -1308,8 +1314,17 @@ pub const SymbolTable = struct {
     defs: VersionDefIter,
     needs: VersionNeedIter,
 
-    /// Symbol `index`; index 0 is the null symbol.
+    /// Symbol `index`; index 0 is the null symbol. One call visits at most
+    /// `max_version_entries` version entries. A caller that reads many
+    /// symbols walks the table with `iterator`, whose lookups share the
+    /// `max_version_lookup_steps` budget.
     pub fn get(self: SymbolTable, index: u32) Error!Symbol {
+        return self.getCounted(index, null);
+    }
+
+    /// `get`, adding the version entries visited to `total` and returning
+    /// `error.LimitExceeded` once it passes `max_version_lookup_steps`.
+    fn getCounted(self: SymbolTable, index: u32, total: ?*u64) Error!Symbol {
         if (index >= self.count) return error.Malformed;
         const img = self.image;
         const b = self.entries;
@@ -1340,7 +1355,7 @@ pub const SymbolTable = struct {
         var version: ?SymbolVersion = null;
         if (self.versym) |vs| {
             const raw = try img.read(vs, @as(u64, index) * 2, u16);
-            version = try self.resolveVersion(raw, defined);
+            version = try self.resolveVersion(raw, defined, total);
         }
         return .{
             .index = index,
@@ -1361,7 +1376,7 @@ pub const SymbolTable = struct {
         return .{ .table = self, .index = 1 };
     }
 
-    fn resolveVersion(self: SymbolTable, raw: u16, defined: bool) Error!SymbolVersion {
+    fn resolveVersion(self: SymbolTable, raw: u16, defined: bool, total: ?*u64) Error!SymbolVersion {
         const idx = raw & 0x7fff;
         var v: SymbolVersion = .{ .index = idx, .hidden = raw & 0x8000 != 0, .name = null, .file = null };
         if (idx <= 1) return v;
@@ -1371,6 +1386,7 @@ pub const SymbolTable = struct {
             while (try it.next()) |d| {
                 steps += 1;
                 if (steps > max_version_entries) return error.LimitExceeded;
+                try countLookupStep(total);
                 if (d.index == idx) {
                     v.name = d.name;
                     break;
@@ -1383,6 +1399,7 @@ pub const SymbolTable = struct {
                 while (try ait.next()) |a| {
                     steps += 1;
                     if (steps > max_version_entries) return error.LimitExceeded;
+                    try countLookupStep(total);
                     if (a.index == idx) {
                         v.name = a.name;
                         v.file = n.file;
@@ -1395,15 +1412,24 @@ pub const SymbolTable = struct {
     }
 };
 
+fn countLookupStep(total: ?*u64) Error!void {
+    const t = total orelse return;
+    t.* += 1;
+    if (t.* > max_version_lookup_steps) return error.LimitExceeded;
+}
+
 /// Walks a symbol table from index 1.
 pub const SymbolIter = struct {
     table: SymbolTable,
     index: u32,
+    /// The version entries the lookups of this walk have visited. Past
+    /// `max_version_lookup_steps`, `next` is `error.LimitExceeded`.
+    version_steps: u64 = 0,
 
     pub fn next(self: *SymbolIter) Error!?Symbol {
         if (self.index >= self.table.count) return null;
         defer self.index += 1;
-        return try self.table.get(self.index);
+        return try self.table.getCounted(self.index, &self.version_steps);
     }
 };
 
@@ -1747,6 +1773,9 @@ pub const CopyRelocIter = struct {
     dynsym_index: u32 = 0,
     sec_index: usize = 0,
     total: u64 = 0,
+    /// The version entries the symbol lookups of this walk have visited.
+    /// Past `max_version_lookup_steps`, `next` is `error.LimitExceeded`.
+    version_steps: u64 = 0,
 
     fn advance(self: *CopyRelocIter) Error!bool {
         self.pos = 0;
@@ -1807,7 +1836,7 @@ pub const CopyRelocIter = struct {
             const kind: u64 = if (wide) info & 0xffffffff else info & 0xff;
             if (kind != self.copy_type) continue;
             if (sym >= self.syms.count) return error.Malformed;
-            const s = try self.syms.get(@intCast(sym));
+            const s = try self.syms.getCounted(@intCast(sym), &self.version_steps);
             return .{ .symbol_index = s.index, .name = s.name, .offset = offset, .size = s.size };
         }
     }

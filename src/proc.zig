@@ -129,6 +129,8 @@ const PathUnset = enum {
 const EmptyPath = enum {
     return_none,
     search_cwd,
+    /// An empty entry is passed over, and so is an empty path.
+    skip,
 };
 
 const ResultPath = enum {
@@ -156,12 +158,23 @@ const WhichOptions = struct {
     slash_split_join: bool = false,
 };
 
-/// Search `path_env` (colon-separated, an empty entry meaning the current
-/// directory, as execvp does) for an executable regular file `name`.
-/// Returns an absolute path to it, without resolving symbolic links, or
-/// null. A name containing '/' is not looked up.
+/// Search `path_env` (colon-separated) for an executable regular file
+/// `name`. Returns an absolute path to it, without resolving symbolic
+/// links, or null. A name containing '/' is not looked up.
+///
+/// An empty entry, as in `/usr/bin:` or `::`, is skipped. execvp reads one
+/// as the working directory; a tool that runs in a directory other users
+/// can write to must not take its programs from there because of a stray
+/// colon. A relative entry that is not empty, such as `bin` or `.`, is
+/// still searched from the working directory: a caller that wants none
+/// passes absolute entries only. `whichShutil` keeps Python's reading of
+/// an empty entry.
 pub fn which(gpa: Allocator, name: []const u8, path_env: []const u8) Allocator.Error!?[]u8 {
-    return whichWithOptions(gpa, std.Io.Dir.cwd().handle, name, path_env, .{ .empty_path = .search_cwd });
+    return whichAt(gpa, std.Io.Dir.cwd().handle, name, path_env);
+}
+
+fn whichAt(gpa: Allocator, cwd_dir: fsx.fd_t, name: []const u8, path_env: []const u8) Allocator.Error!?[]u8 {
+    return whichWithOptions(gpa, cwd_dir, name, path_env, .{ .empty_path = .skip });
 }
 
 fn isExecutableAt(cwd_dir: fsx.fd_t, path: []const u8, check: ExecutableCheck) bool {
@@ -239,6 +252,7 @@ fn whichWithOptions(gpa: Allocator, cwd_dir: fsx.fd_t, name: []const u8, path_en
     if (path.len == 0 and opts.empty_path == .return_none) return null;
     var it = std.mem.splitScalar(u8, path, ':');
     while (it.next()) |dir_raw| {
+        if (dir_raw.len == 0 and opts.empty_path == .skip) continue;
         const cand = try candidatePath(gpa, dir_raw, name, opts);
         defer gpa.free(cand);
         if (!isExecutableAt(cwd_dir, cand, opts.executable_check)) continue;
@@ -295,7 +309,8 @@ pub fn whichShutil(gpa: Allocator, name: []const u8, path_env: ?[]const u8) Allo
 /// Resolve an executable name to an absolute path. A name with '/' is treated
 /// as a path and returned as an absolute path when it names an executable
 /// regular file; other names are looked up in `path_env`, or in
-/// "/bin:/usr/bin" when `path_env` is null.
+/// "/bin:/usr/bin" when `path_env` is null, as `which` does: an empty
+/// entry of `path_env` is skipped and is not the working directory.
 pub fn resolveExecutable(gpa: Allocator, name: []const u8, path_env: ?[]const u8) Allocator.Error!?[]u8 {
     if (name.len == 0) return null;
     if (std.mem.findScalar(u8, name, '/') == null) return which(gpa, name, path_env orelse "/bin:/usr/bin");
@@ -1209,6 +1224,37 @@ test "whichShutil covers an empty PATH, an empty entry, and slash paths" {
             },
         }
     }
+}
+
+test "which skips an empty PATH entry and still searches a relative one" {
+    const gpa = std.testing.allocator;
+    const fixture = try makeExecFixture(gpa, "which-empty-entry");
+    defer fixture.deinit(gpa);
+    const dir = try fsx.openDir(fsx.cwd, fixture.base, false);
+    defer sys.close(dir);
+
+    // The working directory of these lookups holds tool.sh: the old
+    // reading of an empty entry finds it there.
+    const old = (try whichWithOptions(gpa, dir, "tool.sh", ":", .{ .empty_path = .search_cwd })).?;
+    defer gpa.free(old);
+    try std.testing.expectEqualStrings(fixture.exe_path, old);
+
+    for ([_][]const u8{ "", ":", "::", "/nonexistent-zig-common:", ":/nonexistent-zig-common" }) |path| {
+        try std.testing.expectEqual(@as(?[]u8, null), try whichAt(gpa, dir, "tool.sh", path));
+    }
+    // An absolute entry beside an empty one is still searched.
+    const mixed = try std.fmt.allocPrint(gpa, ":{s}:", .{fixture.base});
+    defer gpa.free(mixed);
+    const found = (try whichAt(gpa, dir, "tool.sh", mixed)).?;
+    defer gpa.free(found);
+    try std.testing.expectEqualStrings(fixture.exe_path, found);
+    // A relative entry that is not empty names the working directory.
+    const dot = (try whichAt(gpa, dir, "tool.sh", ".")).?;
+    defer gpa.free(dot);
+    try std.testing.expectEqualStrings(fixture.exe_path, dot);
+
+    try std.testing.expectEqual(@as(?[]u8, null), try which(gpa, "sh", ""));
+    try std.testing.expectEqual(@as(?[]u8, null), try resolveExecutable(gpa, "no-such-zig-common-tool", ":"));
 }
 
 test "which keeps a symlink in a relative PATH entry" {

@@ -64,6 +64,8 @@ Error set: [[zig:zig_common.fsx.Error]] (alias of [[zig:zig_common.sys.Error]]).
 | [[zig:zig_common.fsx.readAll]]              | [[zig:zig_common.fsx.Error]], =Allocator.Error=, =error{StreamTooLong}= |
 | [[zig:zig_common.fsx.moveAcross]]           | [[zig:zig_common.fsx.Error]], =Allocator.Error=                   |
 | [[zig:zig_common.fsx.replaceContents]]      | [[zig:zig_common.fsx.Error]], =Allocator.Error=                   |
+| [[zig:zig_common.fsx.setIdSafeMode]]        | none                                                              |
+| [[zig:zig_common.fsx.fchmodFrom]]           | [[zig:zig_common.fsx.Error]]                                      |
 | [[zig:zig_common.fsx.entryType]]            | [[zig:zig_common.fsx.Error]]                                      |
 | [[zig:zig_common.fsx.deleteTree]]           | [[zig:zig_common.fsx.Error]], =Allocator.Error=                   |
 | [[zig:zig_common.fsx.tempTag]]              | [[zig:zig_common.fsx.Error]], =Allocator.Error=                   |

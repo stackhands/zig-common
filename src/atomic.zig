@@ -474,7 +474,10 @@ fn umaskFromProc() ?u32 {
 }
 
 /// Mode for a new file: an existing file's mode, otherwise 0644 less the
-/// umask. A symbolic link is not a mode to copy.
+/// umask. A symbolic link is not a mode to copy. The mode of an existing
+/// file includes its set-id bits: a caller that creates the new file as
+/// itself, with no chown to the existing owner, passes the result through
+/// `fsx.setIdSafeMode` with the stat of the file it created.
 pub fn createMode(existing: ?fsx.Stat) u32 {
     if (existing) |st| if (!st.isLink()) return st.perm();
     return 0o644 & ~currentUmask();
