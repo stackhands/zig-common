@@ -1724,6 +1724,36 @@ test "caps: program headers, dynamic entries, symbols, versions, notes, strings"
     try testing.expectEqual(elf.max_string_len, (try (try (try elf.Image.parse(b9)).dynamic()).?.soname()).?.len);
 }
 
+test "caps: the version lookups of one walk share a budget" {
+    const gpa = testing.allocator;
+    var spec = fullSpec(combos[0]);
+    spec.reloc = .rela;
+    const bytes = try build(gpa, spec);
+    defer gpa.free(bytes);
+    const img = try elf.Image.parse(bytes);
+    const table = try img.dynamicSymbols();
+
+    // A whole walk of the fixture stays far below the cap and counts.
+    var it = table.iterator();
+    while (try it.next()) |_| {}
+    try testing.expect(it.version_steps > 0);
+    try testing.expect(it.version_steps < elf.max_version_lookup_steps);
+
+    // With the budget spent, the first versioned symbol ends the walk.
+    var spent = table.iterator();
+    spent.version_steps = elf.max_version_lookup_steps;
+    try testing.expectError(error.LimitExceeded, spent.next());
+
+    // A single lookup has no shared budget.
+    try expectStr("GLIBC_2.2.5", (try findSymbol(table, "printf")).version.?.name);
+
+    // `environ`, the copied symbol, has no version to look up; the budget
+    // of the relocation walk is the same field.
+    var copies = try img.copyRelocations();
+    copies.version_steps = elf.max_version_lookup_steps;
+    try testing.expectEqualStrings("environ", (try copies.next()).?.name);
+}
+
 test "a relocation table that leaves its segment is unmapped, a GNU hash with absurd buckets is capped" {
     const gpa = testing.allocator;
     var spec = fullSpec(combos[0]);

@@ -3,6 +3,15 @@
 //! put back afterwards does not put the list back. The mode and the lists
 //! are written to a journal beside the directory before the write bit is
 //! added, and the directory is flushed only after both are restored.
+//!
+//! The journal of directory `NAME` is `.NAME.ebsr-seal` in its parent,
+//! created with mode 0600. A journal is read back only when it is a regular
+//! file, not reached through a symlink, owned by the effective user, with
+//! one hard link and no write bit for group or others, and only the
+//! permission bits (07777) of its mode are restored. Any other file of
+//! that name is neither applied nor removed: the call that met it returns
+//! `error.Refused` and names it, because a user with write access to the
+//! parent could otherwise grant themselves access to the directory.
 const std = @import("std");
 const linux = std.os.linux;
 const sys = @import("sys.zig");
@@ -479,7 +488,8 @@ fn prepareParent(a: Allocator, parent_fd: sys.fd_t, child_path: []const u8, why:
 
 fn load(a: Allocator, parent: sys.fd_t, name: []const u8, path: []const u8, why: *[]const u8) Error!?Ticket {
     const journal = try sealFileName(a, name);
-    const fd = sys.openat(parent, journal, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0) catch |err| switch (err) {
+    // NONBLOCK: a FIFO of that name does not hold the open.
+    const fd = sys.openat(parent, journal, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| switch (err) {
         error.NotFound => {
             a.free(journal);
             return null;
@@ -490,6 +500,15 @@ fn load(a: Allocator, parent: sys.fd_t, name: []const u8, path: []const u8, why:
         },
     };
     defer sys.close(fd);
+    const st = fsx.fstat(fd) catch |err| {
+        a.free(journal);
+        return osFail(a, err, path, why);
+    };
+    if (journalRefusal(st, linux.geteuid())) |reason| {
+        defer a.free(journal);
+        why.* = std.fmt.allocPrint(a, "the journal {s} beside {s} is not a seal this user wrote ({s}); it is left in place and not applied: check it and remove it", .{ journal, path, reason }) catch return error.OutOfMemory;
+        return error.Refused;
+    }
     const text = fsx.readAll(a, fd, 1 << 20) catch |err| {
         a.free(journal);
         return osFail(a, err, path, why);
@@ -500,6 +519,20 @@ fn load(a: Allocator, parent: sys.fd_t, name: []const u8, path: []const u8, why:
         return err;
     };
     return .{ .mode = parsed.mode, .acls = parsed.acls, .name = journal, .a = a };
+}
+
+/// Why a journal is not honoured, or null when it is. The journal sits in
+/// the parent of the directory it names, and its content becomes that
+/// directory's mode and access lists. Someone else with write access to the
+/// parent can put a file of that name there, so a journal counts only when
+/// it is what `writeJournal` leaves: a regular file of the effective user,
+/// with one link, that neither group nor others can write.
+fn journalRefusal(st: fsx.Stat, euid: linux.uid_t) ?[]const u8 {
+    if (!st.isReg()) return "it is not a regular file";
+    if (st.uid != euid) return "another user owns it";
+    if (st.nlink != 1) return "it has more than one hard link";
+    if (st.perm() & 0o022 != 0) return "group or others can write it";
+    return null;
 }
 
 fn formatSeal(a: Allocator, mode: u32, acls: atomic.Acls) Error![]u8 {
@@ -571,7 +604,8 @@ fn parseSeal(a: Allocator, text: []const u8, why: *[]const u8) Error!struct { mo
         why.* = "a sealed directory journal is unreadable";
         return error.Refused;
     };
-    return .{ .mode = mode, .acls = acls };
+    // Permission bits only: a journal never carries file type bits to chmod.
+    return .{ .mode = mode & 0o7777, .acls = acls };
 }
 
 fn writeJournal(a: Allocator, dir: sys.fd_t, name: []const u8, body: []const u8, sync_dir: bool, flush: Flush, path: []const u8, why: *[]const u8) Error!void {
@@ -1164,4 +1198,100 @@ test "a GPFS directory sealed while its sealed parent is held keeps no stored AC
     try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, parent_path, false)).perm());
     try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, child_path, false)).perm());
     try std.testing.expectEqual(@as(usize, 0), GpfsVirtual.writes);
+}
+
+fn journalStat(uid: linux.uid_t, mode: u32, nlink: u32) fsx.Stat {
+    const zero: fsx.Timestamp = .{ .sec = 0, .nsec = 0 };
+    return .{ .mode = mode, .uid = uid, .gid = 100, .nlink = nlink, .size = 0, .atime = zero, .mtime = zero };
+}
+
+test "journalRefusal honours only a private single-link file of the effective user" {
+    const reg = fsx.S.IFREG;
+    try std.testing.expect(journalRefusal(journalStat(1000, reg | 0o600, 1), 1000) == null);
+    try std.testing.expect(journalRefusal(journalStat(1000, reg | 0o644, 1), 1000) == null);
+    try std.testing.expect(journalRefusal(journalStat(0, reg | 0o600, 1), 0) == null);
+    // Another user's file, for an ordinary user and for root.
+    try std.testing.expect(journalRefusal(journalStat(1001, reg | 0o600, 1), 1000) != null);
+    try std.testing.expect(journalRefusal(journalStat(1001, reg | 0o600, 1), 0) != null);
+    try std.testing.expect(journalRefusal(journalStat(1000, reg | 0o600, 2), 1000) != null);
+    try std.testing.expect(journalRefusal(journalStat(1000, reg | 0o620, 1), 1000) != null);
+    try std.testing.expect(journalRefusal(journalStat(1000, reg | 0o602, 1), 1000) != null);
+    try std.testing.expect(journalRefusal(journalStat(1000, fsx.S.IFDIR | 0o700, 1), 1000) != null);
+}
+
+test "parseSeal keeps only the permission bits of a journal's mode" {
+    var why: []const u8 = "";
+    // 0o140777: file type bits above the permission bits.
+    const parsed = try parseSeal(std.testing.allocator, "ebsr-seal 1\nmode 49663\n0 -\n1 -\n2 -\n", &why);
+    defer parsed.acls.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u32, 0o777), parsed.mode);
+}
+
+const PlantedJournal = enum { group_writable, hard_linked, symlink };
+
+test "a journal that is not a private file of this user is refused and left in place" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    var zb: [sys.path_max:0]u8 = undefined;
+    var zo: [sys.path_max:0]u8 = undefined;
+    for ([_]PlantedJournal{ .group_writable, .hard_linked, .symlink }) |case| {
+        const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-dirseal-planted-{d}-{s}", .{ cwd, linux.getpid(), @tagName(case) });
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+        const sub = try std.fmt.allocPrint(a, "{s}/shared", .{root});
+        try atomic.makedirs(sub);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, sub)).ptr, 0o750)));
+        // The journal asks for a world-writable directory.
+        const body = "ebsr-seal 1\nmode 511\n0 -\n1 -\n2 -\n";
+        const journal = try std.fmt.allocPrint(a, "{s}/.shared.ebsr-seal", .{root});
+        const other = try std.fmt.allocPrint(a, "{s}/elsewhere", .{root});
+        const written = if (case == .symlink) other else journal;
+        {
+            const fd = try sys.openat(fsx.cwd, written, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+            defer sys.close(fd);
+            try sys.writeAll(fd, body);
+            if (case == .group_writable) try sys.fchmod(fd, 0o660);
+        }
+        switch (case) {
+            .group_writable => {},
+            .hard_linked => _ = try sys.call(linux.linkat, .{ fsx.cwd, (try sys.z(&zo, journal)).ptr, fsx.cwd, (try sys.z(&zb, other)).ptr, @as(u32, 0) }),
+            .symlink => _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zo, other)).ptr, fsx.cwd, (try sys.z(&zb, journal)).ptr }),
+        }
+
+        var why: []const u8 = "";
+        try std.testing.expectError(error.Refused, finishPath(a, sub, &why));
+        try std.testing.expectError(error.Refused, finishTree(a, root, &why));
+        try std.testing.expectEqual(@as(u32, 0o750), (try fsx.statAt(fsx.cwd, sub, false)).perm());
+        _ = try fsx.statAt(fsx.cwd, journal, false);
+    }
+}
+
+test "a private journal of this user is applied and dropped" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-dirseal-own-{d}", .{ cwd, linux.getpid() });
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const sub = try std.fmt.allocPrint(a, "{s}/sealed", .{root});
+    try atomic.makedirs(sub);
+    const journal = try std.fmt.allocPrint(a, "{s}/.sealed.ebsr-seal", .{root});
+    {
+        const fd = try sys.openat(fsx.cwd, journal, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+        defer sys.close(fd);
+        // 0o750.
+        try sys.writeAll(fd, "ebsr-seal 1\nmode 488\n0 -\n1 -\n2 -\n");
+    }
+    var why: []const u8 = "";
+    finishPath(a, sub, &why) catch |err| {
+        std.debug.print("finish: {s}\n", .{why});
+        return err;
+    };
+    try std.testing.expectEqual(@as(u32, 0o750), (try fsx.statAt(fsx.cwd, sub, false)).perm());
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, journal, false));
 }

@@ -543,8 +543,9 @@ fn copyFd(src: fd_t, dst: fd_t) Error!void {
 /// `name`, so a short write (a full disk, a file-size limit) leaves an
 /// existing destination as it was and does not publish a partial file
 /// under `name`. An existing regular file keeps its owner, when this
-/// process may set it, and its mode; a new file gets the source's
-/// permission bits less the umask. A destination that is a symbolic link
+/// process may set it, and its mode, less the set-id bits `setIdSafeMode`
+/// drops when the owner or group could not be kept; a new file gets the
+/// source's permission bits less the umask. A destination that is a symbolic link
 /// or not a regular file is refused. A destination with other hard links
 /// keeps those links on the previous inode; `name` is the new inode.
 /// A failed close before that rename is returned with `sys.last_errno`
@@ -599,7 +600,7 @@ pub fn copyTo(src: fd_t, src_stat: Stat, dir: fd_t, name: []const u8) Error!fd_t
                 else => |e| return e,
             };
         }
-        try sys.fchmod(fd, @intCast(st.perm()));
+        try fchmodFrom(fd, st);
     }
     try sys.fsync(fd);
     // Same open file description as fd, so the offset stays where the
@@ -874,6 +875,28 @@ pub fn fsyncNameParent(dir: fd_t, name: []const u8) Error!void {
     try closeBeforePublish(parent_dir);
 }
 
+/// The permission bits `want`, read from a file with the owner and group of
+/// `src`, that a copy with the owner and group of `dst` may carry. The
+/// set-user-ID bit is dropped when the owners differ and the set-group-ID
+/// bit when the groups differ, on a file and on a directory alike: a set-id
+/// bit hands out the identity of whoever holds the file, and after a chown
+/// that was refused that is the copying user, not the user the bit was set
+/// for. Every other bit of `want & 0o7777` is kept.
+pub fn setIdSafeMode(want: u32, src: Stat, dst: Stat) u32 {
+    var mode = want & 0o7777;
+    if (dst.uid != src.uid) mode &= ~@as(u32, 0o4000);
+    if (dst.gid != src.gid) mode &= ~@as(u32, 0o2000);
+    return mode;
+}
+
+/// fchmod `fd` to the permission bits of `src`, less the set-id bits that
+/// `setIdSafeMode` drops for the owner and group `fd` has at this moment.
+/// Call it after the attempt to give `fd` the owner and group of `src`,
+/// whether or not that attempt was allowed.
+pub fn fchmodFrom(fd: fd_t, src: Stat) Error!void {
+    try sys.fchmod(fd, @intCast(setIdSafeMode(src.perm(), src, try fstat(fd))));
+}
+
 fn setModeOwnerAndAcl(src_fd: fd_t, src: Stat, dst_fd: fd_t, policy: MoveAcrossPolicy) Error!void {
     if ((try fstat(dst_fd)).uid != src.uid or (try fstat(dst_fd)).gid != src.gid) {
         sys.fchown(dst_fd, src.uid, src.gid) catch |err| switch (err) {
@@ -881,7 +904,7 @@ fn setModeOwnerAndAcl(src_fd: fd_t, src: Stat, dst_fd: fd_t, policy: MoveAcrossP
             else => return err,
         };
     }
-    try sys.fchmod(dst_fd, @intCast(src.perm()));
+    try fchmodFrom(dst_fd, src);
     try copyAclsWithPolicy(Xattrs, src_fd, dst_fd, policy);
 }
 
@@ -1060,6 +1083,10 @@ fn moveAcrossInternal(gpa: Allocator, src_dir: fd_t, src_name: []const u8, dst_d
 /// a rename; on `error.CrossDevice` it copies to a destination-side temporary
 /// path, syncs and closes each copied regular file and each copied
 /// directory, then atomically publishes with rename and removes the source.
+/// A copy gets the source's owner and group when this process may set them,
+/// and the source's mode. Where it may not, the copy belongs to this process
+/// and loses the set-user-ID bit, and the set-group-ID bit when the group
+/// differs too, as `setIdSafeMode` describes.
 /// A failed close before that rename is returned with `sys.last_errno` set,
 /// the destination name is left as it was, and the temporary path is
 /// removed. The parent directory is synced and closed after the rename. A
@@ -1072,8 +1099,9 @@ pub fn moveAcross(gpa: Allocator, src_dir: fd_t, src_name: []const u8, dst_dir: 
 }
 
 /// Replace the contents of the regular file `dir/name` atomically. The new
-/// file keeps the old one's owner (when this process may set it), mode and
-/// access ACL, in the most native of the `acl_attributes` forms the old one
+/// file keeps the old one's owner (when this process may set it), mode
+/// (less the set-id bits `setIdSafeMode` drops when the owner or group
+/// could not be kept) and access ACL, in the most native of the `acl_attributes` forms the old one
 /// has. The bytes are written beside the old file, synced and closed, then
 /// renamed over it. A failed write, fchmod, fsync or close is returned with
 /// `sys.last_errno` set to its errno; the name is left as it was and the
@@ -1112,7 +1140,7 @@ pub fn replaceContents(gpa: Allocator, dir: fd_t, name: []const u8, bytes: []con
             else => return err,
         };
     }
-    try sys.fchmod(fd, @intCast(old.stat.perm()));
+    try fchmodFrom(fd, old.stat);
     try copyAcls(Xattrs, old.fd, fd);
     try sys.fsync(fd);
     open = false;
@@ -1892,9 +1920,9 @@ fn removeTree(gpa: Allocator, dir: fd_t, name: []const u8, retried: bool) (Error
     };
 }
 
-/// Set mode `0o700` on `dir/name` without following a symbolic link.
-/// A failure is ignored. The removal that needed the mode reports its
-/// own error if the directory is still unreachable.
+/// Set mode `0o700` on the directory `dir/name` without following a
+/// symbolic link. A failure is ignored. The removal that needed the mode
+/// reports its own error if the directory is still unreachable.
 fn chmodOwned(dir: fd_t, name: []const u8) void {
     var zb: [sys.path_max:0]u8 = undefined;
     const z = sys.z(&zb, name) catch return;
@@ -1904,9 +1932,24 @@ fn chmodOwned(dir: fd_t, name: []const u8) void {
         .NOSYS => {},
         else => return,
     }
-    const st = statAt(dir, name, false) catch return;
-    if (st.isLink()) return;
-    _ = linux.fchmodat(dir, z.ptr, 0o700);
+    chmodOwnedPinned(dir, name);
+}
+
+/// `chmodOwned` for a kernel with no `fchmodat2` (before Linux 6.6). The
+/// name is opened once, `O_PATH|O_NOFOLLOW|O_DIRECTORY`, which needs no
+/// permission on the directory itself and never opens a symbolic link. The
+/// mode is then set on that descriptor's inode through `/proc/self/fd`,
+/// so a symbolic link put at `name` after the open changes nothing: an
+/// lstat followed by `fchmodat` on the name would follow it. Without
+/// `/proc` the mode stays as it is.
+fn chmodOwnedPinned(dir: fd_t, name: []const u8) void {
+    const fd = sys.openat(dir, name, .{ .PATH = true, .NOFOLLOW = true, .DIRECTORY = true }, 0) catch return;
+    defer sys.close(fd);
+    const st = fstat(fd) catch return;
+    if (!st.isDir()) return;
+    var link_buf: [64]u8 = undefined;
+    const link = std.mem.printSentinel(&link_buf, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable;
+    _ = linux.fchmodat(linux.AT.FDCWD, link.ptr, 0o700);
 }
 
 /// Set the mode of the directory `dir/name` with `fchmodat`, which every
@@ -1979,6 +2022,33 @@ test "deleteTree removes a temporary directory that denies search" {
     try std.testing.expectEqualStrings("keep\n", text);
 }
 
+test "chmodOwnedPinned opens a mode-000 directory and does not follow a symlink" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-chmod-pinned");
+    defer scratch.deinit();
+    defer {
+        setDirMode(scratch.fd, "locked", 0o700) catch {};
+        setDirMode(scratch.fd, "target", 0o700) catch {};
+    }
+    try mkdirAt(scratch.fd, "locked");
+    try setDirMode(scratch.fd, "locked", 0);
+    chmodOwnedPinned(scratch.fd, "locked");
+    try std.testing.expectEqual(@as(u32, 0o700), (try statAt(scratch.fd, "locked", false)).perm());
+
+    // A symbolic link at the name: its target keeps its mode.
+    try mkdirAt(scratch.fd, "target");
+    try setDirMode(scratch.fd, "target", 0o500);
+    _ = try sys.call(linux.symlinkat, .{ "target", scratch.fd, "link" });
+    chmodOwnedPinned(scratch.fd, "link");
+    try std.testing.expectEqual(@as(u32, 0o500), (try statAt(scratch.fd, "target", false)).perm());
+
+    // A regular file is not a directory to widen.
+    try putBytes(scratch.fd, "file", "x\n");
+    const before = (try statAt(scratch.fd, "file", false)).perm();
+    chmodOwnedPinned(scratch.fd, "file");
+    try std.testing.expectEqual(before, (try statAt(scratch.fd, "file", false)).perm());
+}
+
 test "DirIter starts from the first entry on a reused descriptor" {
     const gpa = std.testing.allocator;
     const d = try openDir(cwd, "/", false);
@@ -2035,6 +2105,50 @@ fn withFileLimit(bytes: u64, body: *const fn () anyerror!void) anyerror!void {
         _ = linux.prlimit(0, .FSIZE, &old, null);
     }
     try body();
+}
+
+fn ownedStat(uid: linux.uid_t, gid: linux.gid_t, mode: u32) Stat {
+    const zero: Timestamp = .{ .sec = 0, .nsec = 0 };
+    return .{ .mode = mode, .uid = uid, .gid = gid, .nlink = 1, .size = 0, .atime = zero, .mtime = zero };
+}
+
+test "setIdSafeMode drops a set-id bit the copy's owner or group did not have" {
+    const src = ownedStat(1001, 200, S.IFREG | 0o6755);
+    // The chown went through: everything is kept.
+    try std.testing.expectEqual(@as(u32, 0o6755), setIdSafeMode(src.perm(), src, ownedStat(1001, 200, S.IFREG | 0o600)));
+    // Another owner: no set-user-ID. The group is the source's.
+    try std.testing.expectEqual(@as(u32, 0o2755), setIdSafeMode(src.perm(), src, ownedStat(1000, 200, S.IFREG | 0o600)));
+    // Another group: no set-group-ID.
+    try std.testing.expectEqual(@as(u32, 0o4755), setIdSafeMode(src.perm(), src, ownedStat(1001, 100, S.IFREG | 0o600)));
+    // Neither: the plain permission bits.
+    try std.testing.expectEqual(@as(u32, 0o755), setIdSafeMode(src.perm(), src, ownedStat(1000, 100, S.IFREG | 0o600)));
+    // A directory loses set-group-ID the same way and keeps the sticky bit.
+    const dir = ownedStat(1001, 200, S.IFDIR | 0o3775);
+    try std.testing.expectEqual(@as(u32, 0o1775), setIdSafeMode(dir.perm(), dir, ownedStat(1000, 100, S.IFDIR | 0o700)));
+    try std.testing.expectEqual(@as(u32, 0o3775), setIdSafeMode(dir.perm(), dir, ownedStat(1000, 200, S.IFDIR | 0o700)));
+    // File type bits never reach chmod.
+    try std.testing.expectEqual(@as(u32, 0o644), setIdSafeMode(S.IFREG | 0o644, src, src));
+}
+
+test "replaceContents keeps a set-user-ID bit on a file this user owns" {
+    const gpa = std.testing.allocator;
+    var tmp_path_buf: [sys.path_max]u8 = undefined;
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const here = try realpath(cwd, ".", &cwd_buf);
+    const base = try std.mem.print(&tmp_path_buf, "{s}/.zig-cache/zig-common-setid-{d}", .{ here, linux.getpid() });
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = linux.mkdirat(cwd, (try sys.z(&zb, base)).ptr, 0o700);
+    const d = try openDir(cwd, base, false);
+    defer {
+        deleteTree(gpa, cwd, base) catch {};
+        sys.close(d);
+    }
+    const f = try sys.openat(d, "tool", .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o600);
+    try sys.writeAll(f, "a\n");
+    try sys.fchmod(f, 0o4750);
+    sys.close(f);
+    try replaceContents(gpa, d, "tool", "b\n");
+    try std.testing.expectEqual(@as(u32, 0o4750), (try statAt(d, "tool", false)).perm());
 }
 
 test "copyTo leaves an existing file unchanged when the write cannot finish" {
