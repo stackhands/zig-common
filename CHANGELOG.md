@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 0.19.1 (2026-12-13)
+
+### Fixes
+
+- `relocate.relocateTree` and `relocate.relocateTreePinned` change what recovery does with a leftover `.<inode>.ebsr-ready` file that lies in a directory group or others can write, with or without the sticky bit, or in a directory that neither the calling user nor root owns. There the ready file replaces only the names beside it. The names of the same hard-link group in other directories keep the old inode, are rewritten from their own content in the same call and end as a separate file with the same bytes: the call succeeds and the hard link is split. Recovery reaches the whole group, and keeps the link, only from a directory that the calling user or root owns and that group and others cannot write. The sticky bit does not make a writable directory count, because it stops rename and unlink of another user's file, and not a hard link to it; a user with write access could rename or link one of the calling user's files to the ready name and have it linked over the group's names elsewhere. A file that is swapped in under the ready name while recovery runs is not published, and the call returns `error.Refused`. The ready file and its directory are opened once and held while the file is applied: every rename and link goes through those descriptors, the name is compared with the held file before each step, and a new link is compared again before it is renamed into place. A fresh rewrite holds its staged file the same way.
+
+
 ## 0.19.0 (2026-12-13)
 
 ### Fixes

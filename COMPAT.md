@@ -2,6 +2,7 @@
 
 | zig-common | Zig | tools built on it |
 |---|---|---|
+| 0.19.1 | 0.17.1 | eb-local and eb-staged-rebuild on their next releases (`relocate` applies a ready file found in a directory that group or others can write, sticky or not, to the names beside it alone and splits the hard link; a file swapped in during recovery ends in `error.Refused`); eb-keep-logs and eessi-arch-guard build against it unchanged |
 | 0.19.0 | 0.17.1 | eb-local, eb-staged-rebuild, eb-keep-logs and eessi-arch-guard on their next releases (`relocate` and `dirseal` return `error.Refused` on a recovery file the caller could not have left; copies drop set-id bits their owner or group did not have; `proc.which` skips an empty `PATH` entry; `elf` and `elfinfo` cap symbol work) |
 | 0.18.2 | 0.17.1 | eb-local and eb-staged-rebuild on their next releases (`elfinfo.resolveNeeded` searches no inherited `DT_RPATH` for an object that has `DT_RUNPATH`) |
 | 0.18.1 | 0.17.1 | eb-local and eb-staged-rebuild on their next releases (`relocate` rewrites a prefix that follows an option directly, as in `-L/prefix/lib`); eb-keep-logs and eessi-arch-guard build against it unchanged |
