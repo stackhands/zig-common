@@ -1160,18 +1160,19 @@ fn sweepReady(a: Allocator, anchor: Anchor, root: []const u8, found: *std.ArrayL
 /// - it is on the device of its target and one of the target's names is in
 ///   its own directory, where write access already allows replacing that
 ///   name.
-/// True when only the effective user or root can put a file into the
+/// True when only the effective user or root can put a name into the
 /// directory with stat `dir`: one of them owns it, and neither group nor
-/// others can write it unless it is sticky, where a name belongs to the
-/// owner of its file. A ready file in such a directory is one its writer
+/// others can write it. A ready file in such a directory is one its writer
 /// staged, and `recoverTree` applies it to every name of its hard-link
-/// group. In any other directory a user with write access can rename one of
-/// the effective user's own files to the ready name, so the file is applied
-/// to the names in that directory alone, which that user can replace anyway.
+/// group. In any other directory a user with write access can rename or
+/// link one of the effective user's own files to the ready name, so the
+/// file is applied to the names in that directory alone, which that user
+/// can replace anyway. The sticky bit does not make a writable directory
+/// trusted: it stops rename and unlink of another user's file, and not
+/// link(2) of a file that user can reach.
 fn readyDirTrusted(dir: fsx.Stat, euid: linux.uid_t) bool {
     if (dir.uid != euid and dir.uid != 0) return false;
-    const perm = dir.perm();
-    return perm & 0o022 == 0 or perm & 0o1000 != 0;
+    return dir.perm() & 0o022 == 0;
 }
 
 fn readyRefusal(ready: fsx.Stat, target: ?fsx.Stat, euid: linux.uid_t, links: u64, beside: bool) ?[]const u8 {
@@ -1321,7 +1322,7 @@ fn relocateWalk(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, 
 ///
 /// A ready file reaches the names of its hard-link group in other
 /// directories only from a directory that the calling user or root owns and
-/// that group and others cannot write, unless it is sticky. From any other
+/// that group and others cannot write, sticky or not. From any other
 /// directory it replaces the names beside it alone; the rest of the group
 /// keeps the old inode, is rewritten from its own content by this same
 /// call, and ends as a separate file with the same bytes. The ready file is
@@ -1845,7 +1846,7 @@ test "readyDirTrusted needs a directory only the effective user or root can fill
     try std.testing.expect(readyDirTrusted(dir, euid));
     dir.mode = fsx.S.IFDIR | 0o555;
     try std.testing.expect(readyDirTrusted(dir, euid));
-    // Group or others may write: only the sticky bit keeps names apart.
+    // Group or others may write, with or without the sticky bit.
     dir.mode = fsx.S.IFDIR | 0o775;
     try std.testing.expect(!readyDirTrusted(dir, euid));
     dir.mode = fsx.S.IFDIR | 0o757;
@@ -1853,6 +1854,10 @@ test "readyDirTrusted needs a directory only the effective user or root can fill
     dir.mode = fsx.S.IFDIR | 0o2775;
     try std.testing.expect(!readyDirTrusted(dir, euid));
     dir.mode = fsx.S.IFDIR | 0o1777;
+    try std.testing.expect(!readyDirTrusted(dir, euid));
+    dir.mode = fsx.S.IFDIR | 0o1775;
+    try std.testing.expect(!readyDirTrusted(dir, euid));
+    dir.mode = fsx.S.IFDIR | 0o1755;
     try std.testing.expect(readyDirTrusted(dir, euid));
     // Another user's directory, whatever its mode; root's counts.
     var theirs = syntheticStat(1001, 2, 7, 51);
@@ -1865,7 +1870,7 @@ test "readyDirTrusted needs a directory only the effective user or root can fill
     try std.testing.expect(!readyDirTrusted(roots, euid));
 }
 
-const ReadyDirCase = enum { writable_by_others, private };
+const ReadyDirCase = enum { writable_by_others, sticky, private };
 
 test "a ready file in a directory others can write replaces only the names beside it" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1875,7 +1880,7 @@ test "a ready file in a directory others can write replaces only the names besid
     const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
     var zb: [sys.path_max:0]u8 = undefined;
     var zo: [sys.path_max:0]u8 = undefined;
-    for ([_]ReadyDirCase{ .writable_by_others, .private }) |case| {
+    for ([_]ReadyDirCase{ .writable_by_others, .sticky, .private }) |case| {
         const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-relocate-links-{d}-{s}", .{ cwd, linux.getpid(), @tagName(case) });
         fsx.deleteTree(a, fsx.cwd, root) catch {};
         defer fsx.deleteTree(a, fsx.cwd, root) catch {};
@@ -1884,7 +1889,11 @@ test "a ready file in a directory others can write replaces only the names besid
         try atomic.makedirs(bin);
         try atomic.makedirs(open);
         // The mode stands in for another party with write access to `open`.
-        const open_mode: linux.mode_t = if (case == .writable_by_others) 0o777 else 0o755;
+        const open_mode: linux.mode_t = switch (case) {
+            .writable_by_others => 0o777,
+            .sticky => 0o1777,
+            .private => 0o755,
+        };
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, open)).ptr, open_mode)));
 
         // One file under two names, one of them in `open`.
@@ -1894,8 +1903,8 @@ test "a ready file in a directory others can write replaces only the names besid
         _ = try sys.call(linux.linkat, .{ fsx.cwd, (try sys.z(&zo, tool)).ptr, fsx.cwd, (try sys.z(&zb, alias)).ptr, @as(u32, 0) });
         const ino = (try fsx.statAt(fsx.cwd, tool, false)).ino;
         // A file of the same user under the ready name in `open`: what a
-        // rename by that other party leaves, and what an interrupted
-        // rewrite leaves too.
+        // rename by that other party leaves (a link, where the directory
+        // is sticky), and what an interrupted rewrite leaves too.
         const ready = try std.fmt.allocPrint(a, "{s}/.{d}.ebsr-ready", .{ open, ino });
         try writeTestFile(ready, "#!/apps/x/eb/bin/other\n");
 
@@ -1911,7 +1920,7 @@ test "a ready file in a directory others can write replaces only the names besid
         switch (case) {
             // `bin/tool` is rewritten from its own content, not from the
             // ready file, and is a file of its own.
-            .writable_by_others => {
+            .writable_by_others, .sticky => {
                 try std.testing.expectEqualStrings("#!/apps/x/eb/bin/sh\n", try readTestFile(a, tool));
                 try std.testing.expect(tool_st.ino != alias_st.ino);
                 try std.testing.expectEqual(@as(u32, 1), tool_st.nlink);
