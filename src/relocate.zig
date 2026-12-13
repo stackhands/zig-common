@@ -649,10 +649,43 @@ fn restoreAccess(a: Allocator, fd: fsx.fd_t, meta: atomic.Metadata, why: *[]cons
     }
 }
 
-fn commitNames(a: Allocator, anchor: Anchor, names: []const []const u8, ready: []const u8, defer_dir: ?[]const u8, opts: Options, why: *[]const u8) Error!void {
+/// True when `dir/name` is a regular file and the inode `pin` is open on.
+/// `pin` keeps that inode allocated, so its number cannot be given to
+/// another file while the comparison is relied on.
+fn isPinned(dir: sys.fd_t, name: []const u8, pin: fsx.Stat) bool {
+    const st = fsx.statAt(dir, name, false) catch return false;
+    return st.isReg() and st.dev == pin.dev and st.ino == pin.ino;
+}
+
+fn readyReplaced(a: Allocator, why: *[]const u8, ready: []const u8) Error {
+    why.* = try a.print("{s} was replaced while it was being applied; nothing more is published from it", .{ready});
+    return error.Refused;
+}
+
+fn linkAt(old_dir: sys.fd_t, old_name: []const u8, new_dir: sys.fd_t, new_name: []const u8) !void {
+    var zo: [sys.path_max:0]u8 = undefined;
+    var zn: [sys.path_max:0]u8 = undefined;
+    const left = try sys.z(&zo, old_name);
+    const right = try sys.z(&zn, new_name);
+    _ = try sys.call(linux.linkat, .{ old_dir, left.ptr, new_dir, right.ptr, @as(u32, 0) });
+}
+
+/// Put the file `pin` is open on, which `ready` names, under each of
+/// `names`. The directory of `ready` is opened once and every step goes
+/// through that descriptor and one on the directory of the name. Before
+/// each rename or link the name `ready` is compared with `pin`, and a new
+/// link is compared again before it is renamed over its name, so a file
+/// that someone swaps in under the name `ready` is never published.
+fn commitNames(a: Allocator, anchor: Anchor, names: []const []const u8, ready: []const u8, pin: sys.fd_t, defer_dir: ?[]const u8, opts: Options, why: *[]const u8) Error!void {
+    const staged = fsx.fstat(pin) catch |err| return failOs(a, why, err, ready);
+    const from = parentFd(anchor, ready) catch |err| return failOs(a, why, err, ready);
+    defer from.close();
     if (names.len == 1) {
         const parent = std.fs.path.dirname(names[0]) orelse "/";
-        renameAnchored(anchor, ready, names[0]) catch |err| return failOs(a, why, err, names[0]);
+        const to = parentFd(anchor, names[0]) catch |err| return failOs(a, why, err, names[0]);
+        defer to.close();
+        if (!isPinned(from.fd, from.name, staged)) return readyReplaced(a, why, ready);
+        sys.renameat(from.fd, from.name, to.fd, to.name) catch |err| return failOs(a, why, err, names[0]);
         if (opts.flush == .each and !heldDirectory(defer_dir, parent)) fsyncAnchored(anchor, parent) catch |err| return failOs(a, why, err, parent);
         return;
     }
@@ -663,10 +696,19 @@ fn commitNames(a: Allocator, anchor: Anchor, names: []const []const u8, ready: [
     for ([_]bool{ false, true }) |beside| for (names) |name| {
         const parent = std.fs.path.dirname(name) orelse ".";
         if (std.mem.eql(u8, parent, ready_parent) != beside) continue;
-        const temporary = try std.fmt.allocPrint(a, "{s}/.{s}.{d}.ebsr-link", .{ parent, std.fs.path.basename(name), linux.getpid() });
-        linkAnchored(anchor, ready, temporary) catch |err| return failOs(a, why, err, name);
-        renameAnchored(anchor, temporary, name) catch |err| {
-            unlinkAnchored(anchor, temporary, 0) catch {};
+        const temporary = try std.fmt.allocPrint(a, ".{s}.{d}.ebsr-link", .{ std.fs.path.basename(name), linux.getpid() });
+        const to = parentFd(anchor, name) catch |err| return failOs(a, why, err, name);
+        defer to.close();
+        if (!isPinned(from.fd, from.name, staged)) return readyReplaced(a, why, ready);
+        linkAt(from.fd, from.name, to.fd, temporary) catch |err| return failOs(a, why, err, name);
+        // The link is by name. What it made is checked before it is
+        // published.
+        if (!isPinned(to.fd, temporary, staged)) {
+            sys.unlinkat(to.fd, temporary, 0) catch {};
+            return readyReplaced(a, why, ready);
+        }
+        sys.renameat(to.fd, temporary, to.fd, to.name) catch |err| {
+            sys.unlinkat(to.fd, temporary, 0) catch {};
             return failOs(a, why, err, name);
         };
         if (opts.flush == .each and !heldDirectory(defer_dir, parent)) fsyncAnchored(anchor, parent) catch |err| return failOs(a, why, err, parent);
@@ -674,7 +716,10 @@ fn commitNames(a: Allocator, anchor: Anchor, names: []const []const u8, ready: [
     if (comptime atomic.replaceable) {
         if (opts.fail_ready_unlink) |f| if (f()) return failOs(a, why, error.AccessDenied, ready);
     }
-    unlinkAnchored(anchor, ready, 0) catch |err| return failOs(a, why, err, ready);
+    // A file of another inode under the ready name is not this commit's to
+    // remove.
+    if (!isPinned(from.fd, from.name, staged)) return readyReplaced(a, why, ready);
+    sys.unlinkat(from.fd, from.name, 0) catch |err| return failOs(a, why, err, ready);
     if (opts.flush == .each and !heldDirectory(defer_dir, ready_parent)) fsyncAnchored(anchor, ready_parent) catch |err| return failOs(a, why, err, ready_parent);
 }
 
@@ -712,6 +757,16 @@ fn publish(a: Allocator, anchor: Anchor, names: []const []const u8, image: []con
     try copyUserXattrs(a, src, fd, source, partial, why);
     try restoreAccess(a, fd, meta, why);
     if (opts.flush == .each) sys.fsync(fd) catch |err| return failOs(a, why, err, partial);
+    // A second descriptor on the staged file, taken while the first still
+    // holds its inode: `commitNames` compares every name it publishes with
+    // it. O_PATH, so the published file is never open for writing.
+    const pin = openAnchored(anchor, partial, .{ .PATH = true, .NOFOLLOW = true }, 0) catch |err| return failOs(a, why, err, partial);
+    defer sys.close(pin);
+    {
+        const written = fsx.fstat(fd) catch |err| return failOs(a, why, err, partial);
+        const pinned = fsx.fstat(pin) catch |err| return failOs(a, why, err, partial);
+        if (written.dev != pinned.dev or written.ino != pinned.ino) return readyReplaced(a, why, partial);
+    }
     fd_open = false;
     if (sys.result(linux.close(fd))) |_| {} else |err| return failOs(a, why, err, partial);
     failed = false;
@@ -726,7 +781,7 @@ fn publish(a: Allocator, anchor: Anchor, names: []const []const u8, image: []con
         window.finish(parent, &cleanup_why) catch {};
         return failOs(a, why, err, parent);
     };
-    commitNames(a, anchor, names, ready, defer_dir, opts, why) catch |err| {
+    commitNames(a, anchor, names, ready, pin, defer_dir, opts, why) catch |err| {
         var cleanup_why: []const u8 = "";
         window.finish(parent, &cleanup_why) catch {};
         return err;
@@ -855,18 +910,6 @@ fn renameAnchored(anchor: Anchor, old_path: []const u8, new_path: []const u8) !v
     try sys.renameat(old_p.fd, old_p.name, new_p.fd, new_p.name);
 }
 
-fn linkAnchored(anchor: Anchor, old_path: []const u8, new_path: []const u8) !void {
-    const old_p = try parentFd(anchor, old_path);
-    defer old_p.close();
-    const new_p = try parentFd(anchor, new_path);
-    defer new_p.close();
-    var zo: [sys.path_max:0]u8 = undefined;
-    var zn: [sys.path_max:0]u8 = undefined;
-    const left = try sys.z(&zo, old_p.name);
-    const right = try sys.z(&zn, new_p.name);
-    _ = try sys.call(linux.linkat, .{ old_p.fd, left.ptr, new_p.fd, right.ptr, @as(u32, 0) });
-}
-
 fn symlinkAnchored(anchor: Anchor, target: []const u8, path: []const u8) !void {
     const parent = try parentFd(anchor, path);
     defer parent.close();
@@ -986,10 +1029,18 @@ fn recoverTree(a: Allocator, anchor: Anchor, opts: Options, why: *[]const u8) Er
     for (readies.items) |ready| {
         const inode = readyInode(ready) orelse continue;
         const parent = std.fs.path.dirname(ready) orelse ".";
-        const ready_info = statAnchored(anchor, ready, false) catch |err| switch (err) {
+        // The ready file and its directory are opened once. Every later
+        // decision reads these two descriptors, and `commitNames` compares
+        // each name it publishes with the file `pin` is open on.
+        const held = parentFd(anchor, ready) catch |err| return failOs(a, why, err, ready);
+        defer held.close();
+        const pin = sys.openat(held.fd, held.name, .{ .PATH = true, .NOFOLLOW = true }, 0) catch |err| switch (err) {
             error.NotFound => continue,
             else => return failOs(a, why, err, ready),
         };
+        defer sys.close(pin);
+        const ready_info = fsx.fstat(pin) catch |err| return failOs(a, why, err, ready);
+        const dir_info = fsx.fstat(held.fd) catch |err| return failOs(a, why, err, parent);
         var names: std.ArrayList([]const u8) = .empty;
         try namesOnInode(a, anchor, anchor.path, opts.skip_names, ready_info.dev, inode, ready, &names, why);
         // Nothing in the tree is changed until the ready file passes
@@ -1009,18 +1060,35 @@ fn recoverTree(a: Allocator, anchor: Anchor, opts: Options, why: *[]const u8) Er
             why.* = try a.print("{s} is not a rewrite this user left unfinished ({s}); it is left in place and not applied: check it and remove it", .{ ready, reason });
             return error.Refused;
         }
+        // Someone else can write the ready file's directory: its content is
+        // theirs to choose, as is every name in that directory, and nothing
+        // more. The names of the group in other directories stay on the old
+        // inode, and the walk that follows rewrites them from their own
+        // content as a group of their own.
+        if (!readyDirTrusted(dir_info, linux.geteuid())) {
+            var kept: usize = 0;
+            for (names.items) |name| {
+                if (!std.mem.eql(u8, std.fs.path.dirname(name) orelse ".", parent)) continue;
+                names.items[kept] = name;
+                kept += 1;
+            }
+            names.shrinkRetainingCapacity(kept);
+        }
         var window = try openWritable(a, anchor, parent, opts.flush, why);
         const defer_dir: ?[]const u8 = if (window.ticket != null) parent else null;
         if (names.items.len == 0) {
-            discardPath(a, anchor, ready, why) catch |err| {
-                window.finish(parent, why) catch {};
-                return err;
+            if (isPinned(held.fd, held.name, ready_info)) sys.unlinkat(held.fd, held.name, 0) catch |err| switch (err) {
+                error.NotFound => {},
+                else => {
+                    window.finish(parent, why) catch {};
+                    return failOs(a, why, err, ready);
+                },
             };
             try window.finish(parent, why);
             continue;
         }
         std.mem.sort([]const u8, names.items, {}, pathLess);
-        commitNames(a, anchor, names.items, ready, defer_dir, opts, why) catch |err| {
+        commitNames(a, anchor, names.items, ready, pin, defer_dir, opts, why) catch |err| {
             window.finish(parent, why) catch {};
             return err;
         };
@@ -1092,6 +1160,21 @@ fn sweepReady(a: Allocator, anchor: Anchor, root: []const u8, found: *std.ArrayL
 /// - it is on the device of its target and one of the target's names is in
 ///   its own directory, where write access already allows replacing that
 ///   name.
+/// True when only the effective user or root can put a name into the
+/// directory with stat `dir`: one of them owns it, and neither group nor
+/// others can write it. A ready file in such a directory is one its writer
+/// staged, and `recoverTree` applies it to every name of its hard-link
+/// group. In any other directory a user with write access can rename or
+/// link one of the effective user's own files to the ready name, so the
+/// file is applied to the names in that directory alone, which that user
+/// can replace anyway. The sticky bit does not make a writable directory
+/// trusted: it stops rename and unlink of another user's file, and not
+/// link(2) of a file that user can reach.
+fn readyDirTrusted(dir: fsx.Stat, euid: linux.uid_t) bool {
+    if (dir.uid != euid and dir.uid != 0) return false;
+    return dir.perm() & 0o022 == 0;
+}
+
 fn readyRefusal(ready: fsx.Stat, target: ?fsx.Stat, euid: linux.uid_t, links: u64, beside: bool) ?[]const u8 {
     if (!ready.isReg()) return "it is not a regular file";
     if (ready.nlink == 0 or ready.nlink != links) return "it has hard links outside the tree";
@@ -1236,6 +1319,15 @@ fn relocateWalk(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, 
 /// name is left where it is and the call is refused with its path in `why`,
 /// so that a file someone else put into a writable directory of the tree is
 /// never published.
+///
+/// A ready file reaches the names of its hard-link group in other
+/// directories only from a directory that the calling user or root owns and
+/// that group and others cannot write, sticky or not. From any other
+/// directory it replaces the names beside it alone; the rest of the group
+/// keeps the old inode, is rewritten from its own content by this same
+/// call, and ends as a separate file with the same bytes. The ready file is
+/// held open while it is applied, and each name is compared with that
+/// descriptor before it is published.
 pub fn relocateTree(a: Allocator, root: []const u8, old: []const u8, new: []const u8, opts: Options, why: *[]const u8) Error!void {
     if (std.mem.eql(u8, old, new)) return;
     const fd = dirseal.openDirLong(root, false) catch |err| return failOs(a, why, err, root);
@@ -1745,4 +1837,181 @@ test "a ready file beside its target finishes the interrupted rewrite" {
     };
     try std.testing.expectEqualStrings("#!/apps/x/eb/bin/sh\n", try readTestFile(a, python));
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, ready, false));
+}
+
+test "readyDirTrusted needs a directory only the effective user or root can fill" {
+    const euid: linux.uid_t = 1000;
+    var dir = syntheticStat(euid, 2, 7, 50);
+    dir.mode = fsx.S.IFDIR | 0o755;
+    try std.testing.expect(readyDirTrusted(dir, euid));
+    dir.mode = fsx.S.IFDIR | 0o555;
+    try std.testing.expect(readyDirTrusted(dir, euid));
+    // Group or others may write, with or without the sticky bit.
+    dir.mode = fsx.S.IFDIR | 0o775;
+    try std.testing.expect(!readyDirTrusted(dir, euid));
+    dir.mode = fsx.S.IFDIR | 0o757;
+    try std.testing.expect(!readyDirTrusted(dir, euid));
+    dir.mode = fsx.S.IFDIR | 0o2775;
+    try std.testing.expect(!readyDirTrusted(dir, euid));
+    dir.mode = fsx.S.IFDIR | 0o1777;
+    try std.testing.expect(!readyDirTrusted(dir, euid));
+    dir.mode = fsx.S.IFDIR | 0o1775;
+    try std.testing.expect(!readyDirTrusted(dir, euid));
+    dir.mode = fsx.S.IFDIR | 0o1755;
+    try std.testing.expect(readyDirTrusted(dir, euid));
+    // Another user's directory, whatever its mode; root's counts.
+    var theirs = syntheticStat(1001, 2, 7, 51);
+    theirs.mode = fsx.S.IFDIR | 0o755;
+    try std.testing.expect(!readyDirTrusted(theirs, euid));
+    var roots = syntheticStat(0, 2, 7, 52);
+    roots.mode = fsx.S.IFDIR | 0o755;
+    try std.testing.expect(readyDirTrusted(roots, euid));
+    roots.mode = fsx.S.IFDIR | 0o775;
+    try std.testing.expect(!readyDirTrusted(roots, euid));
+}
+
+const ReadyDirCase = enum { writable_by_others, sticky, private };
+
+test "a ready file in a directory others can write replaces only the names beside it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    var zb: [sys.path_max:0]u8 = undefined;
+    var zo: [sys.path_max:0]u8 = undefined;
+    for ([_]ReadyDirCase{ .writable_by_others, .sticky, .private }) |case| {
+        const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-relocate-links-{d}-{s}", .{ cwd, linux.getpid(), @tagName(case) });
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+        defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+        const bin = try std.fmt.allocPrint(a, "{s}/bin", .{root});
+        const open = try std.fmt.allocPrint(a, "{s}/open", .{root});
+        try atomic.makedirs(bin);
+        try atomic.makedirs(open);
+        // The mode stands in for another party with write access to `open`.
+        const open_mode: linux.mode_t = switch (case) {
+            .writable_by_others => 0o777,
+            .sticky => 0o1777,
+            .private => 0o755,
+        };
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, open)).ptr, open_mode)));
+
+        // One file under two names, one of them in `open`.
+        const tool = try std.fmt.allocPrint(a, "{s}/tool", .{bin});
+        const alias = try std.fmt.allocPrint(a, "{s}/tool", .{open});
+        try writeTestFile(tool, "#!/home/a/eb/bin/sh\n");
+        _ = try sys.call(linux.linkat, .{ fsx.cwd, (try sys.z(&zo, tool)).ptr, fsx.cwd, (try sys.z(&zb, alias)).ptr, @as(u32, 0) });
+        const ino = (try fsx.statAt(fsx.cwd, tool, false)).ino;
+        // A file of the same user under the ready name in `open`: what a
+        // rename by that other party leaves (a link, where the directory
+        // is sticky), and what an interrupted rewrite leaves too.
+        const ready = try std.fmt.allocPrint(a, "{s}/.{d}.ebsr-ready", .{ open, ino });
+        try writeTestFile(ready, "#!/apps/x/eb/bin/other\n");
+
+        var why: []const u8 = "";
+        relocateTree(a, root, "/home/a/eb", "/apps/x/eb", .{}, &why) catch |err| {
+            std.debug.print("relocate ({s}): {s}\n", .{ @tagName(case), why });
+            return err;
+        };
+        try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, ready, false));
+        try std.testing.expectEqualStrings("#!/apps/x/eb/bin/other\n", try readTestFile(a, alias));
+        const tool_st = try fsx.statAt(fsx.cwd, tool, false);
+        const alias_st = try fsx.statAt(fsx.cwd, alias, false);
+        switch (case) {
+            // `bin/tool` is rewritten from its own content, not from the
+            // ready file, and is a file of its own.
+            .writable_by_others, .sticky => {
+                try std.testing.expectEqualStrings("#!/apps/x/eb/bin/sh\n", try readTestFile(a, tool));
+                try std.testing.expect(tool_st.ino != alias_st.ino);
+                try std.testing.expectEqual(@as(u32, 1), tool_st.nlink);
+            },
+            // The interrupted rewrite is finished for the whole group.
+            .private => {
+                try std.testing.expectEqualStrings("#!/apps/x/eb/bin/other\n", try readTestFile(a, tool));
+                try std.testing.expectEqual(tool_st.ino, alias_st.ino);
+                try std.testing.expectEqual(@as(u32, 2), tool_st.nlink);
+            },
+        }
+    }
+}
+
+const SwapReady = struct {
+    var dir: sys.fd_t = -1;
+    var name: []const u8 = "";
+    var armed = false;
+    /// Stands in for a writer in the ready file's directory: right before
+    /// the commit removes the ready name, put another file under it.
+    fn swap() bool {
+        if (!armed) return false;
+        armed = false;
+        sys.unlinkat(dir, name, 0) catch {};
+        const fd = sys.openat(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644) catch return false;
+        sys.close(fd);
+        return false;
+    }
+};
+
+test "isPinned tells the staged file from another file under its name" {
+    const scratch = try @import("test_support.zig").ScratchDir.init(std.testing.allocator, "relocate-pinned");
+    defer scratch.deinit();
+    {
+        const fd = try sys.openat(scratch.fd, "staged", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+        sys.close(fd);
+    }
+    const pin = try sys.openat(scratch.fd, "staged", .{ .PATH = true, .NOFOLLOW = true }, 0);
+    defer sys.close(pin);
+    const staged = try fsx.fstat(pin);
+    try std.testing.expect(isPinned(scratch.fd, "staged", staged));
+    try std.testing.expect(!isPinned(scratch.fd, "absent", staged));
+
+    // Replaced under its name: the open descriptor keeps the inode number
+    // from being given to the new file.
+    try sys.unlinkat(scratch.fd, "staged", 0);
+    const other = try sys.openat(scratch.fd, "staged", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+    sys.close(other);
+    try std.testing.expect(!isPinned(scratch.fd, "staged", staged));
+
+    // A symbolic link to a file is not that file.
+    const other_pin = try sys.openat(scratch.fd, "staged", .{ .PATH = true, .NOFOLLOW = true }, 0);
+    defer sys.close(other_pin);
+    _ = try sys.call(linux.symlinkat, .{ "staged", scratch.fd, "link" });
+    try std.testing.expect(isPinned(scratch.fd, "staged", try fsx.fstat(other_pin)));
+    try std.testing.expect(!isPinned(scratch.fd, "link", try fsx.fstat(other_pin)));
+}
+
+test "a file swapped in under the ready name during a commit is not taken for the staged one" {
+    if (!atomic.replaceable) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-relocate-swap-{d}", .{ cwd, linux.getpid() });
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const bin = try std.fmt.allocPrint(a, "{s}/bin", .{root});
+    try atomic.makedirs(bin);
+    const tool = try std.fmt.allocPrint(a, "{s}/tool", .{bin});
+    const alias = try std.fmt.allocPrint(a, "{s}/tool3", .{bin});
+    try writeTestFile(tool, "#!/home/a/eb/bin/sh\n");
+    var zb: [sys.path_max:0]u8 = undefined;
+    var zo: [sys.path_max:0]u8 = undefined;
+    _ = try sys.call(linux.linkat, .{ fsx.cwd, (try sys.z(&zo, tool)).ptr, fsx.cwd, (try sys.z(&zb, alias)).ptr, @as(u32, 0) });
+    const ino = (try fsx.statAt(fsx.cwd, tool, false)).ino;
+
+    SwapReady.dir = try fsx.openDir(fsx.cwd, bin, false);
+    defer sys.close(SwapReady.dir);
+    SwapReady.name = try std.fmt.allocPrint(a, ".{d}.ebsr-ready", .{ino});
+    SwapReady.armed = true;
+    defer SwapReady.armed = false;
+
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, relocateTree(a, root, "/home/a/eb", "/apps/x/eb", .{ .fail_ready_unlink = SwapReady.swap }, &why));
+    try std.testing.expect(std.mem.indexOf(u8, why, "was replaced") != null);
+    // Both names were switched before the swap; the swapped file is left.
+    try std.testing.expectEqualStrings("#!/apps/x/eb/bin/sh\n", try readTestFile(a, tool));
+    try std.testing.expectEqualStrings("#!/apps/x/eb/bin/sh\n", try readTestFile(a, alias));
+    const left = try fsx.statAt(SwapReady.dir, SwapReady.name, false);
+    try std.testing.expectEqual(@as(u64, 0), left.size);
+    try std.testing.expectEqual(@as(u32, 1), left.nlink);
 }
