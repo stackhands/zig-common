@@ -33,6 +33,16 @@ const max_phnum = 4096;
 const max_dynamic = 64 * 1024;
 const max_strtab = 16 * 1024 * 1024;
 const max_static_file = 64 * 1024 * 1024;
+/// Most `.dynstr` offsets `parseFd` and `parseBytes` collect from the dynamic
+/// symbol table. A file with more is `error.Damaged`.
+pub const max_dynsym_refs = 1 << 21;
+/// Most `.symtab` names `staticNotes` reads. A file with more is
+/// `error.Damaged`.
+pub const max_symbol_names = 1 << 21;
+/// Most bytes of `.symtab` names `staticNotes` copies, all names together.
+/// Symbols may share one long string, so the string table's size does not
+/// bound it. A file with more is `error.Damaged`.
+pub const max_symbol_name_bytes = 64 * 1024 * 1024;
 
 /// What an ELF file says about its dynamic linking, plus its `.dynstr`
 /// file span and every byte offset into `.dynstr` referenced by `.dynamic`
@@ -83,7 +93,9 @@ pub const Elf = struct {
 /// Why `parseFd` or `parseBytes` read nothing: `NotElf` for a file without
 /// ELF magic or too short for an ELF header, `Unsupported` for an unknown
 /// class or byte order, `Truncated` when the file ends before a referenced
-/// header or table, and `Damaged` for out-of-bounds or overflowing offsets.
+/// header or table, and `Damaged` for out-of-bounds or overflowing offsets
+/// and for a symbol table past `max_dynsym_refs`, `max_symbol_names` or
+/// `max_symbol_name_bytes`.
 pub const ParseError = error{ NotElf, Unsupported, Truncated, Damaged } || sys.Error || Allocator.Error;
 
 const Phdr = struct { type: u32, offset: u64, vaddr: u64, filesz: u64 };
@@ -187,9 +199,12 @@ fn sectionTable(e_shnum: u16, section0_size: ?u64, shentsize: u64, shoff: u64, f
     return shnum;
 }
 
-/// Collect `st_name` offsets from `SHT_DYNSYM` when its linked string table
-/// matches `dynstr_off` (or when `dynstr_off` is null). Non-fatal when
-/// section headers are absent (stripped / sectionless binaries).
+/// Collect `st_name` offsets from the first `SHT_DYNSYM` section when its
+/// linked string table is at `dynstr_off`. Non-fatal when section headers
+/// are absent (stripped / sectionless binaries). A file has one dynamic
+/// symbol table; later `SHT_DYNSYM` headers are not read, so the work is
+/// one table however many headers name it. More than `max_dynsym_refs`
+/// offsets is `error.Damaged`.
 fn collectDynsymRefs(
     a: Allocator,
     reader: Reader,
@@ -231,38 +246,59 @@ fn collectDynsymRefs(
         const kind = readInt(u32, class.endian, sh[0..hdr_len], 4) catch return;
         if (kind != sht_dynsym) continue;
 
+        // The first SHT_DYNSYM header is the only one read: every exit
+        // below leaves the function.
         const sym_off = readAddr(class, sh[0..hdr_len], if (class.bits == 64) 24 else 16) catch return;
         const sym_size = readAddr(class, sh[0..hdr_len], if (class.bits == 64) 32 else 20) catch return;
         const str_index = readInt(u32, class.endian, sh[0..hdr_len], if (class.bits == 64) 40 else 24) catch return;
         const ent_raw = readAddr(class, sh[0..hdr_len], if (class.bits == 64) 56 else 36) catch return;
         const entsize = if (ent_raw != 0) ent_raw else sym_min;
-        if (entsize < sym_min or sym_size > max_static_file) continue;
-        if (@as(u64, str_index) >= shnum) continue;
+        if (entsize < sym_min or sym_size > max_static_file) return;
+        if (@as(u64, str_index) >= shnum) return;
         {
-            const soff = add(shoff, mul(str_index, shentsize) catch continue) catch continue;
+            const soff = add(shoff, mul(str_index, shentsize) catch return) catch return;
             var strh: [64]u8 = undefined;
-            reader.readExact(strh[0..hdr_len], soff) catch continue;
-            const linked_off = readAddr(class, strh[0..hdr_len], if (class.bits == 64) 24 else 16) catch continue;
-            if (linked_off != dynstr_off) continue;
+            reader.readExact(strh[0..hdr_len], soff) catch return;
+            const linked_off = readAddr(class, strh[0..hdr_len], if (class.bits == 64) 24 else 16) catch return;
+            if (linked_off != dynstr_off) return;
         }
-        const sym_end = add(sym_off, sym_size) catch continue;
-        if (sym_end > file_len) continue;
-        const sym_n: usize = std.math.cast(usize, sym_size) orelse continue;
+        const sym_end = add(sym_off, sym_size) catch return;
+        if (sym_end > file_len) return;
+        const sym_n: usize = std.math.cast(usize, sym_size) orelse return;
         const sym = try a.alloc(u8, sym_n);
         defer a.free(sym);
-        reader.readExact(sym, sym_off) catch continue;
+        reader.readExact(sym, sym_off) catch return;
 
-        var pos: u64 = 0;
-        while (true) {
-            const ent_end = add(pos, sym_min) catch break;
-            if (ent_end > sym.len) break;
-            const ent_at: usize = std.math.cast(usize, pos) orelse break;
-            const name_off = readInt(u32, class.endian, sym, ent_at) catch break;
-            if (name_off != 0 and @as(u64, name_off) < dynstr_size) {
-                try refs.append(a, name_off);
-            }
-            pos = add(pos, entsize) catch break;
+        return appendSymbolRefs(a, class, sym, entsize, sym_min, dynstr_size, max_dynsym_refs, refs);
+    }
+}
+
+/// Append the `st_name` of each symbol in `sym` that points inside a string
+/// table of `dynstr_size` bytes. More than `limit` of them is
+/// `error.Damaged`.
+fn appendSymbolRefs(
+    a: Allocator,
+    class: Class,
+    sym: []const u8,
+    entsize: u64,
+    sym_min: u64,
+    dynstr_size: u64,
+    limit: usize,
+    refs: *std.ArrayList(u64),
+) ParseError!void {
+    var taken: usize = 0;
+    var pos: u64 = 0;
+    while (true) {
+        const ent_end = add(pos, sym_min) catch break;
+        if (ent_end > sym.len) break;
+        const ent_at: usize = std.math.cast(usize, pos) orelse break;
+        const name_off = readInt(u32, class.endian, sym, ent_at) catch break;
+        if (name_off != 0 and @as(u64, name_off) < dynstr_size) {
+            if (taken >= limit) return error.Damaged;
+            taken += 1;
+            try refs.append(a, name_off);
         }
+        pos = add(pos, entsize) catch break;
     }
 }
 
@@ -631,12 +667,20 @@ fn readSection(fd: sys.fd_t, buf: []u8, off: u64) ParseError!void {
     reader.readExact(buf, off) catch |e| return if (e == error.Truncated) error.Damaged else e;
 }
 
+/// The names of the symbols in `sym`, each a copy. At most
+/// `max_symbol_names` names and `max_symbol_name_bytes` bytes of them are
+/// copied; a table past either is `error.Damaged`.
 fn symbolNames(a: Allocator, class: Class, sym: []const u8, strtab: []const u8, entsize: u64, sym_min: u64) ParseError![]const []const u8 {
+    return symbolNamesWithin(a, class, sym, strtab, entsize, sym_min, max_symbol_names, max_symbol_name_bytes);
+}
+
+fn symbolNamesWithin(a: Allocator, class: Class, sym: []const u8, strtab: []const u8, entsize: u64, sym_min: u64, max_names: usize, max_bytes: u64) ParseError![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (names.items) |n| a.free(n);
         names.deinit(a);
     }
+    var copied: u64 = 0;
     var pos: u64 = 0;
     while (true) {
         const ent_end = add(pos, sym_min) catch return error.Damaged;
@@ -647,6 +691,9 @@ fn symbolNames(a: Allocator, class: Class, sym: []const u8, strtab: []const u8, 
         const name = std.mem.sliceTo(strtab[name_off..], 0);
         if (name.len != 0) {
             if (name.len == strtab.len - name_off) return error.Damaged;
+            if (names.items.len >= max_names) return error.Damaged;
+            copied += name.len;
+            if (copied > max_bytes) return error.Damaged;
             try names.append(a, try a.dupe(u8, name));
         }
         pos = add(pos, entsize) catch return error.Damaged;
@@ -835,6 +882,92 @@ test "parseBytes detects tail-merged dynstr suffix aliasing" {
     try std.testing.expect(e.dynstrRangeAliased(257, 257 + 31));
     // Non-overlapping span outside the aliased tail is not aliased
     try std.testing.expect(!e.dynstrRangeAliased(257 + 22, 257 + 31));
+}
+
+test "parseBytes reads the first SHT_DYNSYM section and no later one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The file of the tail-merge test, with a section table at 448: a
+    // string table header for .dynstr and two SHT_DYNSYM headers.
+    const dynstr = "\x00/home/alice/eessi/lib/libfoo.so\x00";
+    var buf = std.mem.zeroes([1024]u8);
+    @memcpy(buf[0..4], "\x7fELF");
+    buf[4] = 2;
+    buf[5] = 1;
+    std.mem.writeInt(u16, buf[16..18], 3, .little);
+    std.mem.writeInt(u16, buf[18..20], 62, .little);
+    std.mem.writeInt(u64, buf[32..40], 64, .little); // phoff
+    std.mem.writeInt(u64, buf[40..48], 448, .little); // shoff
+    std.mem.writeInt(u16, buf[54..56], 56, .little); // phentsize
+    std.mem.writeInt(u16, buf[56..58], 2, .little); // phnum
+    std.mem.writeInt(u16, buf[58..60], 64, .little); // shentsize
+    std.mem.writeInt(u16, buf[60..62], 3, .little); // shnum
+
+    std.mem.writeInt(u32, buf[64..68], pt_load, .little);
+    std.mem.writeInt(u64, buf[64 + 32 ..][0..8], 512, .little);
+    std.mem.writeInt(u32, buf[120..124], pt_dynamic, .little);
+    std.mem.writeInt(u64, buf[120 + 8 ..][0..8], 176, .little);
+    std.mem.writeInt(u64, buf[120 + 32 ..][0..8], 48, .little);
+
+    std.mem.writeInt(u64, buf[176..184], dt_strtab, .little);
+    std.mem.writeInt(u64, buf[184..192], 256, .little);
+    std.mem.writeInt(u64, buf[192..200], dt_strsz, .little);
+    std.mem.writeInt(u64, buf[200..208], dynstr.len, .little);
+    std.mem.writeInt(u64, buf[208..216], dt_null, .little);
+    @memcpy(buf[256 .. 256 + dynstr.len], dynstr);
+
+    // First table at 320: two symbols, names at 1 and 23. Second table at
+    // 368: one symbol, name at 5.
+    std.mem.writeInt(u32, buf[320..324], 1, .little);
+    std.mem.writeInt(u32, buf[344..348], 23, .little);
+    std.mem.writeInt(u32, buf[368..372], 5, .little);
+
+    const Header = struct { kind: u32, offset: u64, size: u64, entsize: u64 };
+    const headers = [_]Header{
+        .{ .kind = sht_strtab, .offset = 256, .size = dynstr.len, .entsize = 0 },
+        .{ .kind = sht_dynsym, .offset = 320, .size = 48, .entsize = 24 },
+        .{ .kind = sht_dynsym, .offset = 368, .size = 24, .entsize = 24 },
+    };
+    for (headers, 0..) |h, i| {
+        const at = 448 + 64 * i;
+        std.mem.writeInt(u32, buf[at + 4 ..][0..4], h.kind, .little);
+        std.mem.writeInt(u64, buf[at + 24 ..][0..8], h.offset, .little);
+        std.mem.writeInt(u64, buf[at + 32 ..][0..8], h.size, .little);
+        // sh_link stays 0: the string table header.
+        std.mem.writeInt(u64, buf[at + 56 ..][0..8], h.entsize, .little);
+    }
+
+    const e = try parseBytes(a, &buf);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 23 }, e.dynstr_refs);
+}
+
+test "appendSymbolRefs and symbolNamesWithin stop at their caps" {
+    const gpa = std.testing.allocator;
+    const class: Class = .{ .bits = 64, .endian = .little };
+    // Four ELF64 symbols whose names all start at offset 1 of the table.
+    var sym = std.mem.zeroes([4 * 24]u8);
+    for (0..4) |i| std.mem.writeInt(u32, sym[i * 24 ..][0..4], 1, .little);
+    const strtab = "\x00shared\x00";
+
+    var refs: std.ArrayList(u64) = .empty;
+    defer refs.deinit(gpa);
+    try appendSymbolRefs(gpa, class, &sym, 24, 24, strtab.len, 4, &refs);
+    try std.testing.expectEqual(@as(usize, 4), refs.items.len);
+    refs.clearRetainingCapacity();
+    try std.testing.expectError(error.Damaged, appendSymbolRefs(gpa, class, &sym, 24, 24, strtab.len, 3, &refs));
+
+    const names = try symbolNamesWithin(gpa, class, &sym, strtab, 24, 24, 4, 4 * 6);
+    defer {
+        for (names) |n| gpa.free(n);
+        gpa.free(names);
+    }
+    try std.testing.expectEqual(@as(usize, 4), names.len);
+    try std.testing.expectEqualStrings("shared", names[3]);
+    // One name too many, then one byte too many.
+    try std.testing.expectError(error.Damaged, symbolNamesWithin(gpa, class, &sym, strtab, 24, 24, 3, 4 * 6));
+    try std.testing.expectError(error.Damaged, symbolNamesWithin(gpa, class, &sym, strtab, 24, 24, 4, 4 * 6 - 1));
 }
 
 test "fuzz elf parseBytes" {
