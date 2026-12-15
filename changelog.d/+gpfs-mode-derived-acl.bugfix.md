@@ -1,1 +1,0 @@
-A file rewritten by relocation, `dirseal` or `atomicWrite` under a directory with a default POSIX ACL keeps a source whose only ACL is the GPFS view derived from the mode: the inherited ACL is removed before anything is written, so no NFSv4 ACL is stored. Writing that view stored one, which GPFS lists as `system.gpfs_nfs4_acl` and refuses to remove, and the rewrite was refused.

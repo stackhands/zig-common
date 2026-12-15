@@ -2,6 +2,24 @@
 
 <!-- towncrier release notes start -->
 
+## 0.20.0 (2026-12-15)
+
+### Features
+
+- Add `fsprofile` for kernel-magic (`statfs(2)`) and FUSE-disambiguated (`/proc/self/mountinfo`) filesystem profiling covering local (ext4, XFS, Btrfs, F2FS, ZFS, bcachefs), memory (tmpfs, ramfs), immutable (squashfs, EROFS), parallel HPC (GPFS/Spectrum Scale, Lustre, BeeGFS, CephFS, PanFS, WekaFS), network (NFS, CIFS/SMB, AFS, 9p), and virtual FUSE mounts (CernVM-FS, GVFS, SSHFS, VirtioFS, fuse-overlayfs), alongside direct Linux `fgetxattr(2)` readers for CernVM-FS client telemetry (`user.revision`, `user.version`, `user.fqrn`, `user.proxy`, `user.host`, `user.nioerr`, `user.nclg`, `user.uptime`) and Lustre LOV striping (`lustre.lov`).
+
+  Speed up filesystem and relocation hot paths across `fsx`, `uring`, `relocate`, and `dirseal`:
+  - `fsx.copyFd` attempts zero-copy `ioctl(FICLONE)` reflinks on Btrfs/XFS/bcachefs before `copy_file_range(2)` and uses a 256 KiB streaming fallback; `DirIter` uses a 64 KiB `getdents64` buffer; `fsx.statAtCached` uses `AT_STATX_DONT_SYNC` to avoid metadata sync round-trips on GPFS/Lustre/NFS/FUSE.
+  - `uring.BatchStat` adds profile-aware `initForProfile` and `statxAllWithFlags`, packs paths into a single contiguous arena without per-entry heap allocations, and skips ring setup below 4 entries.
+  - `relocate` replaces byte-by-byte prefix substitution with SIMD `indexOfPos` + bulk slices, groups hard-linked inodes via an O(1) hash map, batches `statx` directly over open directory descriptors with `AT_STATX_DONT_SYNC`, adds a `d_type` fast path in `sweepReady`, and streams files over 16 MiB with 256 KiB buffers.
+  - `dirseal.collect` uses `d_type` directly when available and falls back to `statAtCached`.
+
+### Fixes
+
+- A file rewritten by relocation, `dirseal` or `atomicWrite` under a directory with a default POSIX ACL keeps a source whose only ACL is the GPFS view derived from the mode: the inherited ACL is removed before anything is written, so no NFSv4 ACL is stored. Writing that view stored one, which GPFS lists as `system.gpfs_nfs4_acl` and refuses to remove, and the rewrite was refused.
+- Populate per-symbol GNU version bindings (`SHT_GNU_versym` + `SHT_GNU_verdef`, skipping `VER_NDX_LOCAL` and preserving `VERSYM_HIDDEN` compatibility entries) in `elfinfo.Image.interface`, and detect both GNU `ld.so` versioned symbol regressions (`Diff.missing_versioned_symbols`) and incompatible `Symbol.kind` transitions (`Diff.changed_kinds`: `func <-> object/tls`, `object <-> tls`, while permitting `func <-> ifunc`) in `elfinfo.diff`.
+
+
 ## 0.19.1 (2026-12-13)
 
 ### Fixes
