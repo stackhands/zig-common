@@ -603,6 +603,8 @@ fn restoreAccess(a: Allocator, fd: fsx.fd_t, meta: atomic.Metadata, why: *[]cons
         }
         break;
     }
+    try dropExtraAcls(a, fd, meta, true, why);
+
     var inner: atomic.Why = .{};
     const now = atomic.readAcls(a, fd, &inner) catch {
         why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
@@ -622,22 +624,7 @@ fn restoreAccess(a: Allocator, fd: fsx.fd_t, meta: atomic.Metadata, why: *[]cons
             break;
         };
     }
-    for (0..atomic.acl_attributes.len) |_| {
-        const present = atomic.readAcls(a, fd, &inner) catch {
-            why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
-            return error.Refused;
-        };
-        var extra: ?usize = null;
-        for (present.present, meta.acls.present, 0..) |have, want, i| if (have != null and want == null) {
-            extra = i;
-            break;
-        };
-        const i = extra orelse break;
-        if (linux.errno(atomic.ops.fremovexattr(fd, atomic.acl_attributes[i])) != .SUCCESS) {
-            why.* = "cannot preserve access control of a rewritten file";
-            return error.Refused;
-        }
-    }
+    try dropExtraAcls(a, fd, meta, false, why);
     const after = atomic.readAcls(a, fd, &inner) catch {
         why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
         return error.Refused;
@@ -646,6 +633,39 @@ fn restoreAccess(a: Allocator, fd: fsx.fd_t, meta: atomic.Metadata, why: *[]cons
     if (restored.uid != meta.info.uid or restored.gid != meta.info.gid or restored.perm() != mode or !after.eql(meta.acls)) {
         why.* = "access metadata of a rewritten file did not round-trip";
         return error.Refused;
+    }
+}
+
+/// Remove each ACL form the file has that the source lacks; with
+/// `only_listed`, only a form the file lists, which is an ACL it stores.
+/// That pass runs before the source's form is written: an ACL the new file
+/// inherited from its directory is then gone, and where the source's only
+/// form is one the filesystem derives from the mode (GPFS
+/// `system.nfs4_acl`), the file matches it without a write. Writing that
+/// form would store an ACL, which GPFS then also lists as
+/// `system.gpfs_nfs4_acl` and refuses to remove. A derived view is left
+/// to the write of the source's form, which replaces it.
+fn dropExtraAcls(a: Allocator, fd: fsx.fd_t, meta: atomic.Metadata, only_listed: bool, why: *[]const u8) Error!void {
+    var inner: atomic.Why = .{};
+    for (0..atomic.acl_attributes.len) |_| {
+        const present = atomic.readAcls(a, fd, &inner) catch {
+            why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
+            return error.Refused;
+        };
+        const listed = if (only_listed) atomic.listedAcls(a, fd, &inner) catch {
+            why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
+            return error.Refused;
+        } else @as([atomic.acl_attributes.len]bool, @splat(true));
+        var extra: ?usize = null;
+        for (present.present, meta.acls.present, 0..) |have, want, i| if (have != null and want == null and listed[i]) {
+            extra = i;
+            break;
+        };
+        const i = extra orelse break;
+        if (linux.errno(atomic.ops.fremovexattr(fd, atomic.acl_attributes[i])) != .SUCCESS) {
+            why.* = "cannot preserve access control of a rewritten file";
+            return error.Refused;
+        }
     }
 }
 
@@ -744,6 +764,7 @@ fn publish(a: Allocator, anchor: Anchor, names: []const []const u8, image: []con
         window.finish(parent, &cleanup_why) catch {};
         return failOs(a, why, err, partial);
     };
+    atomic.ops.created(fd);
     var fd_open = true;
     var failed = true;
     defer if (failed) {
@@ -1598,6 +1619,44 @@ test "a deferred relocation seals each read-only directory once and flushes once
     try std.testing.expectEqual(@as(usize, 4), dir_chmods[1]);
     try std.testing.expect(fsyncs[0] > 0);
     try std.testing.expectEqual(@as(usize, 0), fsyncs[1]);
+}
+
+test "a GPFS file relocated under a default ACL keeps its mode-derived ACL unstored" {
+    if (linux.geteuid() == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-relocate-gpfs-{d}", .{ cwd, linux.getpid() });
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = try sys.result(linux.mkdirat(fsx.cwd, (try sys.z(&zb, root)).ptr, 0o755));
+    const script = try std.fmt.allocPrint(a, "{s}/run.sh", .{root});
+    {
+        const fd = try sys.openat(fsx.cwd, script, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o555);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "#!/bin/sh\nexec /stage/gen-1/bin/tool\n");
+    }
+
+    const old = atomic.ops.*;
+    defer atomic.ops.* = old;
+    dirseal.GpfsVirtual.reset();
+    dirseal.GpfsVirtual.inherit = "posix-default";
+    dirseal.GpfsVirtual.install();
+
+    var why: []const u8 = "";
+    relocateTree(a, root, "/stage/gen-1", "/live/tool/1.0", .{}, &why) catch |err| {
+        std.debug.print("relocateTree: {s}\n", .{why});
+        return err;
+    };
+
+    const f = try fsx.openRegular(fsx.cwd, script, false);
+    defer sys.close(f.fd);
+    try std.testing.expectEqualStrings("#!/bin/sh\nexec /live/tool/1.0/bin/tool\n", try fsx.readAll(a, f.fd, 128));
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.fstat(f.fd)).perm());
+    try std.testing.expect(!dirseal.GpfsVirtual.hasPosix(f.fd));
+    try std.testing.expectEqual(@as(usize, 0), dirseal.GpfsVirtual.writes);
 }
 
 test "a shortened path keeps its length with slashes, not NULs" {

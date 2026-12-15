@@ -270,10 +270,11 @@ fn isNfs4Family(name: []const u8) bool {
 }
 
 /// Names of the listed ACL attributes; any other system.* attribute is
-/// unsupported.
-fn listedAcls(a: Allocator, fd: sys.fd_t, why: *Why) Error![acl_attributes.len]bool {
+/// unsupported. A listed form is an ACL the file stores; a view the
+/// filesystem derives from the mode can be read without being listed.
+pub fn listedAcls(a: Allocator, fd: sys.fd_t, why: *Why) Error![acl_attributes.len]bool {
     var buf: [64 * 1024]u8 = undefined;
-    const n = try op(ops.flistxattr, .{ fd, &buf });
+    const n = try op(ops.flistxattr, .{ fd, buf[0..] });
     var listed = [_]bool{ false, false, false };
     var it = std.mem.splitScalar(u8, buf[0..n], 0);
     while (it.next()) |name| {
@@ -375,6 +376,8 @@ pub fn restoreMetadata(a: Allocator, fd: sys.fd_t, metadata: ?Metadata, mode: u3
     };
     _ = try op(ops.fchown, .{ fd, m.info.uid, m.info.gid });
     _ = try op(ops.fchmod, .{ fd, mode });
+    try dropExtraAcls(a, fd, m, true, why);
+
     var primary: ?usize = null;
     for (m.acls.present, 0..) |p, i| if (p != null) {
         primary = i;
@@ -388,23 +391,37 @@ pub fn restoreMetadata(a: Allocator, fd: sys.fd_t, metadata: ?Metadata, mode: u3
             _ = try op(ops.fsetxattr, .{ fd, acl_attributes[i], v });
         }
     }
-    for (acl_attributes) |_| {
-        const present = try readAcls(a, fd, why);
-        defer present.deinit(a);
-        var extra: ?usize = null;
-        for (present.present, m.acls.present, 0..) |p, want, i| if (p != null and want == null) {
-            extra = i;
-            break;
-        };
-        const i = extra orelse break;
-        _ = try op(ops.fremovexattr, .{ fd, acl_attributes[i] });
-    }
+    try dropExtraAcls(a, fd, m, false, why);
     const restored = try fsx.fstat(fd);
     if (restored.uid != m.info.uid or restored.gid != m.info.gid or restored.perm() != mode)
         return refuse(a, why, "ownership or mode did not round-trip: expected {d}:{d} {o}, found {d}:{d} {o}", .{ m.info.uid, m.info.gid, mode, restored.uid, restored.gid, restored.perm() });
     const restored_acls = try readAcls(a, fd, why);
     defer restored_acls.deinit(a);
     if (!restored_acls.eql(m.acls)) return refuse(a, why, "access-control attributes did not round-trip", .{});
+}
+
+/// Remove each ACL form the file has that the source lacks; with
+/// `only_listed`, only a form the file lists, which is an ACL it stores.
+/// That pass runs before the source's form is written: an ACL the new file
+/// inherited from its directory is then gone, and where the source's only
+/// form is one the filesystem derives from the mode (GPFS
+/// `system.nfs4_acl`), the file matches it without a write. Writing that
+/// form would store an ACL, which GPFS then also lists as
+/// `system.gpfs_nfs4_acl` and refuses to remove. A derived view is left
+/// to the write of the source's form, which replaces it.
+fn dropExtraAcls(a: Allocator, fd: sys.fd_t, m: Metadata, only_listed: bool, why: *Why) Error!void {
+    for (acl_attributes) |_| {
+        const present = try readAcls(a, fd, why);
+        defer present.deinit(a);
+        const listed = if (only_listed) try listedAcls(a, fd, why) else @as([acl_attributes.len]bool, @splat(true));
+        var extra: ?usize = null;
+        for (present.present, m.acls.present, 0..) |p, want, i| if (p != null and want == null and listed[i]) {
+            extra = i;
+            break;
+        };
+        const i = extra orelse break;
+        _ = try op(ops.fremovexattr, .{ fd, acl_attributes[i] });
+    }
 }
 
 /// Called before each named step; a test hook can stop the program there.

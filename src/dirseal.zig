@@ -290,6 +290,7 @@ pub fn writeHeld(a: Allocator, dir: sys.fd_t, path: []const u8, data: []const u8
     defer a.free(write_step);
     if (faults.fails(write_step)) return injected(a, write_step, why);
     const fd = sys.openat(dir, tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600) catch |err| return osFail(a, err, path, why);
+    atomic.ops.created(fd);
     var open = true;
     var renamed = false;
     defer if (open) sys.close(fd);
@@ -612,6 +613,7 @@ fn writeJournal(a: Allocator, dir: sys.fd_t, name: []const u8, body: []const u8,
     const tmp = std.fmt.allocPrint(a, ".{s}.{d}.{d}.tmp", .{ name, linux.getpid(), nextStamp() }) catch return error.OutOfMemory;
     defer a.free(tmp);
     const fd = sys.openat(dir, tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600) catch |err| return osFail(a, err, path, why);
+    atomic.ops.created(fd);
     var open = true;
     defer if (open) sys.close(fd);
     errdefer unlinkAt(dir, tmp);
@@ -788,6 +790,8 @@ fn restoreFile(a: Allocator, fd: sys.fd_t, meta: atomic.Metadata, path: []const 
         }
         break;
     }
+    try dropExtraAcls(a, fd, meta, true, why);
+
     var inner: atomic.Why = .{};
     const now = atomic.readAcls(a, fd, &inner) catch {
         why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
@@ -808,14 +812,32 @@ fn restoreFile(a: Allocator, fd: sys.fd_t, meta: atomic.Metadata, path: []const 
             break;
         };
     }
+    try dropExtraAcls(a, fd, meta, false, why);
+}
+
+/// Remove each ACL form the file has that the source lacks; with
+/// `only_listed`, only a form the file lists, which is an ACL it stores.
+/// That pass runs before the source's form is written: an ACL the new file
+/// inherited from its directory is then gone, and where the source's only
+/// form is one the filesystem derives from the mode (GPFS
+/// `system.nfs4_acl`), the file matches it without a write. Writing that
+/// form would store an ACL, which GPFS then also lists as
+/// `system.gpfs_nfs4_acl` and refuses to remove. A derived view is left
+/// to the write of the source's form, which replaces it.
+fn dropExtraAcls(a: Allocator, fd: sys.fd_t, meta: atomic.Metadata, only_listed: bool, why: *[]const u8) Error!void {
+    var inner: atomic.Why = .{};
     for (0..atomic.acl_attributes.len) |_| {
         const present = atomic.readAcls(a, fd, &inner) catch {
             why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
             return error.Refused;
         };
         defer present.deinit(a);
+        const listed = if (only_listed) atomic.listedAcls(a, fd, &inner) catch {
+            why.* = if (inner.msg.len > 0) inner.msg else "cannot read access metadata";
+            return error.Refused;
+        } else @as([atomic.acl_attributes.len]bool, @splat(true));
         var extra: ?usize = null;
-        for (present.present, meta.acls.present, 0..) |have, wanted, i| if (have != null and wanted == null) {
+        for (present.present, meta.acls.present, 0..) |have, wanted, i| if (have != null and wanted == null and listed[i]) {
             extra = i;
             break;
         };
@@ -1045,13 +1067,46 @@ test "dirseal holds a read-only directory, writes inside it, and restores its mo
 /// GPFS as measured on a cluster: with no stored ACL, `system.nfs4_acl`
 /// answers a view derived from the mode and nothing is listed. Writing
 /// that name stores an ACL, which is then listed as `system.gpfs_nfs4_acl`,
-/// and removing it is refused with EPERM.
-const GpfsVirtual = struct {
+/// and removing it is refused with EPERM. With `inherit` set, a file made
+/// under a directory's default ACL gets that POSIX access ACL: it is listed,
+/// `system.nfs4_acl` then has no data, and removing it leaves the
+/// mode-derived view.
+pub const GpfsVirtual = struct {
     var keys: [16][2]u64 = undefined;
     var vals: [16][64]u8 = undefined;
     var lens: [16]usize = undefined;
     var count: usize = 0;
-    var writes: usize = 0;
+    pub var writes: usize = 0;
+    pub var inherit: ?[]const u8 = null;
+    var posix: [16][2]u64 = undefined;
+    var posix_count: usize = 0;
+
+    pub fn reset() void {
+        count = 0;
+        writes = 0;
+        inherit = null;
+        posix_count = 0;
+    }
+    pub fn install() void {
+        atomic.ops.flistxattr = list;
+        atomic.ops.fgetxattr = get;
+        atomic.ops.fsetxattr = set;
+        atomic.ops.fremovexattr = remove;
+        atomic.ops.created = created;
+    }
+    fn findPosix(fd: sys.fd_t) ?usize {
+        const k = key(fd);
+        for (posix[0..posix_count], 0..) |have, i| if (have[0] == k[0] and have[1] == k[1]) return i;
+        return null;
+    }
+    pub fn hasPosix(fd: sys.fd_t) bool {
+        return findPosix(fd) != null;
+    }
+    fn created(fd: sys.fd_t) void {
+        if (inherit == null) return;
+        posix[posix_count] = key(fd);
+        posix_count += 1;
+    }
 
     fn fail(e: linux.E) usize {
         return @bitCast(-@as(isize, @backingInt(e)));
@@ -1070,13 +1125,20 @@ const GpfsVirtual = struct {
         return bytes.len;
     }
     fn list(fd: sys.fd_t, buf: []u8) usize {
-        if (find(fd) != null) return copy(buf, "system.gpfs_nfs4_acl\x00");
-        return 0;
+        var n: usize = 0;
+        if (find(fd) != null) n += copy(buf[n..], "system.gpfs_nfs4_acl\x00");
+        if (findPosix(fd) != null) n += copy(buf[n..], "system.posix_acl_access\x00");
+        return n;
     }
     fn get(fd: sys.fd_t, name: [:0]const u8, buf: []u8) usize {
         const stored = find(fd);
+        if (std.mem.eql(u8, name, "system.posix_acl_access")) {
+            if (findPosix(fd) != null) return copy(buf, inherit.?);
+            return fail(.NODATA);
+        }
         if (std.mem.eql(u8, name, "system.nfs4_acl")) {
             if (stored) |i| return copy(buf, vals[i][0..lens[i]]);
+            if (findPosix(fd) != null) return fail(.NODATA);
             const st = fsx.fstat(fd) catch unreachable;
             var tmp: [64]u8 = undefined;
             return copy(buf, std.mem.print(&tmp, "derived {o}", .{st.perm()}) catch unreachable);
@@ -1096,11 +1158,61 @@ const GpfsVirtual = struct {
         return 0;
     }
     fn remove(fd: sys.fd_t, name: [:0]const u8) usize {
-        _ = name;
+        if (std.mem.eql(u8, name, "system.posix_acl_access")) {
+            const i = findPosix(fd) orelse return fail(.NODATA);
+            posix[i] = posix[posix_count - 1];
+            posix_count -= 1;
+            return 0;
+        }
         if (find(fd) != null) return fail(.PERM);
         return fail(.NODATA);
     }
 };
+
+test "a GPFS file rewritten under a default ACL keeps its mode-derived ACL unstored" {
+    if (linux.geteuid() == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-dirseal-gpfs-file-{d}", .{ cwd, linux.getpid() });
+    const sub = try std.fmt.allocPrint(a, "{s}/locked", .{root});
+    const target = try std.fmt.allocPrint(a, "{s}/hello.txt", .{sub});
+    var zb: [sys.path_max:0]u8 = undefined;
+    defer {
+        if (sys.z(&zb, sub)) |z| _ = linux.fchmodat(fsx.cwd, z.ptr, 0o755) else |_| {}
+        fsx.deleteTree(a, fsx.cwd, root) catch {};
+    }
+    try atomic.makedirs(sub);
+    {
+        const fd = try sys.openat(fsx.cwd, target, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o555);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "old\n");
+    }
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, sub)).ptr, 0o555)));
+
+    const old = atomic.ops.*;
+    defer atomic.ops.* = old;
+    GpfsVirtual.reset();
+    GpfsVirtual.inherit = "posix-default";
+    GpfsVirtual.install();
+
+    var why: []const u8 = "";
+    var hold = (try holdDirectory(a, sub, &why)).?;
+    writeHeld(a, hold.fd, target, "new\n", "test", .{}, &why) catch |err| {
+        std.debug.print("writeHeld: {s}\n", .{why});
+        return err;
+    };
+    try hold.finish(sub, &why);
+
+    const f = try fsx.openRegular(fsx.cwd, target, false);
+    defer sys.close(f.fd);
+    try std.testing.expectEqualStrings("new\n", try fsx.readAll(a, f.fd, 64));
+    try std.testing.expectEqual(@as(u32, 0o555), (try fsx.fstat(f.fd)).perm());
+    try std.testing.expect(!GpfsVirtual.hasPosix(f.fd));
+    try std.testing.expectEqual(@as(usize, 0), GpfsVirtual.writes);
+}
 
 test "dirseal restores a GPFS directory without storing its mode-derived ACL" {
     if (linux.geteuid() == 0) return;
@@ -1121,12 +1233,8 @@ test "dirseal restores a GPFS directory without storing its mode-derived ACL" {
 
     const old = atomic.ops.*;
     defer atomic.ops.* = old;
-    GpfsVirtual.count = 0;
-    GpfsVirtual.writes = 0;
-    atomic.ops.flistxattr = GpfsVirtual.list;
-    atomic.ops.fgetxattr = GpfsVirtual.get;
-    atomic.ops.fsetxattr = GpfsVirtual.set;
-    atomic.ops.fremovexattr = GpfsVirtual.remove;
+    GpfsVirtual.reset();
+    GpfsVirtual.install();
 
     var why: []const u8 = "";
     var hold = (try holdDirectory(a, sub, &why)).?;
@@ -1163,12 +1271,8 @@ test "a GPFS directory sealed while its sealed parent is held keeps no stored AC
 
     const old = atomic.ops.*;
     defer atomic.ops.* = old;
-    GpfsVirtual.count = 0;
-    GpfsVirtual.writes = 0;
-    atomic.ops.flistxattr = GpfsVirtual.list;
-    atomic.ops.fgetxattr = GpfsVirtual.get;
-    atomic.ops.fsetxattr = GpfsVirtual.set;
-    atomic.ops.fremovexattr = GpfsVirtual.remove;
+    GpfsVirtual.reset();
+    GpfsVirtual.install();
 
     var why: []const u8 = "";
     const root_fd = try openDirLong(root, false);
