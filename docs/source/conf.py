@@ -185,12 +185,12 @@ html_theme_options = {
                 {
                     "title": "eessi-arch-guard",
                     "url": "https://stackhands.github.io/eessi-arch-guard/",
-                    "summary": "Reload EESSI in a Slurm task that inherited a stack loaded for another CPU or GPU, as srun from a login shell does",
+                    "summary": "Reload EESSI and apply hardware-keyed [[env]] rules in a Slurm task that inherited a stack loaded for another CPU or GPU, as srun from a login shell does",
                 },
                 {
                     "title": "eb-local",
                     "url": "https://stackhands.github.io/eb-local/",
-                    "summary": "Build on EESSI-extend inside a Slurm job's node-local disk, compile your own code with RPATH, list and uninstall per CPU target",
+                    "summary": "Build on EESSI-extend inside a Slurm job's node-local disk, compile with RPATH, list/uninstall per CPU target, and export/promote/import signed relocatable module closures",
                 },
                 {
                     "title": "eb-keep-logs",
@@ -200,7 +200,7 @@ html_theme_options = {
                 {
                     "title": "eb-pipeline",
                     "url": "https://stackhands.github.io/eb-pipeline/",
-                    "summary": "Drive a site's EasyBuild builds from one site file, through eb-stack, eb-staged-rebuild and eb-keep-logs",
+                    "summary": "Drive a site's EasyBuild builds and signed closure publication from one site file, through eb-stack, eb-local, eb-staged-rebuild and eb-keep-logs",
                 },
                 {
                     "title": "rfc9162",
@@ -210,7 +210,7 @@ html_theme_options = {
                 {
                     "title": "easybuild-workflow-template",
                     "url": "https://stackhands.github.io/easybuild-workflow-template/",
-                    "summary": "Content-addressed Snakemake workflow template for reproducible EasyBuild user prefixes on EESSI",
+                    "summary": "Content-addressed Snakemake workflow template for reproducible EasyBuild user prefixes and closure exports on EESSI",
                 },
             ],
         },

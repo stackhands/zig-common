@@ -42,6 +42,18 @@ pub const swap = @import("swap.zig");
 pub const time = @import("time.zig");
 /// Parsing `/proc/self/mountinfo` entries with kernel octal unescaping.
 pub const mountinfo = @import("mountinfo.zig");
+/// Per-filesystem Linux capability detection, tuning, and CVMFS/Lustre xattr probes.
+pub const fsprofile = @import("fsprofile.zig");
+/// Unprivileged Linux Landlock LSM filesystem sandboxing (Linux 5.13+, ABI v1+).
+pub const landlock = @import("landlock.zig");
+/// Batched asynchronous filesystem metadata (`IORING_OP_STATX`) via `std.os.linux.IoUring`.
+pub const uring = @import("uring.zig");
+/// Modern Linux FD-based Mount API (`open_tree`, `mount_setattr`, `move_mount`).
+pub const mount = @import("mount.zig");
+/// Direct, shell-free Lmod client (`lmod python <op>` and `--terse avail`).
+pub const lmod = @import("lmod.zig");
+/// Unprivileged Linux user + mount namespace entry and direct `mount(2)` helpers.
+pub const userns = @import("userns.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

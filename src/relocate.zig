@@ -24,6 +24,8 @@ const atomic = @import("atomic.zig");
 const pytext = @import("pytext.zig");
 const dirseal = @import("dirseal.zig");
 const elf_mod = @import("elf.zig");
+const fsprofile = @import("fsprofile.zig");
+const uring = @import("uring.zig");
 const Allocator = std.mem.Allocator;
 
 /// Refused, with the reason in the caller's `why`, or out of memory.
@@ -147,22 +149,25 @@ pub fn replacePrefix(a: Allocator, data: []const u8, old: []const u8, new: []con
     }
     var out: std.ArrayList(u8) = .empty;
     var count: usize = 0;
-    var index: usize = 0;
-    while (index < data.len) {
-        if (std.mem.startsWith(u8, data[index..], old)) {
-            const after = index + old.len;
-            const left_ok = index == 0 or !pathChar(data[index - 1]) or (old[0] == '/' and afterOption(data, index));
-            const right_ok = after >= data.len or !pathChar(data[after]);
-            if (left_ok and right_ok) {
-                try out.appendSlice(a, new);
-                index = after;
-                count += 1;
-                continue;
-            }
+    var cursor: usize = 0;
+    var search: usize = 0;
+    while (std.mem.indexOfPos(u8, data, search, old)) |hit| {
+        const after = hit + old.len;
+        const left_ok = hit == 0 or !pathChar(data[hit - 1]) or (old[0] == '/' and afterOption(data, hit));
+        const right_ok = after >= data.len or !pathChar(data[after]);
+        if (left_ok and right_ok) {
+            if (count == 0) try out.ensureTotalCapacity(a, data.len);
+            try out.appendSlice(a, data[cursor..hit]);
+            try out.appendSlice(a, new);
+            cursor = after;
+            search = after;
+            count += 1;
+        } else {
+            search = hit + 1;
         }
-        try out.append(a, data[index]);
-        index += 1;
     }
+    if (count == 0) return .{ .bytes = try a.dupe(u8, data), .count = 0 };
+    try out.appendSlice(a, data[cursor..]);
     return .{ .bytes = out.items, .count = count };
 }
 
@@ -534,26 +539,60 @@ fn refusePunch(a: Allocator, why: *[]const u8, partial: []const u8) Error {
     return error.Refused;
 }
 
+fn punchBlockAlign() usize {
+    // `fallocate(PUNCH_HOLE | KEEP_SIZE)` does not require filesystem-block
+    // alignment (the kernel zeroes partial edge blocks and frees full blocks
+    // inside the range). Aligning to host page size avoids syscalls on tiny
+    // zero runs without skipping 4 KiB..512 KiB holes on NFSv4 where
+    // `stx_blksize` reports `rsize` (often 1 MiB).
+    return @max(std.heap.pageSize(), 4096);
+}
+
+/// Skip ahead to the next zero byte starting at `from`, using 32-byte SIMD.
+fn findZeroSimd(data: []const u8, from: usize) usize {
+    const Vec = @Vector(32, u8);
+    const zeros: Vec = @splat(0);
+    var i = from;
+    while (i + 32 <= data.len) : (i += 32) {
+        const chunk: Vec = data[i..][0..32].*;
+        if (@reduce(.Or, chunk == zeros)) break;
+    }
+    while (i < data.len and data[i] != 0) : (i += 1) {}
+    return i;
+}
+
+/// Skip ahead to the end of a contiguous zero run starting at `from`, using
+/// 32-byte SIMD.
+fn findNonZeroSimd(data: []const u8, from: usize) usize {
+    const Vec = @Vector(32, u8);
+    const zeros: Vec = @splat(0);
+    var i = from;
+    while (i + 32 <= data.len) : (i += 32) {
+        const chunk: Vec = data[i..][0..32].*;
+        if (@reduce(.Or, chunk != zeros)) break;
+    }
+    while (i < data.len and data[i] == 0) : (i += 1) {}
+    return i;
+}
+
 fn punchZeros(a: Allocator, fd: fsx.fd_t, data: []const u8, partial: []const u8, why: *[]const u8) Error!void {
-    var index: usize = 0;
+    const block_align = punchBlockAlign();
+    const mask = block_align - 1;
+    const punch_mode: linux.mode_t = linux.FALLOC.FL_KEEP_SIZE | linux.FALLOC.FL_PUNCH_HOLE;
+    var index = findZeroSimd(data, 0);
     while (index < data.len) {
-        if (data[index] != 0) {
-            index += 1;
-            continue;
-        }
-        var end = index;
-        while (end < data.len and data[end] == 0) end += 1;
-        const start = (index + 4095) & ~@as(usize, 4095);
-        const aligned = end & ~@as(usize, 4095);
+        const end = findNonZeroSimd(data, index);
+        const start = (index + mask) & ~mask;
+        const aligned = end & ~mask;
         if (aligned > start) {
             while (true) {
-                if (sys.result(linux.fallocate(fd, 3, @intCast(start), @intCast(aligned - start))) catch {
+                if (sys.result(linux.fallocate(fd, punch_mode, @intCast(start), @intCast(aligned - start))) catch {
                     if (punchIgnored()) break;
                     return refusePunch(a, why, partial);
                 }) |_| break;
             }
         }
-        index = end;
+        index = findZeroSimd(data, end);
     }
 }
 
@@ -936,49 +975,196 @@ fn readlinkAnchored(a: Allocator, anchor: Anchor, path: []const u8) ![]u8 {
 }
 
 const Group = struct { dev: u64, ino: u64, nlink: u32, names: std.ArrayList([]const u8) };
+const InodeKey = struct { dev: u64, ino: u64 };
+const InodeMap = std.AutoHashMapUnmanaged(InodeKey, usize);
 
-fn consider(a: Allocator, anchor: Anchor, groups: *std.ArrayList(Group), path: []const u8, why: *[]const u8) Error!void {
-    const info = statAnchored(anchor, path, false) catch |err| return failOs(a, why, err, path);
-    if (!info.isReg()) return;
-    for (groups.items) |*group| if (group.dev == info.dev and group.ino == info.ino) {
-        try group.names.append(a, path);
+fn addRegular(a: Allocator, groups: *std.ArrayList(Group), inode_map: *InodeMap, info: fsx.Stat, path: []const u8) Allocator.Error!void {
+    const key: InodeKey = .{ .dev = info.dev, .ino = info.ino };
+    const gop = try inode_map.getOrPut(a, key);
+    if (gop.found_existing) {
+        try groups.items[gop.value_ptr.*].names.append(a, path);
         return;
-    };
+    }
     var names: std.ArrayList([]const u8) = .empty;
     try names.append(a, path);
+    gop.value_ptr.* = groups.items.len;
     try groups.append(a, .{ .dev = info.dev, .ino = info.ino, .nlink = info.nlink, .names = names });
 }
 
 fn collect(a: Allocator, anchor: Anchor, root: []const u8, skip_names: []const []const u8, groups: *std.ArrayList(Group), links: *std.ArrayList([]const u8), why: *[]const u8) Error!void {
+    const prof = fsprofile.probeFd(a, anchor.fd) catch fsprofile.Profile{};
+    var batch = uring.BatchStat.initForProfile(prof);
+    defer batch.deinit();
+    var inode_map: InodeMap = .empty;
+    defer inode_map.deinit(a);
+    const statx_flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT |
+        (if (prof.prefer_dont_sync_statx) linux.AT.STATX_DONT_SYNC else @as(u32, 0));
+    const statx_mask: linux.STATX = .{ .TYPE = true, .MODE = true, .INO = true, .NLINK = true };
+    try collectDir(a, anchor, root, skip_names, &batch, statx_flags, statx_mask, &inode_map, groups, links, why);
+}
+
+fn collectDir(
+    a: Allocator,
+    anchor: Anchor,
+    root: []const u8,
+    skip_names: []const []const u8,
+    batch: *uring.BatchStat,
+    statx_flags: u32,
+    statx_mask: linux.STATX,
+    inode_map: *InodeMap,
+    groups: *std.ArrayList(Group),
+    links: *std.ArrayList([]const u8),
+    why: *[]const u8,
+) Error!void {
     var subdirs: std.ArrayList([]const u8) = .empty;
     {
         const fd = openAnchored(anchor, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return failOs(a, why, err, root);
         defer sys.close(fd);
         var it = fsx.DirIter.init(a, fd) catch |err| return failOs(a, why, err, root);
         defer it.deinit(a);
+        // Gather entry names needing statx so we can issue one io_uring batch
+        // directly on `fd` (avoiding per-file path re-walks from `anchor`).
+        var need_stat_names: std.ArrayList([]const u8) = .empty;
+        defer need_stat_names.deinit(a);
         while (true) {
             const entry = it.next() catch |err| return failOs(a, why, err, root);
             const item = entry orelse break;
             if (isSkipped(item.name, skip_names)) continue;
-            const child = try std.fs.path.join(a, &.{ root, item.name });
-            const kind = kindAnchored(anchor, child);
-            if (std.mem.eql(u8, kind, "symlink")) {
-                try links.append(a, child);
-            } else if (std.mem.eql(u8, kind, "dir")) {
-                try subdirs.append(a, child);
-            } else if (std.mem.eql(u8, kind, "file")) {
-                try consider(a, anchor, groups, child, why);
+            switch (item.type) {
+                fsx.DT.LNK => try links.append(a, try std.fs.path.join(a, &.{ root, item.name })),
+                fsx.DT.DIR => try subdirs.append(a, try std.fs.path.join(a, &.{ root, item.name })),
+                fsx.DT.FIFO, fsx.DT.CHR, fsx.DT.BLK, fsx.DT.SOCK => {},
+                else => {
+                    // Regular files (need dev/ino/nlink) and DT_UNKNOWN entries go through batched statx.
+                    try need_stat_names.append(a, try a.dupe(u8, item.name));
+                },
+            }
+        }
+        if (need_stat_names.items.len > 0) {
+            const outcomes = try a.alloc(uring.StatOutcome, need_stat_names.items.len);
+            defer a.free(outcomes);
+            try batch.statxAllWithFlags(a, fd, need_stat_names.items, statx_flags, statx_mask, outcomes);
+            for (need_stat_names.items, outcomes) |name, outcome| {
+                const child = try std.fs.path.join(a, &.{ root, name });
+                switch (outcome) {
+                    .ok => |info| {
+                        if (info.isLink()) {
+                            try links.append(a, child);
+                        } else if (info.isDir()) {
+                            try subdirs.append(a, child);
+                        } else if (info.isReg()) {
+                            try addRegular(a, groups, inode_map, info, child);
+                        }
+                    },
+                    .err => |err| switch (err) {
+                        error.NotFound => {},
+                        else => return failOs(a, why, err, child),
+                    },
+                }
             }
         }
     }
-    for (subdirs.items) |dir| try collect(a, anchor, dir, skip_names, groups, links, why);
+    for (subdirs.items) |dir| try collectDir(a, anchor, dir, skip_names, batch, statx_flags, statx_mask, inode_map, groups, links, why);
 }
+
+const SEEK_DATA: usize = 3;
+const SEEK_HOLE: usize = 4;
 
 fn containsChunked(fd: fsx.fd_t, old: []const u8) !bool {
     if (old.len == 0 or old.len > 4096) return error.Unexpected;
+    _ = linux.fadvise(fd, 0, 0, linux.POSIX_FADV.SEQUENTIAL);
+    // When `old` contains no NUL bytes (every real filesystem prefix), skip
+    // sparse zero holes in O(extents) using Linux `SEEK_DATA` / `SEEK_HOLE`.
+    const can_skip_holes = std.mem.indexOfScalar(u8, old, 0) == null;
+    if (can_skip_holes) {
+        if (containsChunkedSparse(fd, old)) |found| return found else |err| switch (err) {
+            error.Unsupported => {
+                // Filesystem lacks SEEK_DATA/SEEK_HOLE: rewind and scan linearly.
+                _ = try sys.call(linux.lseek, .{ fd, @as(linux.off_t, 0), @as(usize, linux.SEEK.SET) });
+            },
+            else => return err,
+        }
+    }
+    return containsChunkedLinear(fd, old);
+}
+
+fn containsChunkedSparse(fd: fsx.fd_t, old: []const u8) !bool {
+    var carry: [4096]u8 = undefined;
+    var buf: [256 * 1024]u8 = undefined;
+    const max_carry = old.len - 1;
+    var off: linux.off_t = 0;
+    while (true) {
+        const drc = linux.lseek(fd, off, SEEK_DATA);
+        const data_off: linux.off_t = switch (linux.errno(drc)) {
+            .SUCCESS => @intCast(drc),
+            .NXIO => return false, // at or past EOF; only holes remain
+            .INVAL, .OPNOTSUPP, .SPIPE => return error.Unsupported,
+            else => {
+                _ = try sys.result(drc);
+                return error.Unexpected;
+            },
+        };
+        const hrc = linux.lseek(fd, data_off, SEEK_HOLE);
+        const hole_off: linux.off_t = switch (linux.errno(hrc)) {
+            .SUCCESS => @intCast(hrc),
+            .NXIO => return false,
+            .INVAL, .OPNOTSUPP, .SPIPE => return error.Unsupported,
+            else => {
+                _ = try sys.result(hrc);
+                return error.Unexpected;
+            },
+        };
+        if (hole_off <= data_off) {
+            off = data_off + 1;
+            continue;
+        }
+        // Scan only the non-hole extent [data_off, hole_off).
+        var cur: linux.off_t = data_off;
+        var carry_len: usize = 0;
+        while (cur < hole_off) {
+            const want: usize = @intCast(@min(@as(i64, buf.len), hole_off - cur));
+            const n = try sys.call(linux.pread, .{ fd, &buf, want, cur });
+            if (n == 0) return false;
+            if (std.mem.indexOf(u8, buf[0..n], old) != null) return true;
+            if (carry_len > 0) {
+                var window: [4096 * 2]u8 = undefined;
+                const take = @min(old.len, n);
+                @memcpy(window[0..carry_len], carry[0..carry_len]);
+                @memcpy(window[carry_len .. carry_len + take], buf[0..take]);
+                if (std.mem.indexOf(u8, window[0 .. carry_len + take], old) != null) return true;
+            }
+            updateCarry(&carry, &carry_len, max_carry, buf[0..n]);
+            cur += @intCast(n);
+        }
+        off = hole_off;
+    }
+}
+
+fn updateCarry(carry: *[4096]u8, carry_len: *usize, max_carry: usize, chunk: []const u8) void {
+    if (max_carry == 0) {
+        carry_len.* = 0;
+    } else if (chunk.len >= max_carry) {
+        @memcpy(carry[0..max_carry], chunk[chunk.len - max_carry .. chunk.len]);
+        carry_len.* = max_carry;
+    } else {
+        const total = carry_len.* + chunk.len;
+        if (total > max_carry) {
+            const drop = total - max_carry;
+            const keep_old = carry_len.* - drop;
+            if (keep_old > 0) std.mem.copyForwards(u8, carry[0..keep_old], carry[drop..carry_len.*]);
+            @memcpy(carry[keep_old .. keep_old + chunk.len], chunk);
+            carry_len.* = max_carry;
+        } else {
+            @memcpy(carry[carry_len.* .. carry_len.* + chunk.len], chunk);
+            carry_len.* = total;
+        }
+    }
+}
+
+fn containsChunkedLinear(fd: fsx.fd_t, old: []const u8) !bool {
     var carry: [4096]u8 = undefined;
     var carry_len: usize = 0;
-    var buf: [64 * 1024]u8 = undefined;
+    var buf: [256 * 1024]u8 = undefined;
     const max_carry = old.len - 1;
     while (true) {
         const n = try sys.read(fd, &buf);
@@ -991,24 +1177,7 @@ fn containsChunked(fd: fsx.fd_t, old: []const u8) !bool {
             @memcpy(window[carry_len .. carry_len + take], buf[0..take]);
             if (std.mem.indexOf(u8, window[0 .. carry_len + take], old) != null) return true;
         }
-        if (max_carry == 0) {
-            carry_len = 0;
-        } else if (n >= max_carry) {
-            @memcpy(carry[0..max_carry], buf[n - max_carry .. n]);
-            carry_len = max_carry;
-        } else {
-            const total = carry_len + n;
-            if (total > max_carry) {
-                const drop = total - max_carry;
-                const keep_old = carry_len - drop;
-                if (keep_old > 0) std.mem.copyForwards(u8, carry[0..keep_old], carry[drop..carry_len]);
-                @memcpy(carry[keep_old .. keep_old + n], buf[0..n]);
-                carry_len = max_carry;
-            } else {
-                @memcpy(carry[carry_len .. carry_len + n], buf[0..n]);
-                carry_len = total;
-            }
-        }
+        updateCarry(&carry, &carry_len, max_carry, buf[0..n]);
     }
 }
 
@@ -1117,18 +1286,26 @@ fn sweepReady(a: Allocator, anchor: Anchor, root: []const u8, found: *std.ArrayL
         while (true) {
             const entry = it.next() catch |err| return failOs(a, why, err, root);
             const item = entry orelse break;
-            const child = try std.fs.path.join(a, &.{ root, item.name });
-            const kind = kindAnchored(anchor, child);
-            if (std.mem.eql(u8, kind, "symlink")) continue;
-            if (std.mem.eql(u8, kind, "dir")) {
-                try subdirs.append(a, child);
+            if (item.type == fsx.DT.LNK) continue;
+            const is_dir = switch (item.type) {
+                fsx.DT.DIR => true,
+                fsx.DT.REG, fsx.DT.FIFO, fsx.DT.CHR, fsx.DT.BLK, fsx.DT.SOCK => false,
+                else => blk: {
+                    const st = fsx.statAtCached(fd, item.name, false) catch continue;
+                    if (st.isLink()) continue;
+                    break :blk st.isDir();
+                },
+            };
+            if (is_dir) {
+                try subdirs.append(a, try std.fs.path.join(a, &.{ root, item.name }));
                 continue;
             }
             if (keep_ready and std.mem.startsWith(u8, item.name, ".") and std.mem.endsWith(u8, item.name, ".ebsr-ready")) {
-                try found.append(a, child);
+                try found.append(a, try std.fs.path.join(a, &.{ root, item.name }));
             } else if (!std.mem.endsWith(u8, item.name, ".ebsr-ready")) {
                 for (private_suffixes) |suffix| {
                     if (std.mem.endsWith(u8, item.name, suffix)) {
+                        const child = try std.fs.path.join(a, &.{ root, item.name });
                         try discardPath(a, anchor, child, why);
                         break;
                     }
@@ -1281,6 +1458,22 @@ fn relocateWalk(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, 
             why.* = try a.print("{s} is larger than 1 GiB and records the generation path", .{group.names.items[0]});
             return error.Refused;
         }
+        // Stream-scan large files before allocating up to 1 GiB in heap RAM;
+        // almost all large shared libraries in EasyBuild trees are untouched.
+        if (info.size > 16 * 1024 * 1024 and old.len > 0 and old.len <= 4096) {
+            const found = containsChunked(fd, old) catch |err| {
+                sys.close(fd);
+                return failOs(a, why, err, group.names.items[0]);
+            };
+            if (!found) {
+                sys.close(fd);
+                continue;
+            }
+            _ = sys.call(linux.lseek, .{ fd, @as(linux.off_t, 0), @as(usize, linux.SEEK.SET) }) catch |err| {
+                sys.close(fd);
+                return failOs(a, why, err, group.names.items[0]);
+            };
+        }
         const data = fsx.readAll(a, fd, opts.max_bytes) catch |err| {
             sys.close(fd);
             return failOs(a, why, err, group.names.items[0]);
@@ -1361,6 +1554,11 @@ pub fn scanTree(a: Allocator, root: []const u8, old: []const u8, opts: Options, 
                 report.has_binary_prefix_refs = true;
             }
             continue;
+        }
+        // Stream-scan large files before allocating them in heap RAM.
+        if (info.size > 16 * 1024 * 1024 and old.len > 0 and old.len <= 4096) {
+            if (!(containsChunked(f, old) catch false)) continue;
+            _ = sys.call(linux.lseek, .{ f, @as(linux.off_t, 0), @as(usize, linux.SEEK.SET) }) catch |err| return failOs(a, why, err, p);
         }
         const data = fsx.readAll(a, f, opts.max_bytes) catch |err| return failOs(a, why, err, p);
         if (std.mem.indexOf(u8, data, old) == null) continue;
@@ -2014,4 +2212,39 @@ test "a file swapped in under the ready name during a commit is not taken for th
     const left = try fsx.statAt(SwapReady.dir, SwapReady.name, false);
     try std.testing.expectEqual(@as(u64, 0), left.size);
     try std.testing.expectEqual(@as(u32, 1), left.nlink);
+}
+
+test "SIMD zero-run scanners match scalar across all alignments" {
+    var data: [193]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @intCast((i % 7) + 1);
+    @memset(data[13..49], 0);
+    @memset(data[95..96], 0);
+    @memset(data[128..193], 0);
+
+    var pos: usize = 0;
+    while (pos <= data.len) : (pos += 1) {
+        var expected_zero = pos;
+        while (expected_zero < data.len and data[expected_zero] != 0) : (expected_zero += 1) {}
+        try std.testing.expectEqual(expected_zero, findZeroSimd(&data, pos));
+
+        var expected_nz = pos;
+        while (expected_nz < data.len and data[expected_nz] == 0) : (expected_nz += 1) {}
+        try std.testing.expectEqual(expected_nz, findNonZeroSimd(&data, pos));
+    }
+}
+
+test "containsChunked skips sparse holes via SEEK_DATA and finds needle inside data extent" {
+    const gpa = std.testing.allocator;
+    const scratch = try @import("test_support.zig").ScratchDir.init(gpa, "reloc-sparse");
+    defer scratch.deinit();
+
+    const fd = try sys.openat(scratch.fd, "sparse.bin", .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true }, 0o600);
+    defer sys.close(fd);
+    // Create a 32 MiB sparse file with only one tiny data extent at 16 MiB.
+    _ = try sys.call(linux.ftruncate, .{ fd, @as(linux.off_t, 32 * 1024 * 1024) });
+    const marker = "/stage/old/prefix/lib/libdemo.so";
+    _ = try sys.call(linux.pwrite, .{ fd, marker.ptr, marker.len, @as(linux.off_t, 16 * 1024 * 1024) });
+
+    try std.testing.expect(try containsChunked(fd, "/stage/old/prefix"));
+    try std.testing.expect(!try containsChunked(fd, "/stage/missing/prefix"));
 }

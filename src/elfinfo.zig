@@ -898,7 +898,24 @@ pub const Image = struct {
                 .ifunc => .ifunc,
                 else => continue,
             };
-            try syms.append(gpa, .{ .name = s.name, .kind = kind, .size = s.size });
+            var ver_name: ?[]const u8 = null;
+            var ver_hidden = false;
+            if (s.version) |v| {
+                // VER_NDX_LOCAL (0) hides a symbol from dynamic binding.
+                if (v.index == 0) continue;
+                // VER_NDX_GLOBAL (1) is an unversioned global symbol.
+                if (v.index >= 2) {
+                    ver_name = v.name;
+                    ver_hidden = v.hidden;
+                }
+            }
+            try syms.append(gpa, .{
+                .name = s.name,
+                .kind = kind,
+                .size = s.size,
+                .version = ver_name,
+                .hidden = ver_hidden,
+            });
         }
         var versions: std.ArrayList([]const u8) = .empty;
         errdefer versions.deinit(gpa);
@@ -1852,6 +1869,12 @@ pub const ExportedSymbol = struct {
     name: []const u8,
     kind: ExportKind,
     size: u64,
+    /// Symbol version name from `SHT_GNU_versym`/`SHT_GNU_verdef`, or null
+    /// for unversioned (`VER_NDX_GLOBAL`) symbols.
+    version: ?[]const u8 = null,
+    /// True when the `VERSYM_HIDDEN` (0x8000) compat-binding bit is set
+    /// (`foo@VER` rather than default `foo@@VER`).
+    hidden: bool = false,
 };
 
 /// What a shared library exports: its defined global and weak symbols of
@@ -1872,22 +1895,46 @@ pub const Interface = struct {
 /// A data symbol whose size differs between two interfaces.
 pub const Resized = struct { name: []const u8, old: u64, new: u64 };
 
-/// What `diff` found. All lists are sorted by name.
+/// A versioned symbol (`name@version`) exported by `old` that `new` no longer
+/// provides at that version node (dropped or moved to another version).
+pub const VersionedSymbol = struct { name: []const u8, version: []const u8 };
+
+/// A symbol whose ELF type class changed incompatibly between `old` and `new`
+/// (`func <-> object/tls` or `object <-> tls`; `func <-> ifunc` is compatible).
+pub const ChangedKind = struct {
+    name: []const u8,
+    version: ?[]const u8 = null,
+    old: ExportKind,
+    new: ExportKind,
+};
+
+/// What `diff` found. All lists are sorted by name (and version).
 pub const Diff = struct {
-    /// Symbols the old interface exports and the new one does not.
+    /// Unversioned symbols the old interface exports and the new one does not.
     missing_symbols: []const []const u8,
+    /// Versioned symbols (`name@version`) the old interface exports and the
+    /// new one lacks at that exact version node.
+    missing_versioned_symbols: []const VersionedSymbol = &.{},
     /// Object and TLS symbols whose size changed.
     resized_objects: []const Resized,
+    /// Symbols whose type class changed incompatibly (`func` vs `object`/`tls`).
+    changed_kinds: []const ChangedKind = &.{},
     /// Version definitions the old interface has and the new one lacks.
     missing_versions: []const []const u8,
 
     pub fn clean(self: Diff) bool {
-        return self.missing_symbols.len == 0 and self.resized_objects.len == 0 and self.missing_versions.len == 0;
+        return self.missing_symbols.len == 0 and
+            self.missing_versioned_symbols.len == 0 and
+            self.resized_objects.len == 0 and
+            self.changed_kinds.len == 0 and
+            self.missing_versions.len == 0;
     }
 
     pub fn deinit(self: Diff, gpa: Allocator) void {
         gpa.free(self.missing_symbols);
+        gpa.free(self.missing_versioned_symbols);
         gpa.free(self.resized_objects);
+        gpa.free(self.changed_kinds);
         gpa.free(self.missing_versions);
     }
 };
@@ -1900,58 +1947,153 @@ fn lessResized(_: void, x: Resized, y: Resized) bool {
     return std.mem.lessThan(u8, x.name, y.name);
 }
 
+fn lessVersioned(_: void, x: VersionedSymbol, y: VersionedSymbol) bool {
+    const o = std.mem.order(u8, x.name, y.name);
+    if (o != .eq) return o == .lt;
+    return std.mem.lessThan(u8, x.version, y.version);
+}
+
+fn lessChangedKind(_: void, x: ChangedKind, y: ChangedKind) bool {
+    const o = std.mem.order(u8, x.name, y.name);
+    if (o != .eq) return o == .lt;
+    return std.mem.lessThan(u8, x.version orelse "", y.version orelse "");
+}
+
+/// True when `old_k` and `new_k` are ABI-compatible ELF symbol kinds.
+/// `func` and `ifunc` are interchangeable to callers; `object` and `tls` are not.
+pub fn kindsCompatible(old_k: ExportKind, new_k: ExportKind) bool {
+    if (old_k == new_k) return true;
+    return (old_k == .func and new_k == .ifunc) or (old_k == .ifunc and new_k == .func);
+}
+
+const SymKey = struct {
+    name: []const u8,
+    version: ?[]const u8,
+};
+
+const SymKeyContext = struct {
+    pub fn hash(_: SymKeyContext, k: SymKey) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(k.name);
+        h.update("\x00");
+        if (k.version) |v| h.update(v);
+        return h.final();
+    }
+    pub fn eql(_: SymKeyContext, a: SymKey, b: SymKey) bool {
+        if (!std.mem.eql(u8, a.name, b.name)) return false;
+        if (a.version == null and b.version == null) return true;
+        if (a.version == null or b.version == null) return false;
+        return std.mem.eql(u8, a.version.?, b.version.?);
+    }
+};
+
 fn hasName(list: []const []const u8, name: []const u8) bool {
     for (list) |x| if (std.mem.eql(u8, x, name)) return true;
     return false;
 }
 
-/// What a consumer built against `old` loses when `new` replaces it: the
-/// symbols of `old` that `new` does not export, the object and TLS symbols
-/// whose size changed (a copy relocation fixes an object's size when the
-/// consumer is linked), and the version definitions `new` lacks. Symbols are
-/// matched by name; the first of equal names in `old` counts, the last in
-/// `new` stands. A symbol that `new` exports with another binding, type
-/// (other than the four exported classes) or version node still matches.
+/// What a consumer built against `old` loses when `new` replaces it:
+/// - unversioned symbols that `new` no longer exports (either unversioned or as
+///   a non-hidden default `@@VER` binding, matching GNU `ld.so`);
+/// - versioned symbols (`name@VER`) whose exact `(name, version)` binding is
+///   missing from `new` (including symbols moved to a newer version node or
+///   dropped compat bindings);
+/// - object and TLS symbols whose size changed (a copy relocation fixes an
+///   object's size when the consumer is linked);
+/// - symbols whose type class changed incompatibly (`func <-> object/tls` or
+///   `object <-> tls`; `func <-> ifunc` is compatible);
+/// - version definitions `new` lacks.
 ///
-/// `diff` cannot see: the types and signatures of functions and objects, the
-/// layout of a struct a function takes, inline functions and macros in
-/// headers, behaviour, the size of a function, the version node a symbol
-/// moved to, an object that is exported under the same name with a different
-/// type class, a symbol the new library resolves through another library, a
-/// changed `DT_NEEDED`, and the output of an indirect function resolver.
-/// Results are allocated with `gpa`.
+/// Multi-versioned symbols (`foo@V1` and `foo@@V2`) are keyed by `(name, version)`
+/// so compat bindings never clobber default bindings. Results are allocated with `gpa`.
 pub fn diff(gpa: Allocator, old: Interface, new: Interface) Allocator.Error!Diff {
-    var defined: std.StringHashMapUnmanaged(ExportedSymbol) = .empty;
-    defer defined.deinit(gpa);
-    for (new.symbols) |s| try defined.put(gpa, s.name, s);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var versioned_new: std.HashMapUnmanaged(SymKey, ExportedSymbol, SymKeyContext, 80) = .empty;
+    defer versioned_new.deinit(gpa);
+    var default_new: std.StringHashMapUnmanaged(ExportedSymbol) = .empty;
+    defer default_new.deinit(gpa);
+
+    for (new.symbols) |s| {
+        if (s.version) |v| {
+            try versioned_new.put(gpa, .{ .name = s.name, .version = v }, s);
+            if (!s.hidden) {
+                // Non-hidden `@@VER` can satisfy an unversioned reference in GNU ld.so;
+                // prefer an explicit unversioned symbol if already present.
+                const gop = try default_new.getOrPut(gpa, s.name);
+                if (!gop.found_existing or gop.value_ptr.version != null) {
+                    gop.value_ptr.* = s;
+                }
+            }
+        } else {
+            try default_new.put(gpa, s.name, s);
+        }
+    }
+
+    var seen: std.HashMapUnmanaged(SymKey, void, SymKeyContext, 80) = .empty;
     defer seen.deinit(gpa);
     var missing: std.ArrayList([]const u8) = .empty;
     errdefer missing.deinit(gpa);
+    var missing_ver: std.ArrayList(VersionedSymbol) = .empty;
+    errdefer missing_ver.deinit(gpa);
     var resized: std.ArrayList(Resized) = .empty;
     errdefer resized.deinit(gpa);
+    var changed_kinds: std.ArrayList(ChangedKind) = .empty;
+    errdefer changed_kinds.deinit(gpa);
+
     for (old.symbols) |s| {
-        if ((try seen.fetchPut(gpa, s.name, {})) != null) continue;
-        const now = defined.get(s.name) orelse {
-            try missing.append(gpa, s.name);
-            continue;
+        const key: SymKey = .{ .name = s.name, .version = s.version };
+        if ((try seen.fetchPut(gpa, key, {})) != null) continue;
+
+        const now: ExportedSymbol = if (s.version) |v| blk: {
+            break :blk versioned_new.get(.{ .name = s.name, .version = v }) orelse {
+                try missing_ver.append(gpa, .{ .name = s.name, .version = v });
+                continue;
+            };
+        } else blk: {
+            break :blk default_new.get(s.name) orelse {
+                try missing.append(gpa, s.name);
+                continue;
+            };
         };
-        if ((s.kind == .object or s.kind == .tls) and now.size != s.size)
+
+        if (!kindsCompatible(s.kind, now.kind)) {
+            try changed_kinds.append(gpa, .{
+                .name = s.name,
+                .version = s.version,
+                .old = s.kind,
+                .new = now.kind,
+            });
+        } else if ((s.kind == .object or s.kind == .tls) and now.size != s.size) {
             try resized.append(gpa, .{ .name = s.name, .old = s.size, .new = now.size });
+        }
     }
+
     var lost: std.ArrayList([]const u8) = .empty;
     errdefer lost.deinit(gpa);
     for (old.versions) |v| {
         if (!hasName(new.versions, v) and !hasName(lost.items, v)) try lost.append(gpa, v);
     }
+
     std.mem.sort([]const u8, missing.items, {}, lessText);
+    std.mem.sort(VersionedSymbol, missing_ver.items, {}, lessVersioned);
     std.mem.sort(Resized, resized.items, {}, lessResized);
+    std.mem.sort(ChangedKind, changed_kinds.items, {}, lessChangedKind);
     std.mem.sort([]const u8, lost.items, {}, lessText);
+
     const m = try missing.toOwnedSlice(gpa);
     errdefer gpa.free(m);
+    const mv = try missing_ver.toOwnedSlice(gpa);
+    errdefer gpa.free(mv);
     const r = try resized.toOwnedSlice(gpa);
     errdefer gpa.free(r);
-    return .{ .missing_symbols = m, .resized_objects = r, .missing_versions = try lost.toOwnedSlice(gpa) };
+    const ck = try changed_kinds.toOwnedSlice(gpa);
+    errdefer gpa.free(ck);
+    return .{
+        .missing_symbols = m,
+        .missing_versioned_symbols = mv,
+        .resized_objects = r,
+        .changed_kinds = ck,
+        .missing_versions = try lost.toOwnedSlice(gpa),
+    };
 }
 
 // ---- resolver -------------------------------------------------------------

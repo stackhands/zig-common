@@ -418,13 +418,22 @@ fn collect(a: Allocator, fd: sys.fd_t, dir_path: []const u8, found: *std.ArrayLi
             found.append(a, child) catch return error.OutOfMemory;
             continue;
         }
-        const st = fsx.statAt(fd, item.name, false) catch |err| {
-            if (err == error.NotFound) continue;
-            const child = std.fs.path.join(a, &.{ dir_path, item.name }) catch return error.OutOfMemory;
-            defer a.free(child);
-            return osFail(a, err, child, why);
+        // Skip non-directories immediately when getdents64 reports d_type,
+        // avoiding O(files) statx RPCs on GPFS/Lustre/NFS during finishTree.
+        const is_dir = switch (item.type) {
+            fsx.DT.DIR => true,
+            fsx.DT.REG, fsx.DT.LNK, fsx.DT.FIFO, fsx.DT.CHR, fsx.DT.BLK, fsx.DT.SOCK => false,
+            else => blk: {
+                const st = fsx.statAtCached(fd, item.name, false) catch |err| {
+                    if (err == error.NotFound) continue;
+                    const child = std.fs.path.join(a, &.{ dir_path, item.name }) catch return error.OutOfMemory;
+                    defer a.free(child);
+                    return osFail(a, err, child, why);
+                };
+                break :blk st.isDir() and !st.isLink();
+            },
         };
-        if (!st.isDir() or st.isLink()) continue;
+        if (!is_dir) continue;
         const child = std.fs.path.join(a, &.{ dir_path, item.name }) catch return error.OutOfMemory;
         subs.append(a, child) catch return error.OutOfMemory;
     }

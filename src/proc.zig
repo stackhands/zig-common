@@ -6,6 +6,7 @@
 //! Input is written and both outputs are read at the same time, so a child
 //! that fills one pipe while the other is unread does not deadlock.
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const sys = @import("sys.zig");
 const fsx = @import("fsx.zig");
@@ -80,6 +81,14 @@ pub const Options = struct {
     /// A failed exec is returned as its errno's error, as Python's Popen
     /// raises OSError, instead of a child that exits 127.
     exec_error: bool = false,
+    /// When set, the child's stdout is redirected directly to this open file
+    /// descriptor instead of a capture pipe (`Result.stdout` will be empty).
+    /// The caller retains ownership and is responsible for closing it.
+    stdout_fd: ?sys.fd_t = null,
+    /// When set, the child's stderr is redirected directly to this open file
+    /// descriptor instead of a capture pipe or `/dev/null` (`Result.stderr`
+    /// will be empty). The caller retains ownership and must close it.
+    stderr_fd: ?sys.fd_t = null,
     /// Read end the child blocks on, for one byte, after the fork and
     /// before `setsid`. -1 does not block. A test holds the write end,
     /// stops the child, then releases the pipe.
@@ -380,14 +389,80 @@ fn childExec(
         if (linux.errno(linux.dup2(fd, @intCast(target))) != .SUCCESS) linux.exit_group(127);
     }
     const keep_fd = exec_err_fd;
-    if (keep_fd > 3) _ = linux.close_range(3, @intCast(keep_fd - 1), .{ .UNSHARE = false, .CLOEXEC = false });
-    _ = linux.close_range(if (keep_fd >= 3) @intCast(keep_fd + 1) else 3, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = false });
+    closeAboveStdio(keep_fd);
     const rc = linux.execve(path, argv, envp);
     if (keep_fd >= 3) {
         const e: u32 = @backingInt(linux.errno(rc));
         _ = linux.write(keep_fd, std.mem.asBytes(&e), 4);
     }
     linux.exit_group(127);
+}
+
+/// Close every file descriptor >= 3 except `keep_fd` (if >= 3).
+/// Prefers `close_range(2)` (Linux 5.9+); falls back on `ENOSYS`/`EPERM`
+/// to scanning `/proc/self/fd` with `getdents64` (allocation-free and
+/// async-signal-safe after `fork`), and finally to `getrlimit(RLIMIT_NOFILE)`.
+fn closeAboveStdio(keep_fd: sys.fd_t) void {
+    var need_fallback = false;
+    if (keep_fd > 3) {
+        const rc = linux.close_range(3, @intCast(keep_fd - 1), .{ .UNSHARE = false, .CLOEXEC = false });
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .NOSYS, .PERM => need_fallback = true,
+            else => {},
+        }
+    }
+    if (!need_fallback) {
+        const start: linux.fd_t = if (keep_fd >= 3) keep_fd + 1 else 3;
+        const rc = linux.close_range(start, std.math.maxInt(linux.fd_t), .{ .UNSHARE = false, .CLOEXEC = false });
+        switch (linux.errno(rc)) {
+            .SUCCESS => return,
+            .NOSYS, .PERM => need_fallback = true,
+            else => return,
+        }
+    }
+    closeAboveStdioFallback(keep_fd);
+}
+
+fn closeAboveStdioFallback(keep_fd: sys.fd_t) void {
+    const dir_rc = linux.openat(linux.AT.FDCWD, "/proc/self/fd", .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(dir_rc) == .SUCCESS) {
+        const dir: linux.fd_t = @intCast(dir_rc);
+        var dents: [4096]u8 align(8) = undefined;
+        while (true) {
+            const n = linux.getdents64(dir, &dents, dents.len);
+            if (linux.errno(n) == .INTR) continue;
+            if (linux.errno(n) != .SUCCESS or n == 0) break;
+            var pos: usize = 0;
+            while (pos < n) {
+                const rec = fsx.direntAt(&dents, pos, n) catch break;
+                pos = rec.next;
+                const fd = std.fmt.parseInt(linux.fd_t, rec.name, 10) catch continue;
+                if (fd < 3 or fd == keep_fd or fd == dir) continue;
+                _ = linux.close(fd);
+            }
+        }
+        _ = linux.close(dir);
+        return;
+    }
+    var lim: linux.rlimit = .{ .cur = 1024, .max = 1024 };
+    _ = linux.prlimit(0, .NOFILE, null, &lim);
+    const top: linux.fd_t = @intCast(@min(lim.cur, 65536));
+    var fd: linux.fd_t = 3;
+    while (fd < top) : (fd += 1) {
+        if (fd != keep_fd) _ = linux.close(fd);
+    }
+}
+
+var test_force_no_pidfd: bool = false;
+
+fn openPidfd(pid: linux.pid_t) ?sys.fd_t {
+    if (comptime builtin.is_test) {
+        if (test_force_no_pidfd) return null;
+    }
+    const rc = linux.pidfd_open(pid, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return @intCast(rc);
 }
 
 fn decode(status: u32) Term {
@@ -399,7 +474,9 @@ fn decode(status: u32) Term {
 /// unreaped (a zombie still holds its process group id, so the group cannot
 /// be reused while it is signalled). True once it has exited. False when
 /// `ms` elapses, or when `cancel` is set and the child is still running.
-fn exitedWithin(pid: linux.pid_t, ms: ?i64, cancel: ?*const std.atomic.Value(bool)) bool {
+/// Uses `poll(2)` on `pidfd` when available (Linux 5.3+) so waiting has
+/// zero polling latency and zero wasted timer wakeups.
+fn exitedWithin(pid: linux.pid_t, pidfd: ?sys.fd_t, ms: ?i64, cancel: ?*const std.atomic.Value(bool)) bool {
     const until: ?i64 = if (ms) |m| nowMs() + m else null;
     while (true) {
         var info = std.mem.zeroes(linux.siginfo_t);
@@ -410,7 +487,22 @@ fn exitedWithin(pid: linux.pid_t, ms: ?i64, cancel: ?*const std.atomic.Value(boo
             else => return true,
         }
         if (cancel) |c| if (c.load(.seq_cst)) return false;
-        if (until) |u| if (nowMs() >= u) return false;
+        const wait_ms: i32 = if (until) |u| blk: {
+            const left = u - nowMs();
+            if (left <= 0) return false;
+            const capped = if (cancel != null) @min(left, 20) else left;
+            break :blk @intCast(@min(capped, std.math.maxInt(i32)));
+        } else if (cancel != null) 20 else -1;
+        if (pidfd) |pfd| {
+            var p = [1]linux.pollfd{.{ .fd = pfd, .events = linux.POLL.IN, .revents = 0 }};
+            const prc = linux.poll(&p, 1, wait_ms);
+            switch (linux.errno(prc)) {
+                .SUCCESS => if (prc > 0 and (p[0].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR)) != 0) return true,
+                .INTR => continue,
+                else => {},
+            }
+            continue;
+        }
         var ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
         _ = linux.nanosleep(&ts, null);
     }
@@ -507,9 +599,13 @@ fn waitGroupGone(pgid: linux.pid_t) void {
     }
 }
 
-/// Signal the child `pid`, or with `group` its process group.
-fn kill(pid: linux.pid_t, group: bool, sig: linux.SIG) void {
+/// Signal the child `pid` (via `pidfd_send_signal` when available to avoid
+/// PID-reuse races), or with `group` its process group.
+fn kill(pid: linux.pid_t, pidfd: ?sys.fd_t, group: bool, sig: linux.SIG) void {
     if (group) return killGroup(pid, sig);
+    if (pidfd) |pfd| {
+        if (linux.errno(linux.pidfd_send_signal(pfd, sig, null, 0)) != .NOSYS) return;
+    }
     _ = linux.kill(pid, sig);
 }
 
@@ -548,6 +644,8 @@ fn keep(i: usize, bytes: []const u8, out: *std.ArrayList(u8), err_buf: *std.Arra
 pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp, opts: Options) Error!Result {
     if (exe.len == 0 or exe[0] != '/') return error.NotAbsolute;
     if (argv.len == 0) return error.InvalidArgument;
+    if (opts.stdout_fd) |fd| if (fd < 0) return error.InvalidArgument;
+    if (opts.stderr_fd) |fd| if (fd < 0) return error.InvalidArgument;
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -569,6 +667,7 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
     var child_ends = [_]sys.fd_t{ -1, -1, -1 };
     defer for (child_ends) |fd| if (fd >= 0) sys.close(fd);
     var child_in: sys.fd_t = devnull;
+    var child_out: sys.fd_t = devnull;
     var child_err: sys.fd_t = devnull;
     if (opts.stdin != null) {
         const p = try pipe();
@@ -576,10 +675,17 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
         child_ends[0] = p.r;
         child_in = p.r;
     }
-    const out_p = try pipe();
-    fds[1] = out_p.r;
-    child_ends[1] = out_p.w;
-    if (opts.stderr_limit > 0) {
+    if (opts.stdout_fd) |fd| {
+        child_out = fd;
+    } else {
+        const out_p = try pipe();
+        fds[1] = out_p.r;
+        child_ends[1] = out_p.w;
+        child_out = out_p.w;
+    }
+    if (opts.stderr_fd) |fd| {
+        child_err = fd;
+    } else if (opts.stderr_limit > 0) {
         const p = try pipe();
         fds[2] = p.r;
         child_ends[2] = p.w;
@@ -604,8 +710,10 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
         if (exec_p) |p| sys.close(p.w);
         return e;
     };
-    if (fork_rc == 0) childExec(zexe.ptr, zargv.ptr, envp, opts.new_session, child_in, out_p.w, child_err, if (exec_p) |p| p.w else -1, opts.hold_before_setsid);
+    if (fork_rc == 0) childExec(zexe.ptr, zargv.ptr, envp, opts.new_session, child_in, child_out, child_err, if (exec_p) |p| p.w else -1, opts.hold_before_setsid);
     const pid: linux.pid_t = @intCast(fork_rc);
+    const pidfd = openPidfd(pid);
+    defer if (pidfd) |p| sys.close(p);
     if (opts.new_session) {
         if (opts.pgid_out) |p| p.store(pid, .seq_cst);
     }
@@ -653,7 +761,7 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
             failure = error.Canceled;
             break;
         };
-        if (opts.end_with_leader and opts.new_session and exitedWithin(pid, 0, null)) {
+        if (opts.end_with_leader and opts.new_session and exitedWithin(pid, pidfd, 0, null)) {
             // The child is gone: stop its group, keep what is already in
             // the pipes, and close them under any writer that left it.
             killGroup(pid, .KILL);
@@ -687,14 +795,20 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
             }
             wait = @intCast(@min(left, std.math.maxInt(i32)));
         }
-        if (opts.end_with_leader and (wait < 0 or wait > 20)) wait = 20;
-        var pfds: [3]linux.pollfd = undefined;
-        var which_fd: [3]usize = undefined;
+        const watch_pidfd = opts.end_with_leader and opts.new_session and pidfd != null;
+        if (opts.end_with_leader and !watch_pidfd and (wait < 0 or wait > 20)) wait = 20;
+        var pfds: [4]linux.pollfd = undefined;
+        var which_fd: [4]usize = undefined;
         var n: usize = 0;
         for (fds, 0..) |fd, i| {
             if (fd < 0) continue;
             pfds[n] = .{ .fd = fd, .events = if (i == 0) linux.POLL.OUT else linux.POLL.IN };
             which_fd[n] = i;
+            n += 1;
+        }
+        if (watch_pidfd) {
+            pfds[n] = .{ .fd = pidfd.?, .events = linux.POLL.IN };
+            which_fd[n] = 3;
             n += 1;
         }
         const prc = linux.poll(&pfds, n, wait);
@@ -708,6 +822,7 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
         }
         for (pfds[0..n], which_fd[0..n]) |p, i| {
             if (p.revents == 0) continue;
+            if (i == 3) continue; // pidfd readable: leader exited; next iteration handles drain & killGroup
             if (i == 0) {
                 const s = opts.stdin.?;
                 const rc = linux.write(fds[0], s[in_off..].ptr, s.len - in_off);
@@ -740,17 +855,17 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
 
     if (failure == null) {
         const left: ?i64 = if (deadline) |d| @max(d - nowMs(), 0) else null;
-        if (!exitedWithin(pid, left, opts.cancel)) {
+        if (!exitedWithin(pid, pidfd, left, opts.cancel)) {
             const canceled = if (opts.cancel) |c| c.load(.seq_cst) else false;
             failure = if (canceled) error.Canceled else error.TimedOut;
         }
     }
     if (failure) |err| {
         if (err == error.Canceled) {
-            kill(pid, opts.new_session, .KILL);
+            kill(pid, pidfd, opts.new_session, .KILL);
         } else {
-            kill(pid, opts.new_session, .TERM);
-            if (!exitedWithin(pid, opts.grace_ms, null)) kill(pid, opts.new_session, .KILL);
+            kill(pid, pidfd, opts.new_session, .TERM);
+            if (!exitedWithin(pid, pidfd, opts.grace_ms, null)) kill(pid, pidfd, opts.new_session, .KILL);
         }
         if (opts.new_session) killGroup(pid, .KILL);
         if (opts.new_session and opts.wait_for_group) waitGroupGone(pid);
@@ -1365,4 +1480,77 @@ test "which, groupAlive, and run cover error and boundary paths" {
     try std.testing.expectError(error.InvalidArgument, run(gpa, "/bin/sh", &.{ "sh", "bad\x00arg" }, no_env, .{}));
     try std.testing.expectError(error.StreamTooLong, run(gpa, "/bin/sh", &.{ "sh", "-c", "printf 12345678" }, no_env, .{ .stdout_limit = 4 }));
     try std.testing.expectError(error.NotFound, run(gpa, "/no/such/zig-common-exe", &.{"x"}, no_env, .{ .exec_error = true }));
+}
+
+test "pidfd wakes end_with_leader and closeAboveStdioFallback closes leaked fds" {
+    const gpa = std.testing.allocator;
+    defer test_force_no_pidfd = false;
+    for ([_]bool{ false, true }) |no_pidfd| {
+        test_force_no_pidfd = no_pidfd;
+        var res = try run(gpa, "/bin/sh", &.{ "sh", "-c", "sleep 30 & printf hi" }, no_env, .{
+            .new_session = true,
+            .end_with_leader = true,
+            .timeout_ms = 5_000,
+        });
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(Term{ .exited = 0 }, res.term);
+        try std.testing.expectEqualStrings("hi", res.stdout);
+    }
+
+    // Exercise closeAboveStdioFallback in a forked child with a leaked pipe fd.
+    var p1: [2]sys.fd_t = undefined;
+    var p2: [2]sys.fd_t = undefined;
+    _ = try sys.call(linux.pipe2, .{ &p1, linux.O{} });
+    defer {
+        sys.close(p1[0]);
+        sys.close(p1[1]);
+    }
+    _ = try sys.call(linux.pipe2, .{ &p2, linux.O{} });
+    defer {
+        sys.close(p2[0]);
+        sys.close(p2[1]);
+    }
+    const rc = try sys.call(linux.fork, .{});
+    if (rc == 0) {
+        closeAboveStdioFallback(p2[1]);
+        const leaked_open = linux.errno(linux.fcntl(p1[1], linux.F.GETFD, 0)) == .SUCCESS;
+        const kept_open = linux.errno(linux.fcntl(p2[1], linux.F.GETFD, 0)) == .SUCCESS;
+        linux.exit_group(if (!leaked_open and kept_open) 0 else 1);
+    }
+    const child_pid: linux.pid_t = @intCast(rc);
+    const term = try reap(child_pid);
+    try std.testing.expectEqual(Term{ .exited = 0 }, term);
+}
+
+test "run redirects stdout_fd and stderr_fd directly to open files without a shell" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "proc-fd-redir");
+    defer scratch.deinit();
+
+    const out_fd = try sys.openat(scratch.fd, "out.txt", .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(out_fd);
+    const err_fd = try sys.openat(scratch.fd, "err.txt", .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o644);
+    defer sys.close(err_fd);
+
+    const res = try run(gpa, "/bin/sh", &.{ "sh", "-c", "printf hello-out; printf hello-err >&2" }, no_env, .{
+        .stdout_fd = out_fd,
+        .stderr_fd = err_fd,
+    });
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(Term{ .exited = 0 }, res.term);
+    try std.testing.expectEqualStrings("", res.stdout);
+    try std.testing.expectEqualStrings("", res.stderr);
+
+    // Caller retains ownership of out_fd/err_fd and can seek + read back.
+    _ = try sys.call(linux.lseek, .{ out_fd, @as(linux.off_t, 0), linux.SEEK.SET });
+    _ = try sys.call(linux.lseek, .{ err_fd, @as(linux.off_t, 0), linux.SEEK.SET });
+    const got_out = try fsx.readAll(gpa, out_fd, 64);
+    defer gpa.free(got_out);
+    const got_err = try fsx.readAll(gpa, err_fd, 64);
+    defer gpa.free(got_err);
+    try std.testing.expectEqualStrings("hello-out", got_out);
+    try std.testing.expectEqualStrings("hello-err", got_err);
+
+    try std.testing.expectError(error.InvalidArgument, run(gpa, "/bin/true", &.{"true"}, no_env, .{ .stdout_fd = -1 }));
+    try std.testing.expectError(error.InvalidArgument, run(gpa, "/bin/true", &.{"true"}, no_env, .{ .stderr_fd = -2 }));
 }
