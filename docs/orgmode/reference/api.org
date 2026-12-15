@@ -388,6 +388,43 @@ Error set: [[zig:zig_common.swap.Error]].
 | [[zig:zig_common.swap.recoverInterrupted]]    | [[zig:zig_common.swap.Error]]   |
 | [[zig:zig_common.swap.swapDirectories]]       | [[zig:zig_common.swap.Error]]   |
 
+*** =zig_common.fsprofile=
+
+| Function | Error set |
+|---|---|
+| [[zig:zig_common.fsprofile.classifyMagic]] | none |
+| [[zig:zig_common.fsprofile.classifyMount]] | none |
+| [[zig:zig_common.fsprofile.defaultsFor]] | none |
+| [[zig:zig_common.fsprofile.fromStatFs]] | none |
+| [[zig:zig_common.fsprofile.probeFd]] | [[zig:zig_common.fsx.Error]] |
+| [[zig:zig_common.fsprofile.probePath]] | [[zig:zig_common.fsx.Error]] |
+| [[zig:zig_common.fsprofile.readCvmfsTelemetryFd]] | =Allocator.Error= |
+| [[zig:zig_common.fsprofile.readCvmfsTelemetryPath]] | =Allocator.Error= |
+| [[zig:zig_common.fsprofile.parseLustreLov]] | none |
+| [[zig:zig_common.fsprofile.readLustreStripeFd]] | none |
+
+*** =zig_common.uring=
+
+| Function | Error set |
+|---|---|
+| [[zig:zig_common.uring.BatchStat.init]] | none |
+| [[zig:zig_common.uring.BatchStat.initForProfile]] | none |
+| [[zig:zig_common.uring.BatchStat.initSync]] | none |
+| [[zig:zig_common.uring.BatchStat.deinit]] | none |
+| [[zig:zig_common.uring.BatchStat.usingUring]] | none |
+| [[zig:zig_common.uring.BatchStat.statxAll]] | =Allocator.Error= |
+| [[zig:zig_common.uring.BatchStat.statxAllForProfile]] | =Allocator.Error= |
+| [[zig:zig_common.uring.BatchStat.statxAllWithFlags]] | =Allocator.Error= |
+
+*** =zig_common.mountinfo=
+
+| Function | Error set |
+|---|---|
+| [[zig:zig_common.mountinfo.unescape]] | =Allocator.Error= |
+| [[zig:zig_common.mountinfo.entries]] | =Allocator.Error= |
+| [[zig:zig_common.mountinfo.findById]] | none |
+| [[zig:zig_common.mountinfo.holdingMount]] | none |
+
 #+begin_export rst
 .. toctree::
    :hidden:

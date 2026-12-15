@@ -1,6 +1,7 @@
 //! File handling with the checks done on the open file descriptor, not on a
 //! path that can change between a check and its use.
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const sys = @import("sys.zig");
 const atomic = @import("atomic.zig");
@@ -55,6 +56,16 @@ pub const Stat = struct {
     /// minor number in the low 32.
     dev: u64 = 0,
     ino: u64 = 0,
+    /// Preferred filesystem I/O block size in bytes, from `stx_blksize`.
+    blksize: u32 = 4096,
+    /// Allocated 512-byte blocks, from `stx_blocks` (0 if omitted or sparse).
+    blocks: u64 = 0,
+    /// Mount identifier from `STATX_MNT_ID` (Linux 5.8+; 0 when unavailable).
+    /// Differs across same-device bind mounts where `dev` is identical.
+    mnt_id: u64 = 0,
+    /// True when the kernel marks the path as a mount root
+    /// (`STATX_ATTR_MOUNT_ROOT`), catching same-device bind mounts.
+    mount_root: bool = false,
 
     /// True for a regular file.
     pub fn isReg(s: Stat) bool {
@@ -73,9 +84,17 @@ pub const Stat = struct {
     pub fn perm(s: Stat) u32 {
         return s.mode & 0o7777;
     }
+    /// True when `s` and `other` sit on the same mount: equal `dev`, and
+    /// when the kernel reported `STATX_MNT_ID` on both, equal `mnt_id`.
+    /// Catches same-device bind mounts that `dev` alone misses.
+    pub fn sameMount(s: Stat, other: Stat) bool {
+        if (s.dev != other.dev) return false;
+        if (s.mnt_id != 0 and other.mnt_id != 0 and s.mnt_id != other.mnt_id) return false;
+        return true;
+    }
 };
 
-const statx_mask: linux.STATX = .{
+pub const default_statx_mask: linux.STATX = .{
     .TYPE = true,
     .MODE = true,
     .NLINK = true,
@@ -86,7 +105,15 @@ const statx_mask: linux.STATX = .{
     .CTIME = true,
     .INO = true,
     .SIZE = true,
+    .BLOCKS = true,
+    .MNT_ID = true,
 };
+
+const statx_mask = default_statx_mask;
+
+pub fn statFromStatx(x: linux.Statx) Stat {
+    return fromStatx(x);
+}
 
 fn fromStatx(x: linux.Statx) Stat {
     return .{
@@ -100,6 +127,10 @@ fn fromStatx(x: linux.Statx) Stat {
         .ctime = .{ .sec = x.ctime.sec, .nsec = x.ctime.nsec },
         .dev = (@as(u64, x.dev_major) << 32) | x.dev_minor,
         .ino = x.ino,
+        .blksize = if (x.blksize > 0) x.blksize else 4096,
+        .blocks = if (x.mask.BLOCKS) x.blocks else 0,
+        .mnt_id = if (x.mask.MNT_ID) x.mnt_id else 0,
+        .mount_root = x.attributes_mask.MOUNT_ROOT and x.attributes.MOUNT_ROOT,
     };
 }
 
@@ -111,13 +142,67 @@ pub fn fstat(fd: fd_t) Error!Stat {
 }
 
 /// stat of `path` relative to `dir`; `follow` decides whether a final
-/// symbolic link is followed.
+/// symbolic link is followed. Non-following calls pass `AT_NO_AUTOMOUNT`
+/// so directory walks do not trigger autofs/CVMFS traps, matching lstat(2).
 pub fn statAt(dir: fd_t, path: []const u8, follow: bool) Error!Stat {
+    return statAtFlags(dir, path, if (follow) 0 else (linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT), statx_mask);
+}
+
+/// Fast cached `statx(2)` passing `AT_STATX_DONT_SYNC` (`0x4000`). On Lustre,
+/// GPFS, NFS, and CVMFS this avoids server-side OST glimpse / getattr RPCs
+/// when the caller only needs cached inode metadata (file type, dev, ino,
+/// mode, mnt_id).
+pub fn statAtCached(dir: fd_t, path: []const u8, follow: bool) Error!Stat {
+    const base: u32 = if (follow) 0 else (linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT);
+    return statAtFlags(dir, path, base | linux.AT.STATX_DONT_SYNC, statx_mask);
+}
+
+/// `statx(2)` with caller-specified `AT_*` flags and `STATX` mask.
+pub fn statAtFlags(dir: fd_t, path: []const u8, flags: u32, mask: linux.STATX) Error!Stat {
     var buf: [sys.path_max:0]u8 = undefined;
     var x: linux.Statx = undefined;
-    const flags: u32 = if (follow) 0 else linux.AT.SYMLINK_NOFOLLOW;
-    _ = try sys.call(linux.statx, .{ dir, (try sys.z(&buf, path)).ptr, flags, statx_mask, &x });
+    _ = try sys.call(linux.statx, .{ dir, (try sys.z(&buf, path)).ptr, flags, mask, &x });
     return fromStatx(x);
+}
+
+/// Read extended attribute `name` from open descriptor `fd` into `buf` via
+/// `fgetxattr(2)` (retrying `EINTR`). Returns the populated slice of `buf`.
+pub fn fgetxattr(fd: fd_t, name: [:0]const u8, buf: []u8) Error![]u8 {
+    while (true) {
+        const rc = linux.syscall4(
+            .fgetxattr,
+            @as(usize, @bitCast(@as(isize, fd))),
+            @intFromPtr(name.ptr),
+            @intFromPtr(buf.ptr),
+            buf.len,
+        );
+        if (linux.errno(rc) == .INTR) continue;
+        const n = (try sys.result(rc)) orelse continue;
+        return buf[0..n];
+    }
+}
+
+/// Linux `FICLONE` ioctl (`_IOW(0x94, 9, int)` = `0x40049409`) for O(1) CoW
+/// reflinking on Btrfs, XFS, bcachefs, NFSv4.2, and SMB3/CIFS.
+pub const ioctl_ficlone: u32 = 0x40049409;
+
+/// Attempt an O(1) kernel CoW reflink of `src` into `dst` via `ioctl(FICLONE)`.
+/// Returns `true` if the clone succeeded, or `false` when the filesystem does
+/// not support reflinks (`EOPNOTSUPP`, `EXDEV`, `EINVAL`, `EISDIR`, `EBADF`,
+/// `ENOSYS`, `EPERM`, `EACCES`). Other I/O errors are returned.
+pub fn tryReflink(src: fd_t, dst: fd_t) Error!bool {
+    while (true) {
+        const rc = linux.ioctl(dst, ioctl_ficlone, @as(usize, @bitCast(@as(isize, src))));
+        switch (linux.errno(rc)) {
+            .SUCCESS => return true,
+            .INTR => continue,
+            .OPNOTSUPP, .XDEV, .INVAL, .ISDIR, .BADF, .NOSYS, .PERM, .ACCES, .TXTBSY => return false,
+            else => {
+                _ = try sys.result(rc);
+                return error.Unexpected;
+            },
+        }
+    }
 }
 
 /// Set the access time `times[0]` and the modification time `times[1]`.
@@ -518,6 +603,216 @@ fn regularTypeError(st: Stat) ?Error {
     return error.NotRegularFile;
 }
 
+/// `openat2(2)` `resolve` bitmask flags (`<linux/openat2.h>`).
+pub const Resolve = struct {
+    pub const NO_XDEV: u64 = 0x01;
+    pub const NO_MAGICLINKS: u64 = 0x02;
+    pub const NO_SYMLINKS: u64 = 0x04;
+    pub const BENEATH: u64 = 0x08;
+    pub const IN_ROOT: u64 = 0x10;
+    pub const CACHED: u64 = 0x20;
+};
+
+/// Kernel `struct open_how` for `openat2(2)`.
+pub const OpenHow = extern struct {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(OpenHow) == 24);
+}
+
+var test_force_no_openat2: bool = false;
+
+/// Open a relative path `rel` strictly beneath `dir` in a single `openat2(2)`
+/// syscall (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`,
+/// plus `RESOLVE_NO_XDEV` when `no_xdev` is true). Rejects leading `/`, `..`
+/// escapes, intermediate or trailing symlinks, magic links, and (when
+/// `no_xdev`) mount crossings.
+///
+/// Falls back on `ENOSYS`/`EOPNOTSUPP`/`EINVAL`/`EPERM` (Linux < 5.6 or
+/// restricted seccomp) to a component-by-component `O_DIRECTORY|O_NOFOLLOW`
+/// walk verifying `sameMount` when `no_xdev` is set.
+pub fn openBeneath(dir: fd_t, rel: []const u8, flags: linux.O, mode: linux.mode_t, no_xdev: bool) Error!fd_t {
+    if (rel.len == 0 or rel[0] == '/') return error.InvalidArgument;
+    var zb: [sys.path_max:0]u8 = undefined;
+    const zrel = try sys.z(&zb, rel);
+    var open_flags = flags;
+    open_flags.CLOEXEC = true;
+    const allow_at2 = !(comptime builtin.is_test) or !test_force_no_openat2;
+    if (allow_at2) {
+        const how: OpenHow = .{
+            .flags = @as(u32, @bitCast(open_flags)),
+            .mode = if (open_flags.CREAT) mode else 0,
+            .resolve = Resolve.BENEATH | Resolve.NO_SYMLINKS | Resolve.NO_MAGICLINKS | (if (no_xdev) Resolve.NO_XDEV else 0),
+        };
+        const fd_arg: linux.syscall_arg_t = @as(u32, @bitCast(dir));
+        while (true) {
+            const rc = linux.syscall4(.openat2, fd_arg, @intFromPtr(zrel.ptr), @intFromPtr(&how), @sizeOf(OpenHow));
+            switch (linux.errno(rc)) {
+                .SUCCESS => return @intCast(rc),
+                .INTR => continue,
+                .NOSYS, .OPNOTSUPP, .INVAL, .PERM => break,
+                .LOOP => {
+                    sys.last_errno = .LOOP;
+                    return error.SymLink;
+                },
+                else => {
+                    _ = try sys.result(rc);
+                    return error.Unexpected;
+                },
+            }
+        }
+    }
+    // Fallback walk for Linux < 5.6 / seccomp blocking openat2.
+    const root_st: ?Stat = if (no_xdev) try fstat(dir) else null;
+    var cur: fd_t = dir;
+    var owned = false;
+    errdefer if (owned) sys.close(cur);
+
+    var it = std.mem.splitScalar(u8, rel, '/');
+    var prev: ?[]const u8 = null;
+    while (it.next()) |comp| {
+        if (comp.len == 0 or std.mem.eql(u8, comp, ".")) continue;
+        if (std.mem.eql(u8, comp, "..")) return error.CrossDevice;
+        if (prev) |mid| {
+            const next = try sys.openat(cur, mid, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+            if (root_st) |rs| {
+                const nst = fstat(next) catch |err| {
+                    sys.close(next);
+                    return err;
+                };
+                if (!nst.sameMount(rs) or nst.mount_root) {
+                    sys.close(next);
+                    return error.CrossDevice;
+                }
+            }
+            if (owned) sys.close(cur);
+            cur = next;
+            owned = true;
+        }
+        prev = comp;
+    }
+    const leaf = prev orelse return error.InvalidArgument;
+    var leaf_flags = open_flags;
+    leaf_flags.NOFOLLOW = true;
+    const fd = try sys.openat(cur, leaf, leaf_flags, mode);
+    if (owned) sys.close(cur);
+    if (root_st) |rs| {
+        const lst = fstat(fd) catch |err| {
+            sys.close(fd);
+            return err;
+        };
+        if (!lst.sameMount(rs) or lst.mount_root) {
+            sys.close(fd);
+            return error.CrossDevice;
+        }
+    }
+    return fd;
+}
+
+var test_force_no_tmpfile: bool = false;
+
+/// Create an unnamed regular file on `dir`'s filesystem using `O_TMPFILE`
+/// (Linux 3.11+). The inode has no directory entry until linked with
+/// `linkAnonymous`; if the process crashes beforehand, the kernel reclaims
+/// the blocks automatically with zero orphan `.tmp` dentries left behind.
+/// Returns `error.Unsupported` on filesystems that reject `O_TMPFILE`
+/// (e.g., older NFSv3, GPFS, or FUSE).
+pub fn createAnonymous(dir: fd_t, mode: linux.mode_t) Error!fd_t {
+    if (comptime !@hasField(linux.O, "TMPFILE")) return error.Unsupported;
+    if ((comptime builtin.is_test) and test_force_no_tmpfile) return error.Unsupported;
+    const flags: linux.O = .{
+        .ACCMODE = .WRONLY,
+        .DIRECTORY = true,
+        .TMPFILE = true,
+        .CLOEXEC = true,
+    };
+    return sys.openat(dir, ".", flags, mode) catch |err| switch (err) {
+        error.Unsupported, error.IsDir, error.InvalidArgument, error.NotFound => error.Unsupported,
+        else => err,
+    };
+}
+
+/// Materialize an unnamed `O_TMPFILE` descriptor `fd` at `dir/name` without
+/// overwriting an existing entry (`EEXIST` -> `error.Exists`). Uses
+/// `/proc/self/fd/<fd>` with `AT_SYMLINK_FOLLOW` so no `CAP_DAC_READ_SEARCH`
+/// privilege is required.
+pub fn linkAnonymous(fd: fd_t, dir: fd_t, name: []const u8) Error!void {
+    var proc_buf: [32:0]u8 = undefined;
+    const proc_path = std.fmt.bufPrintSentinel(&proc_buf, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable;
+    var zb: [sys.path_max:0]u8 = undefined;
+    const zname = try sys.z(&zb, name);
+    _ = try sys.call(linux.linkat, .{ linux.AT.FDCWD, proc_path.ptr, dir, zname.ptr, linux.AT.SYMLINK_FOLLOW });
+}
+
+/// Atomically create a brand-new file `dir/name` containing `data` (refusing
+/// to overwrite an existing entry). Prefers `O_TMPFILE` + `fsync` + `linkat`
+/// (zero orphan `.tmp` files on crash), falling back seamlessly to an
+/// `O_CREAT|O_EXCL` sibling temp file + `renameat2(RENAME_NOREPLACE)` where
+/// `O_TMPFILE` or `/proc/self/fd` linking is unavailable.
+pub fn writeNewAtomic(dir: fd_t, name: []const u8, data: []const u8, mode: linux.mode_t) Error!void {
+    if (createAnonymous(dir, mode)) |fd| {
+        var open = true;
+        errdefer if (open) sys.close(fd);
+        try sys.writeAll(fd, data);
+        try sys.fsync(fd);
+        if (linkAnonymous(fd, dir, name)) |_| {
+            open = false;
+            sys.close(fd);
+            try sys.fsync(dir);
+            return;
+        } else |err| switch (err) {
+            error.NotFound, error.Unsupported, error.AccessDenied => {
+                open = false;
+                sys.close(fd);
+            },
+            else => return err,
+        }
+    } else |err| switch (err) {
+        error.Unsupported => {},
+        else => return err,
+    }
+    var tmp_buf: [sys.path_max]u8 = undefined;
+    const tmp = try tmpName(name, &tmp_buf);
+    const fd = try sys.openat(dir, tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, mode);
+    var open = true;
+    var done = false;
+    errdefer {
+        if (open) sys.close(fd);
+        if (!done) sys.unlinkat(dir, tmp, 0) catch {};
+    }
+    try sys.writeAll(fd, data);
+    try sys.fsync(fd);
+    open = false;
+    sys.close(fd);
+    var zfrom: [sys.path_max:0]u8 = undefined;
+    var zto: [sys.path_max:0]u8 = undefined;
+    const from_z = try sys.z(&zfrom, tmp);
+    const to_z = try sys.z(&zto, name);
+    const rc = linux.renameat2(dir, from_z.ptr, dir, to_z.ptr, .{ .NOREPLACE = true });
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .NOSYS, .INVAL, .OPNOTSUPP => {
+            // Older filesystem without RENAME_NOREPLACE: linkat(2) is atomic
+            // and never overwrites an existing target.
+            _ = try sys.call(linux.linkat, .{ dir, from_z.ptr, dir, to_z.ptr, 0 });
+            done = true;
+            sys.unlinkat(dir, tmp, 0) catch {};
+            try sys.fsync(dir);
+            return;
+        },
+        else => {
+            _ = try sys.result(rc);
+            return error.Unexpected;
+        },
+    }
+    done = true;
+    try sys.fsync(dir);
+}
+
 /// Open the directory `dir/path` for reading with `O_DIRECTORY`. `follow`
 /// decides whether a final symbolic link is followed; one that is not is
 /// `error.NotDir`, as the kernel reports `O_NOFOLLOW` on a link with
@@ -526,9 +821,52 @@ pub fn openDir(dir: fd_t, path: []const u8, follow: bool) Error!fd_t {
     return sys.openat(dir, path, .{ .DIRECTORY = true, .NOFOLLOW = !follow }, 0);
 }
 
+var test_force_copy_fallback: bool = false;
+
 fn copyFd(src: fd_t, dst: fd_t) Error!void {
-    var buf: [64 * 1024]u8 = undefined;
+    const use_fast = !(comptime builtin.is_test) or !test_force_copy_fallback;
+    // Fast-path 1: O(1) CoW reflink via ioctl(FICLONE) on Btrfs/XFS/NFSv4.2/CIFS.
+    // Only safe when dst is at offset 0 and empty (true for copyTo's fresh temp file).
+    if (use_fast) {
+        if (try tryReflink(src, dst)) {
+            // Advance dst offset to EOF to match writeAll/copy_file_range contract.
+            _ = lseek(dst, 0, linux.SEEK.END);
+            return;
+        }
+    }
+    _ = linux.fadvise(src, 0, 0, linux.POSIX_FADV.SEQUENTIAL);
     var off: linux.off_t = 0;
+    // Fast-path 2: in-kernel copy_file_range(2) — zero-copy page-cache splice
+    // and server-side copy on NFSv4.2, GPFS, and SMB. Explicit &off keeps `src`'s
+    // file description offset untouched, while `off_out = null` advances `dst`.
+    var use_cfr = use_fast;
+    while (use_cfr) {
+        const chunk: usize = 1024 * 1024 * 1024;
+        const rc = linux.copy_file_range(src, &off, dst, null, chunk, 0);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) {
+                    // Virtual/procfs files report size 0 to copy_file_range;
+                    // verify true EOF with pread before returning on 0 copied.
+                    if (off == 0) {
+                        use_cfr = false;
+                        break;
+                    }
+                    return;
+                }
+            },
+            .INTR => continue,
+            .XDEV, .NOSYS, .OPNOTSUPP, .INVAL, .PERM, .ACCES => {
+                use_cfr = false;
+                break;
+            },
+            else => {
+                _ = try sys.result(rc);
+                return error.Unexpected;
+            },
+        }
+    }
+    var buf: [256 * 1024]u8 = undefined;
     while (true) {
         const n = try sys.call(linux.pread, .{ src, &buf, buf.len, off });
         if (n == 0) return;
@@ -594,7 +932,8 @@ pub fn copyTo(src: fd_t, src_stat: Stat, dir: fd_t, name: []const u8) Error!fd_t
     }
     try copyFd(src, fd);
     if (existing) |st| {
-        if ((try fstat(fd)).uid != st.uid or (try fstat(fd)).gid != st.gid) {
+        const dst_st = try fstat(fd);
+        if (dst_st.uid != st.uid or dst_st.gid != st.gid) {
             sys.fchown(fd, st.uid, st.gid) catch |err| switch (err) {
                 error.AccessDenied => {},
                 else => |e| return e,
@@ -1742,7 +2081,7 @@ pub const Entry = struct {
 /// hold `off_t`, so those targets use `linux.llseek` and take the offset
 /// from its result. Callers discard a failed status, or compare the offset,
 /// as they did with `linux.lseek`.
-fn lseek(fd: fd_t, offset: linux.off_t, whence: u32) u64 {
+pub fn lseek(fd: fd_t, offset: linux.off_t, whence: u32) u64 {
     if (@sizeOf(linux.syscall_arg_t) < 8) {
         var result: linux.off_t = undefined;
         const rc = linux.llseek(fd, offset, &result, whence);
@@ -1754,6 +2093,18 @@ fn lseek(fd: fd_t, offset: linux.off_t, whence: u32) u64 {
         return @bitCast(result);
     }
     return linux.lseek(fd, offset, whence);
+}
+
+/// Seek `fd` to `offset` relative to `whence`, portable across 32-bit and
+/// 64-bit Linux, mapping kernel errors to `sys.Error`.
+pub fn seek(fd: fd_t, offset: linux.off_t, whence: u32) sys.Error!u64 {
+    while (true) {
+        const rc = lseek(fd, offset, whence);
+        const e = linux.errno(rc);
+        if (e == .SUCCESS) return rc;
+        if (e == .INTR) continue;
+        return sys.failErrno(e);
+    }
 }
 
 test "lseek reports BADF on a bad descriptor and INVAL on a bad whence" {
@@ -1815,7 +2166,7 @@ pub const DirIter = struct {
     /// of the same descriptor left its offset at.
     pub fn init(gpa: Allocator, fd: fd_t) Allocator.Error!DirIter {
         _ = lseek(fd, 0, linux.SEEK.SET);
-        return .{ .fd = fd, .buf = try gpa.alignedAlloc(u8, .@"8", 32 * 1024) };
+        return .{ .fd = fd, .buf = try gpa.alignedAlloc(u8, .@"8", 64 * 1024) };
     }
 
     /// Free the buffer `init` allocated. The descriptor stays open; the
@@ -1920,6 +2271,68 @@ fn removeTree(gpa: Allocator, dir: fd_t, name: []const u8, retried: bool) (Error
     };
 }
 
+var test_force_no_fchmodat2: bool = false;
+
+/// Change the mode of `dir/name` without following a symbolic link.
+/// Uses `fchmodat2(..., AT_SYMLINK_NOFOLLOW)` on Linux 6.6+. On older
+/// kernels (such as RHEL 9 / Linux 5.14) where `fchmodat2` returns `ENOSYS`,
+/// pins the target with `O_PATH | O_NOFOLLOW` (which works even on mode 0000
+/// directories), verifies it is not a symbolic link via `fstat`, and calls
+/// `fchmodat` on `/proc/self/fd/<fd>` so the kernel resolves the exact pinned
+/// inode with no symlink TOCTOU window.
+pub fn chmodNoFollow(dir: fd_t, name: []const u8, mode: linux.mode_t) Error!void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = try sys.z(&zb, name);
+    const try_at2 = !(comptime builtin.is_test) or !test_force_no_fchmodat2;
+    if (try_at2) {
+        while (true) {
+            const rc = linux.fchmodat2(dir, z.ptr, mode, linux.AT.SYMLINK_NOFOLLOW);
+            switch (linux.errno(rc)) {
+                .SUCCESS => return,
+                .INTR => continue,
+                .NOSYS, .OPNOTSUPP, .INVAL => break,
+                else => {
+                    _ = try sys.result(rc);
+                    return error.Unexpected;
+                },
+            }
+        }
+    }
+    const pfd = try sys.openat(dir, name, .{ .PATH = true, .NOFOLLOW = true }, 0);
+    defer sys.close(pfd);
+    const st = try fstat(pfd);
+    if (st.isLink()) {
+        sys.last_errno = .OPNOTSUPP;
+        return error.SymLink;
+    }
+    var proc_buf: [32:0]u8 = undefined;
+    const proc_path = std.fmt.bufPrintSentinel(&proc_buf, "/proc/self/fd/{d}", .{pfd}, 0) catch unreachable;
+    while (true) {
+        const prc = linux.fchmodat(linux.AT.FDCWD, proc_path.ptr, mode);
+        switch (linux.errno(prc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .NOENT => {
+                // Minimal container without /proc mounted: open without
+                // following symlinks, verify same inode as the O_PATH pin,
+                // and fchmod(2) the descriptor directly.
+                const rfd = try sys.openat(dir, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0);
+                defer sys.close(rfd);
+                const rst = try fstat(rfd);
+                if (rst.dev != st.dev or rst.ino != st.ino) {
+                    sys.last_errno = .LOOP;
+                    return error.SymLink;
+                }
+                return sys.fchmod(rfd, mode);
+            },
+            else => {
+                _ = try sys.result(prc);
+                return error.Unexpected;
+            },
+        }
+    }
+}
+
 /// Set mode `0o700` on the directory `dir/name` without following a
 /// symbolic link. A failure is ignored. The removal that needed the mode
 /// reports its own error if the directory is still unreachable.
@@ -1939,9 +2352,7 @@ fn chmodOwned(dir: fd_t, name: []const u8) void {
 /// name is opened once, `O_PATH|O_NOFOLLOW|O_DIRECTORY`, which needs no
 /// permission on the directory itself and never opens a symbolic link. The
 /// mode is then set on that descriptor's inode through `/proc/self/fd`,
-/// so a symbolic link put at `name` after the open changes nothing: an
-/// lstat followed by `fchmodat` on the name would follow it. Without
-/// `/proc` the mode stays as it is.
+/// so a symbolic link put at `name` after the open changes nothing.
 fn chmodOwnedPinned(dir: fd_t, name: []const u8) void {
     const fd = sys.openat(dir, name, .{ .PATH = true, .NOFOLLOW = true, .DIRECTORY = true }, 0) catch return;
     defer sys.close(fd);
@@ -3632,4 +4043,235 @@ test "isDir, isFile, statfs, fstatfs and sha256 helpers work on live paths" {
         "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
         &try sha256Fd(pipe_fds[0]),
     );
+}
+
+test "statx populates blksize, mnt_id and sameMount catches same-device bind mounts" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-statx-mnt");
+    defer scratch.deinit();
+    try putBytes(scratch.fd, "a", "hello\n");
+    try putBytes(scratch.fd, "b", "world\n");
+    const a = try statAt(scratch.fd, "a", false);
+    const b = try statAt(scratch.fd, "b", false);
+    try std.testing.expect(a.blksize >= 512);
+    try std.testing.expect(a.mnt_id > 0);
+    try std.testing.expect(a.sameMount(b));
+    // Simulate a same-device bind mount (identical dev, distinct mnt_id).
+    var bind_peer = b;
+    bind_peer.mnt_id = a.mnt_id +% 1;
+    try std.testing.expect(!a.sameMount(bind_peer));
+    // Different dev always differs even when mnt_id is unavailable (0).
+    var other_dev = b;
+    other_dev.mnt_id = 0;
+    other_dev.dev = a.dev +% 1;
+    try std.testing.expect(!a.sameMount(other_dev));
+}
+
+test "chmodNoFollow updates mode-0000 dir and refuses symlinks on fchmodat2 and O_PATH fallback" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-chmod-nofollow");
+    defer scratch.deinit();
+    try putBytes(scratch.fd, "target", "keep\n");
+    try chmodNoFollow(scratch.fd, "target", 0o600);
+    _ = try sys.call(linux.symlinkat, .{ "target", scratch.fd, "link" });
+
+    defer test_force_no_fchmodat2 = false;
+    for ([_]bool{ false, true }) |force_fallback| {
+        test_force_no_fchmodat2 = force_fallback;
+        const dir_name = if (force_fallback) "locked_fallback" else "locked_at2";
+        try mkdirAt(scratch.fd, dir_name);
+        defer chmodNoFollow(scratch.fd, dir_name, 0o700) catch {};
+        try setDirMode(scratch.fd, dir_name, 0);
+        try std.testing.expectEqual(@as(u32, 0), (try statAt(scratch.fd, dir_name, false)).perm());
+        try chmodNoFollow(scratch.fd, dir_name, 0o700);
+        try std.testing.expectEqual(@as(u32, 0o700), (try statAt(scratch.fd, dir_name, false)).perm());
+
+        // Symlink must be rejected without changing target's mode.
+        const err = chmodNoFollow(scratch.fd, "link", 0o777);
+        try std.testing.expect(std.meta.isError(err));
+        try std.testing.expectEqual(@as(u32, 0o600), (try statAt(scratch.fd, "target", false)).perm());
+    }
+}
+
+test "copyTo preserves src offset on both copy_file_range and pread fallback" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-copy-cfr");
+    defer scratch.deinit();
+
+    const payload = try gpa.alloc(u8, 128 * 1024 + 37);
+    defer gpa.free(payload);
+    for (payload, 0..) |*b, i| b.* = @truncate((i * 131 + 17) & 0xff);
+    try putBytes(scratch.fd, "src.bin", payload);
+    try putBytes(scratch.fd, "empty.bin", "");
+
+    defer test_force_copy_fallback = false;
+    for ([_]bool{ false, true }) |force_fallback| {
+        test_force_copy_fallback = force_fallback;
+        const dst_name = if (force_fallback) "dst_pread.bin" else "dst_cfr.bin";
+        const src = try openRegular(scratch.fd, "src.bin", false);
+        defer sys.close(src.fd);
+        // Move src offset to mid-file and verify copyTo copies from 0 and leaves offset intact.
+        _ = try seek(src.fd, 4096, linux.SEEK.SET);
+        const dst_fd = try copyTo(src.fd, src.stat, scratch.fd, dst_name);
+        defer sys.close(dst_fd);
+        const pos = try seek(src.fd, 0, linux.SEEK.CUR);
+        try std.testing.expectEqual(@as(u64, 4096), pos);
+        const dst_pos = try seek(dst_fd, 0, linux.SEEK.CUR);
+        try std.testing.expectEqual(@as(u64, payload.len), dst_pos);
+        const copied_f = try openRegular(scratch.fd, dst_name, false);
+        defer sys.close(copied_f.fd);
+        const copied = try readAll(gpa, copied_f.fd, payload.len + 16);
+        defer gpa.free(copied);
+        try std.testing.expectEqualSlices(u8, payload, copied);
+
+        const empty_name = if (force_fallback) "empty_pread.bin" else "empty_cfr.bin";
+        const esrc = try openRegular(scratch.fd, "empty.bin", false);
+        defer sys.close(esrc.fd);
+        const edst = try copyTo(esrc.fd, esrc.stat, scratch.fd, empty_name);
+        defer sys.close(edst);
+        const ecopied = try openRegular(scratch.fd, empty_name, false);
+        defer sys.close(ecopied.fd);
+        const ebytes = try readAll(gpa, ecopied.fd, 16);
+        defer gpa.free(ebytes);
+        try std.testing.expectEqual(@as(usize, 0), ebytes.len);
+    }
+}
+
+test "openBeneath resolves nested paths in one syscall and rejects escapes on openat2 and fallback" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-open-beneath");
+    defer scratch.deinit();
+    try mkdirAt(scratch.fd, "a");
+    try mkdirAt(scratch.fd, "a/b");
+    try putBytes(scratch.fd, "a/b/file", "inside\n");
+    _ = try sys.call(linux.symlinkat, .{ "b", scratch.fd, "a/sym" });
+    _ = try sys.call(linux.symlinkat, .{ "file", scratch.fd, "a/b/leaf_sym" });
+
+    defer test_force_no_openat2 = false;
+    for ([_]bool{ false, true }) |no_at2| {
+        test_force_no_openat2 = no_at2;
+        const fd = try openBeneath(scratch.fd, "a/b/file", .{ .ACCMODE = .RDONLY }, 0, true);
+        defer sys.close(fd);
+        const got = try readAll(gpa, fd, 32);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("inside\n", got);
+
+        // Reject leading slash, parent escape, intermediate symlink, and trailing symlink.
+        try std.testing.expectError(error.InvalidArgument, openBeneath(scratch.fd, "/etc/hosts", .{ .ACCMODE = .RDONLY }, 0, true));
+        try std.testing.expect(std.meta.isError(openBeneath(scratch.fd, "a/../../etc/hosts", .{ .ACCMODE = .RDONLY }, 0, true)));
+        try std.testing.expect(std.meta.isError(openBeneath(scratch.fd, "a/sym/file", .{ .ACCMODE = .RDONLY }, 0, true)));
+        try std.testing.expect(std.meta.isError(openBeneath(scratch.fd, "a/b/leaf_sym", .{ .ACCMODE = .RDONLY }, 0, true)));
+    }
+}
+
+test "writeNewAtomic publishes via O_TMPFILE and fallback without overwriting existing files" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-tmpfile");
+    defer scratch.deinit();
+
+    defer test_force_no_tmpfile = false;
+    for ([_]bool{ false, true }) |no_tmpfile| {
+        test_force_no_tmpfile = no_tmpfile;
+        const name = if (no_tmpfile) "fallback.txt" else "tmpfile.txt";
+        try writeNewAtomic(scratch.fd, name, "fresh payload\n", 0o600);
+        const f = try openRegular(scratch.fd, name, false);
+        defer sys.close(f.fd);
+        const got = try readAll(gpa, f.fd, 64);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("fresh payload\n", got);
+        // Must never overwrite an existing file.
+        try std.testing.expectError(error.Exists, writeNewAtomic(scratch.fd, name, "clobber\n", 0o600));
+    }
+}
+
+test "SyscallTrap proves chmodNoFollow O_PATH fallback defeats live mid-syscall symlink swap" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-seccomp-chmod-race");
+    defer scratch.deinit();
+
+    // Outside secret file stays mode 0600. Victim dir starts mode 0000.
+    try putBytes(scratch.fd, "outside_secret", "top-secret\n");
+    try chmodNoFollow(scratch.fd, "outside_secret", 0o600);
+    try mkdirAt(scratch.fd, "victim");
+    try setDirMode(scratch.fd, "victim", 0);
+    defer {
+        chmodNoFollow(scratch.fd, "victim", 0o700) catch {};
+        chmodNoFollow(scratch.fd, "victim_moved", 0o700) catch {};
+    }
+
+    const Child = struct {
+        dir: fd_t,
+        pub fn run(self: @This()) u8 {
+            test_force_no_fchmodat2 = true;
+            chmodNoFollow(self.dir, "victim", 0o700) catch return 20;
+            return 0;
+        }
+    };
+    const Swapper = struct {
+        dir: fd_t,
+        swapped: bool = false,
+        saw_proc_fd: bool = false,
+        pub fn onSyscall(self: *@This(), pid: linux.pid_t, data: *const linux.SECCOMP.data) test_support.SyscallTrap.Action {
+            var pbuf: [64]u8 = undefined;
+            if (test_support.SyscallTrap.readRemoteString(pid, data.arg1, &pbuf)) |p| {
+                if (std.mem.startsWith(u8, p, "/proc/self/fd/")) {
+                    self.saw_proc_fd = true;
+                    if (!self.swapped) {
+                        // Exact TOCTOU window: swap "victim" for a symlink to "outside_secret"
+                        // right before fchmodat executes!
+                        _ = linux.renameat(self.dir, "victim", self.dir, "victim_moved");
+                        _ = linux.symlinkat("outside_secret", self.dir, "victim");
+                        self.swapped = true;
+                    }
+                }
+            }
+            return .continue_syscall;
+        }
+    };
+    var swapper: Swapper = .{ .dir = scratch.fd };
+    const term = try test_support.SyscallTrap.run(.fchmodat, Child{ .dir = scratch.fd }, &swapper);
+    try std.testing.expectEqual(@as(u32, 0), term.code());
+    try std.testing.expect(swapper.saw_proc_fd);
+    try std.testing.expect(swapper.swapped);
+    // Proof: outside_secret stayed 0600 (never chmodded!) while the pinned original dir got 0700.
+    try std.testing.expectEqual(@as(u32, 0o600), (try statAt(scratch.fd, "outside_secret", false)).perm());
+    try std.testing.expectEqual(@as(u32, 0o700), (try statAt(scratch.fd, "victim_moved", false)).perm());
+}
+
+test "SyscallTrap injects real kernel ENOSYS on openat2 and proves openBeneath fallback" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-seccomp-openat2-enosys");
+    defer scratch.deinit();
+
+    try mkdirAt(scratch.fd, "sub");
+    try putBytes(scratch.fd, "sub/ok", "safe\n");
+    _ = try sys.call(linux.symlinkat, .{ "sub", scratch.fd, "sym" });
+
+    const Child = struct {
+        dir: fd_t,
+        pub fn run(self: @This()) u8 {
+            const fd = openBeneath(self.dir, "sub/ok", .{ .ACCMODE = .RDONLY }, 0, true) catch return 11;
+            var buf: [16]u8 = undefined;
+            const n = sys.read(fd, &buf) catch return 12;
+            sys.close(fd);
+            if (!std.mem.eql(u8, buf[0..n], "safe\n")) return 13;
+            // Symlink traversal must still be rejected in fallback mode.
+            if (openBeneath(self.dir, "sym/ok", .{ .ACCMODE = .RDONLY }, 0, true)) |bad| {
+                sys.close(bad);
+                return 14;
+            } else |_| {}
+            return 0;
+        }
+    };
+    const DenyOpenat2 = struct {
+        hits: usize = 0,
+        pub fn onSyscall(self: *@This(), _: linux.pid_t, _: *const linux.SECCOMP.data) test_support.SyscallTrap.Action {
+            self.hits += 1;
+            return .{ .fail = .NOSYS };
+        }
+    };
+    var handler: DenyOpenat2 = .{};
+    const term = try test_support.SyscallTrap.run(.openat2, Child{ .dir = scratch.fd }, &handler);
+    try std.testing.expectEqual(@as(u32, 0), term.code());
+    try std.testing.expect(handler.hits >= 2);
 }

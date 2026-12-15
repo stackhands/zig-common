@@ -1,0 +1,43 @@
+#+TITLE: Per-filesystem Linux profiling and metadata scaling
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Per-filesystem Linux profiling and metadata scaling
+
+An HPC software stack spans at least five storage classes in one job: a read-only CernVM-FS repository (=/cvmfs/software.eessi.io=), a node-local NVMe build disk (=ext4=, =xfs=, =btrfs=), a cluster parallel file system (=gpfs=, =lustre=, =beegfs=, =ceph=, =wekafs=), an NFS or SMB home directory, and transient =tmpfs= or desktop =gvfsd-fuse= mounts.
+Treating every path as generic POSIX storage leads to two kinds of failures:
+
+1. *Safety failures*: accepting a =fuse.gvfsd-fuse= mount, a =noexec= scratch directory, or a shared parallel mount as a node-local build workspace, or running a destructive =rm -rf= across a bind mount.
+2. *Metadata scalability collapse*: issuing synchronous =statx(2)= calls one entry at a time over tens of thousands of files on GPFS, Lustre, or NFS triggers per-file metadata-server round trips (Lustre OST glimpse RPCs, NFS =GETATTR=, GPFS NSD stalls), while missing zero-copy =ioctl(FICLONE)= reflinks on XFS and Btrfs.
+
+** Why kernel magic plus =/proc/self/mountinfo=
+
+=zig_common.fsprofile.probePath= opens the path once with =O_PATH | O_CLOEXEC= and calls =fstatfs(2)=.
+For every kernel-native filesystem (=ext4=, =xfs=, =btrfs=, =tmpfs=, =gpfs=, =lustre=, =beegfs=, =ceph=, =nfs=, =cifs=, =overlay=, =squashfs=, =erofs=), the kernel's =statfs.f_type= magic number identifies the family in a single syscall without reading =/proc=.
+
+Only when =f_type= is =FUSE_SUPER_MAGIC= (=0x65735546=) or unrecognized does =probePath= read =/proc/self/mountinfo= once and match by =STATX_MNT_ID= (falling back to longest mountpoint prefix) to distinguish =fuse.cvmfs=, =fuse.gvfsd-fuse=, =fuse.wekafs=, =fuse.ceph=, =fuse.sshfs=, =fuse.glusterfs=, =fuse-overlayfs=, and =virtiofs=.
+That keeps the common local and parallel-FS fast path at one syscall while preventing FUSE mounts with radically different semantics (CernVM-FS vs GVFS vs WekaFS) from collapsing into a single bucket.
+
+** Per-filesystem levers
+
+| Storage class | Primary Linux primitives | Effect |
+|---|---|---|
+| Local CoW (=btrfs=, =xfs=, =bcachefs=) | =ioctl(FICLONE)= before =copy_file_range(2)= | O(1) extent-shared copy when staging or copying files |
+| Parallel HPC (=gpfs=, =lustre=, =beegfs=, =ceph=, =wekafs=) | =AT_STATX_DONT_SYNC=, =io_uring= =IORING_OP_STATX= (depth 128), 64 KiB =getdents64=, =d_type= fast path, =lustre.lov= xattr | Eliminates redundant MDS/OST RPCs during tree walks and relocation |
+| CernVM-FS (=fuse.cvmfs=) | =fgetxattr(2)= on =user.revision=, =user.version=, =user.proxy=, =user.nclg=, =user.nioerr= | Reads live client telemetry in microseconds with zero subprocesses |
+| Desktop virtual FUSE (=fuse.gvfsd-fuse=) | =Profile.isUnsafeWorkspace()=, =Profile.canWriteExecutable()= | Refused immediately as a build or staging target |
+| Memory (=tmpfs=, =ramfs=) | =uring_batch_depth = 0= (sync mode), refused as node-local build disk | Avoids ring setup overhead and prevents builds from exhausting job RAM |
+
+** Transparent degradation
+
+Every optimization degrades cleanly without changing caller semantics:
+
+- =fsx.copyFd= falls back from =FICLONE= to =copy_file_range(2)= to a 256 KiB =pread=/=write= loop when files cross devices or lack reflink support.
+- =uring.BatchStat= falls back transparently to synchronous =fsx.statAtFlags= when =io_uring_setup(2)= is blocked by =sysctl kernel.io_uring_disabled=, seccomp, or Linux < 5.6.
+- =fsprofile.readCvmfsTelemetryFd= and =readLustreStripeFd= return =null= when the target mount does not expose those virtual extended attributes.
+
+** Related
+
+- [[file:../howto/profile-a-filesystem-and-read-cvmfs.org][Profile a filesystem and read CernVM-FS telemetry]]
+- [[file:descriptor-checks.org][Descriptor checks]]
+- [[file:system-calls-without-libc.org][System calls without libc]]
