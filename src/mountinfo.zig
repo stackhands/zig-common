@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 /// One mount entry. `options` is null when the line has no sixth field before
 /// the ` - ` separator.
 pub const Entry = struct {
+    mount_id: u64 = 0,
     root: []const u8,
     target: []const u8,
     options: ?[]const u8,
@@ -72,6 +73,7 @@ pub fn entries(a: Allocator, text: []const u8) Allocator.Error![]const Entry {
         const fstype = tail.next() orelse continue;
         const source = tail.next() orelse continue;
         try list.append(a, .{
+            .mount_id = std.fmt.parseInt(u64, fields[0], 10) catch 0,
             .root = try unescape(a, fields[3]),
             .target = try unescape(a, fields[4]),
             .options = if (n >= 6) fields[5] else null,
@@ -107,6 +109,17 @@ pub fn holdingMount(list: []const Entry, path: []const u8) ?Entry {
         }
     }
     return best;
+}
+
+/// Return the mount entry whose `mount_id` equals `mnt_id` (matching
+/// `statx.stx_mnt_id` on Linux 5.8+). Exact integer match, immune to
+/// overmounts and path-prefix ambiguity.
+pub fn findById(list: []const Entry, mnt_id: u64) ?Entry {
+    if (mnt_id == 0) return null;
+    for (list) |e| {
+        if (e.mount_id == mnt_id) return e;
+    }
+    return null;
 }
 
 test "mountinfo unescape decodes octal and keeps invalid escapes" {
@@ -163,6 +176,11 @@ test "holdingMount chooses deepest mount and honors overmounts" {
     const m3 = holdingMount(list, "/etc/hosts").?;
     try std.testing.expectEqualStrings("ext4", m3.fstype);
     try std.testing.expect(holdingMount(list, "relative/path") == null);
+    try std.testing.expectEqual(@as(u64, 3), m1.mount_id);
+    try std.testing.expectEqualStrings("nfs", findById(list, 2).?.fstype);
+    try std.testing.expectEqualStrings("tmpfs", findById(list, 3).?.fstype);
+    try std.testing.expect(findById(list, 0) == null);
+    try std.testing.expect(findById(list, 999) == null);
 }
 
 test "fuzz mountinfo entries" {

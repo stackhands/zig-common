@@ -1324,6 +1324,64 @@ test "diff counts a repeated name once and takes the last definition of the new 
     try testing.expectEqual(@as(usize, 1), d.missing_versions.len);
 }
 
+test "diff enforces per-symbol version bindings and detects incompatible symbol kind transitions" {
+    const gpa = testing.allocator;
+    const old_i: elf.Interface = .{
+        .soname = "libdemo.so.1",
+        .symbols = &.{
+            // Multi-versioned symbol: compat foo@V1 + default foo@@V2
+            .{ .name = "foo", .kind = .func, .size = 16, .version = "V1", .hidden = true },
+            .{ .name = "foo", .kind = .func, .size = 24, .version = "V2", .hidden = false },
+            // Moved from V1 to V2 (must be flagged as missing bar@V1)
+            .{ .name = "bar", .kind = .func, .size = 16, .version = "V1", .hidden = false },
+            // Unversioned matched by default @@V2 in new (compatible)
+            .{ .name = "unv_ok", .kind = .func, .size = 8 },
+            // Unversioned where new only has hidden @V1 (incompatible)
+            .{ .name = "unv_hid", .kind = .func, .size = 8 },
+            // Incompatible kind transitions: func->object, object->tls
+            .{ .name = "sym_fn_to_obj", .kind = .func, .size = 8 },
+            .{ .name = "sym_obj_to_tls", .kind = .object, .size = 8 },
+            // Compatible kind transition: func<->ifunc
+            .{ .name = "sym_fn_to_ifunc", .kind = .func, .size = 8 },
+        },
+        .versions = &.{ "V1", "V2" },
+    };
+    const new_i: elf.Interface = .{
+        .soname = "libdemo.so.1",
+        .symbols = &.{
+            // Keep both foo@V1 and foo@@V2
+            .{ .name = "foo", .kind = .func, .size = 16, .version = "V1", .hidden = true },
+            .{ .name = "foo", .kind = .func, .size = 32, .version = "V2", .hidden = false },
+            // bar moved to V2 (no bar@V1)
+            .{ .name = "bar", .kind = .func, .size = 16, .version = "V2", .hidden = false },
+            .{ .name = "unv_ok", .kind = .func, .size = 8, .version = "V2", .hidden = false },
+            .{ .name = "unv_hid", .kind = .func, .size = 8, .version = "V1", .hidden = true },
+            .{ .name = "sym_fn_to_obj", .kind = .object, .size = 8 },
+            .{ .name = "sym_obj_to_tls", .kind = .tls, .size = 8 },
+            .{ .name = "sym_fn_to_ifunc", .kind = .ifunc, .size = 8 },
+        },
+        .versions = &.{ "V1", "V2" },
+    };
+    const d = try elf.diff(gpa, old_i, new_i);
+    defer d.deinit(gpa);
+    try testing.expect(!d.clean());
+    // Only unv_hid is missing among unversioned symbols.
+    try testing.expectEqual(@as(usize, 1), d.missing_symbols.len);
+    try testing.expectEqualStrings("unv_hid", d.missing_symbols[0]);
+    // bar@V1 moved to V2 -> reported in missing_versioned_symbols; foo@V1 & foo@@V2 preserved.
+    try testing.expectEqual(@as(usize, 1), d.missing_versioned_symbols.len);
+    try testing.expectEqualStrings("bar", d.missing_versioned_symbols[0].name);
+    try testing.expectEqualStrings("V1", d.missing_versioned_symbols[0].version);
+    // sym_fn_to_obj and sym_obj_to_tls flagged; sym_fn_to_ifunc allowed.
+    try testing.expectEqual(@as(usize, 2), d.changed_kinds.len);
+    try testing.expectEqualStrings("sym_fn_to_obj", d.changed_kinds[0].name);
+    try testing.expectEqual(elf.ExportKind.func, d.changed_kinds[0].old);
+    try testing.expectEqual(elf.ExportKind.object, d.changed_kinds[0].new);
+    try testing.expectEqualStrings("sym_obj_to_tls", d.changed_kinds[1].name);
+    try testing.expectEqual(elf.ExportKind.object, d.changed_kinds[1].old);
+    try testing.expectEqual(elf.ExportKind.tls, d.changed_kinds[1].new);
+}
+
 // ---- resolver ---------------------------------------------------------------------
 
 const Fs = struct { entries: []const [2][]const u8 };
