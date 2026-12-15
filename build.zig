@@ -78,6 +78,22 @@ pub fn build(b: *std.Build) void {
     const install_tempdir = b.addInstallArtifact(tempdir_probe, .{});
     b.step("tempdir-probe", "Build the tempfile parity probe").dependOn(&install_tempdir.step);
 
+    // Standalone static Zig CLI binary for signed shard inventories and fast
+    // cross-target `where` queries (`eb-where`).
+    const where_mod = b.createModule(.{
+        .root_source_file = b.path("src/eb_where.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    where_mod.addImport("zig_common", mod);
+    const where_exe = b.addExecutable(.{
+        .name = "eb-where",
+        .root_module = where_mod,
+        .linkage = .static,
+    });
+    const install_where = b.addInstallArtifact(where_exe, .{});
+    b.step("eb-where", "Build the standalone static eb-where CLI binary").dependOn(&install_where.step);
+
     // The API reference from the doc comments, into <prefix>/docs.
     const lib = b.addLibrary(.{ .name = "zig_common", .root_module = mod });
     const docs = b.addInstallDirectory(.{

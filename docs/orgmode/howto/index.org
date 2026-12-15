@@ -19,5 +19,6 @@ The title names the task.
    compress-and-mark-logs
    match-python-output
    read-an-elf-file
+   shard-inventory
    upgrade-zig-common
 #+end_export

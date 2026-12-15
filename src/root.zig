@@ -54,6 +54,8 @@ pub const mount = @import("mount.zig");
 pub const lmod = @import("lmod.zig");
 /// Unprivileged Linux user + mount namespace entry and direct `mount(2)` helpers.
 pub const userns = @import("userns.zig");
+/// Signed, world-readable per-shard module inventories and cross-target `where` lookup.
+pub const inventory = @import("inventory.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
