@@ -102,7 +102,7 @@ pub const SyscallTrap = struct {
     pub fn readRemoteString(pid: linux.pid_t, addr: u64, out: []u8) ?[]const u8 {
         if (addr == 0 or out.len == 0) return null;
         var local = [_]std.posix.iovec{.{ .base = out.ptr, .len = out.len }};
-        var remote = [_]std.posix.iovec_const{.{ .base = @ptrFromInt(addr), .len = out.len }};
+        var remote = [_]std.posix.iovec_const{.{ .base = @ptrFromInt(@as(usize, @intCast(addr))), .len = out.len }};
         const rc = linux.process_vm_readv(pid, &local, &remote, 0);
         if (linux.errno(rc) != .SUCCESS or rc == 0) return null;
         const slice = out[0..rc];

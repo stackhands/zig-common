@@ -1542,8 +1542,8 @@ test "run redirects stdout_fd and stderr_fd directly to open files without a she
     try std.testing.expectEqualStrings("", res.stderr);
 
     // Caller retains ownership of out_fd/err_fd and can seek + read back.
-    _ = try sys.call(linux.lseek, .{ out_fd, @as(linux.off_t, 0), linux.SEEK.SET });
-    _ = try sys.call(linux.lseek, .{ err_fd, @as(linux.off_t, 0), linux.SEEK.SET });
+    _ = try fsx.seek(out_fd, 0, linux.SEEK.SET);
+    _ = try fsx.seek(err_fd, 0, linux.SEEK.SET);
     const got_out = try fsx.readAll(gpa, out_fd, 64);
     defer gpa.free(got_out);
     const got_err = try fsx.readAll(gpa, err_fd, 64);

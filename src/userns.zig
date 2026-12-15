@@ -23,10 +23,17 @@ pub const Failure = struct {
     errno: linux.E,
 
     /// True when the kernel or site policy forbids unprivileged user
-    /// namespaces (e.g., `user.max_user_namespaces=0`, AppArmor/seccomp).
+    /// namespaces or capabilities inside them (e.g.,
+    /// `user.max_user_namespaces=0`, Ubuntu's
+    /// `kernel.apparmor_restrict_unprivileged_userns=1`, or seccomp).
     pub fn namespaceRefused(f: Failure) bool {
-        return std.mem.eql(u8, f.step, "unshare") and
-            (f.errno == .PERM or f.errno == .ACCES or f.errno == .USERS or f.errno == .NOSPC);
+        if (std.mem.eql(u8, f.step, "unshare")) {
+            return f.errno == .PERM or f.errno == .ACCES or f.errno == .USERS or f.errno == .NOSPC;
+        }
+        if (std.mem.eql(u8, f.step, "make / private") or std.mem.eql(u8, f.step, "write")) {
+            return f.errno == .PERM or f.errno == .ACCES;
+        }
+        return false;
     }
 };
 

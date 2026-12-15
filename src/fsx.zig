@@ -720,7 +720,7 @@ var test_force_no_tmpfile: bool = false;
 /// `linkAnonymous`; if the process crashes beforehand, the kernel reclaims
 /// the blocks automatically with zero orphan `.tmp` dentries left behind.
 /// Returns `error.Unsupported` on filesystems that reject `O_TMPFILE`
-/// (e.g., older NFSv3/GPFS/FUSE).
+/// (e.g., older NFSv3, GPFS, or FUSE).
 pub fn createAnonymous(dir: fd_t, mode: linux.mode_t) Error!fd_t {
     if (comptime !@hasField(linux.O, "TMPFILE")) return error.Unsupported;
     if ((comptime builtin.is_test) and test_force_no_tmpfile) return error.Unsupported;
@@ -837,7 +837,7 @@ fn copyFd(src: fd_t, dst: fd_t) Error!void {
     _ = linux.fadvise(src, 0, 0, linux.POSIX_FADV.SEQUENTIAL);
     var off: linux.off_t = 0;
     // Fast-path 2: in-kernel copy_file_range(2) — zero-copy page-cache splice
-    // and server-side copy on NFSv4.2/GPFS/SMB. Explicit &off keeps `src`'s
+    // and server-side copy on NFSv4.2, GPFS, and SMB. Explicit &off keeps `src`'s
     // file description offset untouched, while `off_out = null` advances `dst`.
     var use_cfr = use_fast;
     while (use_cfr) {
@@ -2081,7 +2081,7 @@ pub const Entry = struct {
 /// hold `off_t`, so those targets use `linux.llseek` and take the offset
 /// from its result. Callers discard a failed status, or compare the offset,
 /// as they did with `linux.lseek`.
-fn lseek(fd: fd_t, offset: linux.off_t, whence: u32) u64 {
+pub fn lseek(fd: fd_t, offset: linux.off_t, whence: u32) u64 {
     if (@sizeOf(linux.syscall_arg_t) < 8) {
         var result: linux.off_t = undefined;
         const rc = linux.llseek(fd, offset, &result, whence);
@@ -2093,6 +2093,18 @@ fn lseek(fd: fd_t, offset: linux.off_t, whence: u32) u64 {
         return @bitCast(result);
     }
     return linux.lseek(fd, offset, whence);
+}
+
+/// Seek `fd` to `offset` relative to `whence`, portable across 32-bit and
+/// 64-bit Linux, mapping kernel errors to `sys.Error`.
+pub fn seek(fd: fd_t, offset: linux.off_t, whence: u32) sys.Error!u64 {
+    while (true) {
+        const rc = lseek(fd, offset, whence);
+        const e = linux.errno(rc);
+        if (e == .SUCCESS) return rc;
+        if (e == .INTR) continue;
+        return sys.failErrno(e);
+    }
 }
 
 test "lseek reports BADF on a bad descriptor and INVAL on a bad whence" {
@@ -4099,13 +4111,13 @@ test "copyTo preserves src offset on both copy_file_range and pread fallback" {
         const src = try openRegular(scratch.fd, "src.bin", false);
         defer sys.close(src.fd);
         // Move src offset to mid-file and verify copyTo copies from 0 and leaves offset intact.
-        _ = try sys.call(linux.lseek, .{ src.fd, @as(linux.off_t, 4096), @as(usize, linux.SEEK.SET) });
+        _ = try seek(src.fd, 4096, linux.SEEK.SET);
         const dst_fd = try copyTo(src.fd, src.stat, scratch.fd, dst_name);
         defer sys.close(dst_fd);
-        const pos = try sys.call(linux.lseek, .{ src.fd, @as(linux.off_t, 0), @as(usize, linux.SEEK.CUR) });
-        try std.testing.expectEqual(@as(usize, 4096), pos);
-        const dst_pos = try sys.call(linux.lseek, .{ dst_fd, @as(linux.off_t, 0), @as(usize, linux.SEEK.CUR) });
-        try std.testing.expectEqual(payload.len, dst_pos);
+        const pos = try seek(src.fd, 0, linux.SEEK.CUR);
+        try std.testing.expectEqual(@as(u64, 4096), pos);
+        const dst_pos = try seek(dst_fd, 0, linux.SEEK.CUR);
+        try std.testing.expectEqual(@as(u64, payload.len), dst_pos);
         const copied_f = try openRegular(scratch.fd, dst_name, false);
         defer sys.close(copied_f.fd);
         const copied = try readAll(gpa, copied_f.fd, payload.len + 16);

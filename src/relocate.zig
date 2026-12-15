@@ -1080,7 +1080,7 @@ fn containsChunked(fd: fsx.fd_t, old: []const u8) !bool {
         if (containsChunkedSparse(fd, old)) |found| return found else |err| switch (err) {
             error.Unsupported => {
                 // Filesystem lacks SEEK_DATA/SEEK_HOLE: rewind and scan linearly.
-                _ = try sys.call(linux.lseek, .{ fd, @as(linux.off_t, 0), @as(usize, linux.SEEK.SET) });
+                _ = try fsx.seek(fd, 0, linux.SEEK.SET);
             },
             else => return err,
         }
@@ -1094,25 +1094,19 @@ fn containsChunkedSparse(fd: fsx.fd_t, old: []const u8) !bool {
     const max_carry = old.len - 1;
     var off: linux.off_t = 0;
     while (true) {
-        const drc = linux.lseek(fd, off, SEEK_DATA);
+        const drc = fsx.lseek(fd, off, SEEK_DATA);
         const data_off: linux.off_t = switch (linux.errno(drc)) {
             .SUCCESS => @intCast(drc),
             .NXIO => return false, // at or past EOF; only holes remain
             .INVAL, .OPNOTSUPP, .SPIPE => return error.Unsupported,
-            else => {
-                _ = try sys.result(drc);
-                return error.Unexpected;
-            },
+            else => |e| return sys.failErrno(e),
         };
-        const hrc = linux.lseek(fd, data_off, SEEK_HOLE);
+        const hrc = fsx.lseek(fd, data_off, SEEK_HOLE);
         const hole_off: linux.off_t = switch (linux.errno(hrc)) {
             .SUCCESS => @intCast(hrc),
             .NXIO => return false,
             .INVAL, .OPNOTSUPP, .SPIPE => return error.Unsupported,
-            else => {
-                _ = try sys.result(hrc);
-                return error.Unexpected;
-            },
+            else => |e| return sys.failErrno(e),
         };
         if (hole_off <= data_off) {
             off = data_off + 1;
@@ -1469,7 +1463,7 @@ fn relocateWalk(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, 
                 sys.close(fd);
                 continue;
             }
-            _ = sys.call(linux.lseek, .{ fd, @as(linux.off_t, 0), @as(usize, linux.SEEK.SET) }) catch |err| {
+            _ = fsx.seek(fd, 0, linux.SEEK.SET) catch |err| {
                 sys.close(fd);
                 return failOs(a, why, err, group.names.items[0]);
             };
@@ -1558,7 +1552,7 @@ pub fn scanTree(a: Allocator, root: []const u8, old: []const u8, opts: Options, 
         // Stream-scan large files before allocating them in heap RAM.
         if (info.size > 16 * 1024 * 1024 and old.len > 0 and old.len <= 4096) {
             if (!(containsChunked(f, old) catch false)) continue;
-            _ = sys.call(linux.lseek, .{ f, @as(linux.off_t, 0), @as(usize, linux.SEEK.SET) }) catch |err| return failOs(a, why, err, p);
+            _ = fsx.seek(f, 0, linux.SEEK.SET) catch |err| return failOs(a, why, err, p);
         }
         const data = fsx.readAll(a, f, opts.max_bytes) catch |err| return failOs(a, why, err, p);
         if (std.mem.indexOf(u8, data, old) == null) continue;

@@ -318,6 +318,12 @@ pub fn result(rc: usize) Error!?usize {
     return map(rc);
 }
 
+/// Record `e` in `last_errno` and return the corresponding `Error`.
+pub fn failErrno(e: linux.E) Error {
+    last_errno = e;
+    return errorFor(e);
+}
+
 /// Run `f` until it does not fail with EINTR.
 pub inline fn call(comptime f: anytype, args: anytype) Error!usize {
     while (true) {

@@ -99,7 +99,7 @@ pub const BatchStat = struct {
     }
 
     /// Issue `statx(2)` with explicit `AT_*` flags (e.g. `AT_STATX_DONT_SYNC`
-    /// on Lustre/GPFS/NFS/CVMFS) and `STATX` mask. Uses a single contiguous
+    /// on Lustre, GPFS, NFS, and CVMFS) and `STATX` mask. Uses a single contiguous
     /// NUL-delimited path arena per batch — zero per-filename heap allocations.
     pub fn statxAllWithFlags(
         self: *BatchStat,
