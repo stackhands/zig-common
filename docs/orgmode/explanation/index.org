@@ -13,6 +13,7 @@ Start with [[file:why-zig-common.org][Why zig-common instead of Python, shell wr
 
    why-zig-common
    descriptor-checks
+   filesystem-profiles
    process-groups-and-deadlines
    system-calls-without-libc
    python-compatibility

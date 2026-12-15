@@ -108,6 +108,24 @@ pub const FsKind = enum {
             else => @tagName(self),
         };
     }
+
+    /// True for cluster-wide parallel HPC filesystems (GPFS, Lustre, BeeGFS,
+    /// CephFS, PanFS, WekaFS).
+    pub fn isParallelHpc(self: FsKind) bool {
+        return switch (self) {
+            .gpfs, .lustre, .beegfs, .ceph, .panfs, .wekafs => true,
+            else => false,
+        };
+    }
+
+    /// True for virtual FUSE mounts (`cvmfs`, `gvfs`, `sshfs`, `glusterfs`,
+    /// `fuse-overlayfs`, `virtiofs`, or generic `fuse`).
+    pub fn isVirtualFuse(self: FsKind) bool {
+        return switch (self) {
+            .cvmfs, .gvfs, .sshfs, .glusterfs, .fuse_overlayfs, .virtiofs, .fuse_other => true,
+            else => false,
+        };
+    }
 };
 
 /// Broad operational storage class.
@@ -177,6 +195,26 @@ pub const Profile = struct {
             .virtual_desktop_fuse, .content_addressed_ro, .read_only_image, .pseudo => true,
             else => false,
         };
+    }
+
+    /// True for node-local block disks (ext4, XFS, Btrfs, F2FS, ZFS, bcachefs).
+    pub fn isNodeLocalDisk(self: Profile) bool {
+        return self.locality == .local_disk;
+    }
+
+    /// Recommended `statx(2)` `AT_*` flags for this filesystem: combines
+    /// `AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT` when `!follow` and adds
+    /// `AT_STATX_DONT_SYNC` when the profile recommends avoiding MDS/OST
+    /// sync round trips.
+    pub fn statxFlags(self: Profile, follow: bool) u32 {
+        var flags: u32 = if (follow) 0 else (linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT);
+        if (self.prefer_dont_sync_statx) flags |= linux.AT.STATX_DONT_SYNC;
+        return flags;
+    }
+
+    /// True when the mount is writable, executable, and safe for build outputs.
+    pub fn canWriteExecutable(self: Profile) bool {
+        return !self.isUnsafeWorkspace();
     }
 
     /// Workspace storage class string matching `eb-local`'s conventions while
@@ -475,6 +513,11 @@ pub const CvmfsTelemetry = struct {
             self.loaded_catalogs != null or self.uptime_min != null;
     }
 
+    /// True when the CernVM-FS client has recorded any I/O errors (`user.nioerr > 0`).
+    pub fn hasIoErrors(self: CvmfsTelemetry) bool {
+        return (self.io_errors orelse 0) > 0;
+    }
+
     pub fn deinit(self: CvmfsTelemetry, a: Allocator) void {
         if (self.version) |s| a.free(s);
         if (self.fqrn) |s| a.free(s);
@@ -542,6 +585,11 @@ pub const LustreStripe = struct {
     stripe_size: u32,
     stripe_count: u16,
     stripe_offset: u16,
+
+    /// True when objects are striped across more than one Lustre OST.
+    pub fn isStriped(self: LustreStripe) bool {
+        return self.stripe_count > 1;
+    }
 };
 
 const lov_user_magic_v1: u32 = 0x0BD10BD0;
@@ -749,8 +797,33 @@ test "parseLustreLov decodes v1 and v3 stripe headers and rejects invalid magic"
     try testing.expectEqual(@as(u32, 1024 * 1024), parsed.stripe_size);
     try testing.expectEqual(@as(u16, 4), parsed.stripe_count);
     try testing.expectEqual(@as(u16, 0xFFFF), parsed.stripe_offset);
+    try testing.expect(parsed.isStriped());
 
     v1[0] = 0xDE;
     try testing.expect(parseLustreLov(&v1) == null);
     try testing.expect(parseLustreLov(v1[0..16]) == null);
+}
+
+test "Profile and FsKind ergonomic predicates match filesystem semantics" {
+    const gpfs = defaultsFor(.gpfs);
+    try testing.expect(gpfs.kind.isParallelHpc());
+    try testing.expect(!gpfs.kind.isVirtualFuse());
+    try testing.expect(!gpfs.isNodeLocalDisk());
+    try testing.expect((gpfs.statxFlags(false) & linux.AT.STATX_DONT_SYNC) != 0);
+    try testing.expect((gpfs.statxFlags(false) & linux.AT.SYMLINK_NOFOLLOW) != 0);
+    try testing.expect((gpfs.statxFlags(true) & linux.AT.SYMLINK_NOFOLLOW) == 0);
+
+    const xfs = defaultsFor(.xfs);
+    try testing.expect(xfs.isNodeLocalDisk());
+    try testing.expect(xfs.canWriteExecutable());
+    try testing.expect((xfs.statxFlags(false) & linux.AT.STATX_DONT_SYNC) == 0);
+
+    const gvfs = defaultsFor(.gvfs);
+    try testing.expect(gvfs.kind.isVirtualFuse());
+    try testing.expect(!gvfs.canWriteExecutable());
+
+    const tel_ok: CvmfsTelemetry = .{ .io_errors = 0 };
+    try testing.expect(!tel_ok.hasIoErrors());
+    const tel_err: CvmfsTelemetry = .{ .io_errors = 3 };
+    try testing.expect(tel_err.hasIoErrors());
 }

@@ -84,6 +84,20 @@ pub const BatchStat = struct {
         return self.statxAllWithFlags(a, dir, names, flags, fsx.default_statx_mask, out);
     }
 
+    /// Issue `statx(2)` for every entry in `names` relative to `dir`, selecting
+    /// `AT_STATX_DONT_SYNC` automatically from `prof.statxFlags(follow)`.
+    pub fn statxAllForProfile(
+        self: *BatchStat,
+        a: Allocator,
+        dir: fsx.fd_t,
+        names: []const []const u8,
+        follow: bool,
+        prof: fsprofile.Profile,
+        out: []StatOutcome,
+    ) Allocator.Error!void {
+        return self.statxAllWithFlags(a, dir, names, prof.statxFlags(follow), fsx.default_statx_mask, out);
+    }
+
     /// Issue `statx(2)` with explicit `AT_*` flags (e.g. `AT_STATX_DONT_SYNC`
     /// on Lustre/GPFS/NFS/CVMFS) and `STATX` mask. Uses a single contiguous
     /// NUL-delimited path arena per batch — zero per-filename heap allocations.

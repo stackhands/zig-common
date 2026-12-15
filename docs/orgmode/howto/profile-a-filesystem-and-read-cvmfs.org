@@ -1,0 +1,73 @@
+#+TITLE: Profile a filesystem and read CernVM-FS telemetry
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Profile a filesystem and read CernVM-FS telemetry
+
+Inspect the Linux filesystem backing a path, tune batched =statx(2)= metadata walks for GPFS/Lustre/NFS, and read live CernVM-FS client telemetry or Lustre striping directly via kernel syscalls with zero subprocesses.
+
+** Before you start
+
+- A Zig 0.17.1 target importing =zig_common=.
+- Linux 5.6+ for =io_uring= =IORING_OP_STATX= (older kernels or seccomp sandboxes fall back automatically to synchronous =statx=).
+
+** Probe a path and guard unsafe mounts
+
+#+begin_src zig
+const common = @import("zig_common");
+const prof = try common.fsprofile.probePath(allocator, path);
+
+if (!prof.canWriteExecutable()) {
+    // Rejects ro, noexec, CernVM-FS, GVFS (gvfsd-fuse), squashfs, EROFS, and pseudo-FS.
+    return error.UnsafeWorkspace;
+}
+if (!prof.isNodeLocalDisk()) {
+    // Parallel (gpfs, lustre, beegfs, ceph, wekafs), network (nfs, cifs), or tmpfs.
+}
+#+end_src
+
+** Run a profile-tuned batched =statx= walk
+
+Initialize =uring.BatchStat= once per tree walk and reuse it across directories.
+=statxAllForProfile= applies =AT_STATX_DONT_SYNC= automatically on GPFS, Lustre, NFS, and CernVM-FS:
+
+#+begin_src zig
+const prof = try common.fsprofile.probePath(allocator, root_path);
+var batch = common.uring.BatchStat.initForProfile(prof);
+defer batch.deinit();
+
+var outcomes = try allocator.alloc(common.uring.StatOutcome, names.len);
+defer allocator.free(outcomes);
+try batch.statxAllForProfile(allocator, dir_fd, names, false, prof, outcomes);
+#+end_src
+
+** Read live CernVM-FS telemetry without =cvmfs_config=
+
+#+begin_src zig
+if (try common.fsprofile.readCvmfsTelemetryPath(allocator, "/cvmfs/software.eessi.io")) |tel| {
+    defer tel.deinit(allocator);
+    if (tel.revision) |rev| {
+        // Live catalog revision from fgetxattr("user.revision").
+        _ = rev;
+    }
+    if (tel.hasIoErrors()) {
+        // Non-zero user.nioerr reported by the CernVM-FS client.
+    }
+}
+#+end_src
+
+** Read Lustre OST stripe geometry
+
+#+begin_src zig
+if (common.fsprofile.readLustreStripeFd(fd)) |stripe| {
+    if (stripe.isStriped()) {
+        // stripe.stripe_count OSTs, stripe.stripe_size bytes per stripe.
+    }
+}
+#+end_src
+
+** Related
+
+- [[file:../explanation/filesystem-profiles.org][Per-filesystem Linux profiling and metadata scaling]]
+- [[file:move-a-path-across-file-systems.org][Move a path across file systems]]
+- [[file:../reference/api.org][API reference]]
