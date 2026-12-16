@@ -437,14 +437,39 @@ fn parseReader(a: Allocator, reader: Reader) ParseError!Elf {
     return elf;
 }
 
-/// Parse an ELF executable or shared object from an open file descriptor.
+/// Parse an ELF executable or shared object
+/// from an open file descriptor.
 /// Every returned string and slice is allocated from `a`.
+/// Free the fields together, by dropping an arena.
+/// `interp` cannot be freed on its own, since it is always shorter than
+/// its buffer.
+/// It ends at the first NUL, and a NUL can sit anywhere inside p_filesz.
+/// A PT_INTERP of /lib/ld.so\0EXTRA is 16 bytes and returns a 10 byte
+/// slice from a 16 byte buffer.
+/// Freeing that slice is illegal behavior, and DebugAllocator panics.
+/// Passing an arena covers every path, failed or successful.
+/// A failed parse leaves what it allocated in `a`.
+/// A successful parse whose `.dynamic` names a string, such as a
+/// DT_NEEDED, and has no DT_STRTAB leaves its list of string offsets in
+/// `a`, where the returned `Elf` does not reach it.
 pub fn parseFd(a: Allocator, fd: sys.fd_t) ParseError!Elf {
     return parseReader(a, .{ .fd = fd });
 }
 
 /// Parse an ELF executable or shared object from an in-memory buffer.
 /// Every returned string and slice is allocated from `a`.
+/// Free the fields together, by dropping an arena.
+/// `interp` cannot be freed on its own, since it is always shorter than
+/// its buffer.
+/// It ends at the first NUL, and a NUL can sit anywhere inside p_filesz.
+/// A PT_INTERP of /lib/ld.so\0EXTRA is 16 bytes and returns a 10 byte
+/// slice from a 16 byte buffer.
+/// Freeing that slice is illegal behavior, and DebugAllocator panics.
+/// Passing an arena covers every path, failed or successful.
+/// A failed parse leaves what it allocated in `a`.
+/// A successful parse whose `.dynamic` names a string, such as a
+/// DT_NEEDED, and has no DT_STRTAB leaves its list of string offsets in
+/// `a`, where the returned `Elf` does not reach it.
 pub fn parseBytes(a: Allocator, data: []const u8) ParseError!Elf {
     return parseReader(a, .{ .bytes = data });
 }
