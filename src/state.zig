@@ -1017,21 +1017,30 @@ pub fn callerInGroup(gid: linux.gid_t) bool {
     return false;
 }
 
-/// Regular file with group `gid`, one link, no world bits (`0007`), and both
-/// owner and group read-write (`0660`).
+/// A regular file with one link and group `gid` is a group lock only when
+/// its mode is exactly 0660, set-id and sticky bits included.
 pub fn groupOk(st: fsx.Stat, gid: linux.gid_t) bool {
-    return st.isReg() and st.gid == gid and st.nlink == 1 and (st.mode & 0o007) == 0 and (st.mode & 0o660) == 0o660;
+    return st.isReg() and st.gid == gid and st.nlink == 1 and st.perm() == 0o660;
 }
 
-/// A shared project state root's lock. Like `RootLock`, it pairs an `flock`
-/// gate (`.lock`) with a POSIX record-lock sidecar (`.lock.posix`), but allows
-/// any member of `gid` to serialize writers without sharing a uid.
+/// A shared project state root's lock.
+/// Like `RootLock`, it pairs an `flock` gate (`.lock`) with a POSIX
+/// record-lock sidecar (`.lock.posix`), but allows any member of `gid` to
+/// serialize writers without sharing a uid.
 ///
-/// Lock files are born atomically via a sibling temporary file (`fchown(-1, gid)`,
-/// `fchmod(0o660)`, `linkat`, `unlinkat`), so a restrictive `umask 0077` never
-/// leaves a `0600` lock file visible to colleagues. An existing lock file is
-/// validated for `gid`, `nlink == 1`, no world bits, and mode `0660`, and
-/// `fchmod` is called only when the caller owns the file.
+/// Lock files are born atomically via a sibling temporary file
+/// (`fchown(-1, gid)`, `fchmod(0o660)`, `linkat`, `unlinkat`), so a
+/// restrictive `umask 0077` never leaves a `0600` lock file visible to
+/// colleagues.
+/// An existing lock is opened only when `perm()` is 0660.
+/// `perm()` is `mode & 0o7777`, so the set-id and sticky bits count.
+/// The repair runs only when the caller owns the opened file and the low
+/// nine mode bits are not 0660.
+/// A file that passed the pre-open check does not meet that test unless the
+/// inode is replaced, or its low nine mode bits change, between the stat
+/// and the open.
+/// When the repair runs, `fchmod` to 0660 clears set-id and sticky.
+/// A mode that is not exactly 0660 is refused by the `groupOk` recheck.
 pub const GroupLock = struct {
     /// STATE_ROOT/.lock, with the flock held.
     gate: fsx.fd_t,
@@ -1158,7 +1167,7 @@ pub const GroupLock = struct {
         var attempt: u8 = 0;
         while (attempt < 4) : (attempt += 1) {
             if (fsx.statAt(dir, name, false)) |st| {
-                if (!st.isReg() or st.nlink != 1 or st.gid != gid or (st.mode & 0o007) != 0) return null;
+                if (!st.isReg() or st.nlink != 1 or st.gid != gid or st.perm() != 0o660) return null;
                 const fd = sys.openat(dir, name, .{
                     .ACCMODE = .RDWR,
                     .NOFOLLOW = true,
@@ -1299,5 +1308,219 @@ test "GroupLock births 0660 locks under umask 0077 and enforces group safety" {
         if (!callerInGroup(fake_gid)) {
             try std.testing.expectError(error.NotGroupMember, GroupLock.acquire(gpa, base, fake_gid, 0));
         }
+    }
+}
+
+fn chmodAt(path: []const u8, mode: u32) !void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, path)).ptr, mode)));
+}
+
+fn expectChildExit(comptime body: fn () u8) !void {
+    const pid: isize = @bitCast(linux.fork());
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) linux.exit_group(body());
+    var status: i32 = 0;
+    while (linux.errno(linux.wait4(@intCast(pid), &status, 0, null)) == .INTR) {}
+    const word: u32 = @bitCast(status);
+    const code = if (word & 0x7f == 0) linux.W.EXITSTATUS(word) else 0xff;
+    if (code != 0) std.debug.print("child status {d} code {d}\n", .{ word, code });
+    try std.testing.expectEqual(@as(u32, 0), code);
+}
+
+fn groupScratch(gpa: Allocator, tag: []const u8, buf: []u8) ![]const u8 {
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const base = try std.fmt.bufPrint(buf, "{s}/.zig-cache/zig-common-{s}-{d}", .{ cwd, tag, linux.getpid() });
+    fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+    return base;
+}
+
+test "groupOk and acquire accept mode 0660 and refuse 0640, 0670, 0770, 01660, 2660 and 4660" {
+    const gpa = std.testing.allocator;
+    var pb: [sys.path_max]u8 = undefined;
+    const base = try groupScratch(gpa, "groupmode", &pb);
+    defer fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+    const my_gid = sys.getegid();
+    const old_umask: u32 = @intCast(linux.syscall1(.umask, 0o077));
+    defer _ = linux.syscall1(.umask, old_umask);
+    const held = try GroupLock.acquire(gpa, base, my_gid, 0);
+    try held.release();
+
+    var gate_buf: [sys.path_max]u8 = undefined;
+    const gate = try std.fmt.bufPrint(&gate_buf, "{s}/.lock", .{base});
+    const modes = [_]u32{ 0o640, 0o670, 0o770, 0o1660, 0o2660, 0o4660 };
+    for (modes) |mode| {
+        try chmodAt(gate, mode);
+        const st = try fsx.statAt(fsx.cwd, gate, false);
+        try std.testing.expect(!groupOk(st, my_gid));
+        try std.testing.expectError(error.GateNotGroupLock, GroupLock.acquire(gpa, base, my_gid, 0));
+    }
+    try chmodAt(gate, 0o660);
+    const ok_st = try fsx.statAt(fsx.cwd, gate, false);
+    try std.testing.expect(groupOk(ok_st, my_gid));
+    const other: linux.gid_t = if (my_gid == 0) 1 else 0;
+    try std.testing.expect(!groupOk(ok_st, other));
+    const again = try GroupLock.acquire(gpa, base, my_gid, 0);
+    try again.release();
+
+    const dir = try fsx.openDir(fsx.cwd, base, false);
+    defer sys.close(dir);
+    const created = try sys.openat(dir, "nlink", .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true }, 0o660);
+    try sys.fchmod(created, 0o660);
+    sys.close(created);
+    _ = try sys.call(linux.linkat, .{ dir, "nlink", dir, "nlink-2", @as(u32, 0) });
+    const linked = try fsx.statAt(dir, "nlink", false);
+    try std.testing.expectEqual(@as(u32, 2), linked.nlink);
+    try std.testing.expect(!groupOk(linked, linked.gid));
+}
+
+const GroupPlant = struct {
+    var dir: fsx.fd_t = -1;
+    var which: u8 = 0;
+
+    fn swap(name: [:0]const u8, bak: [:0]const u8) void {
+        _ = linux.renameat(dir, name, dir, bak);
+        const fd = sys.openat(dir, name, .{
+            .ACCMODE = .RDWR,
+            .CREAT = true,
+            .EXCL = true,
+            .NOFOLLOW = true,
+        }, 0o660) catch return;
+        sys.close(fd);
+    }
+
+    fn flock(fd: fsx.fd_t, op: i32) usize {
+        const rc = linux.flock(fd, op);
+        if (which == 1 and linux.errno(rc) == .SUCCESS) {
+            which = 0;
+            swap(".lock", ".lock.moved");
+        }
+        return rc;
+    }
+
+    fn fcntl(fd: fsx.fd_t, cmd: i32, arg: usize) usize {
+        const rc = linux.fcntl(fd, cmd, arg);
+        if (which == 2 and linux.errno(rc) == .SUCCESS) {
+            which = 0;
+            swap(".lock.posix", ".lock.posix.moved");
+        }
+        return rc;
+    }
+};
+
+test "a lock file swapped after the open and before the recheck is refused" {
+    const gpa = std.testing.allocator;
+    var pb: [sys.path_max]u8 = undefined;
+    const base = try groupScratch(gpa, "groupswap", &pb);
+    defer fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+    const my_gid = sys.getegid();
+    const first = try GroupLock.acquire(gpa, base, my_gid, 0);
+    try first.release();
+    const dir = try fsx.openDir(fsx.cwd, base, false);
+    defer sys.close(dir);
+    defer lock_ops.* = .{};
+    defer GroupPlant.which = 0;
+    GroupPlant.dir = dir;
+
+    GroupPlant.which = 1;
+    lock_ops.flock = GroupPlant.flock;
+    try std.testing.expectError(error.GateNotGroupLock, GroupLock.acquire(gpa, base, my_gid, 0));
+
+    // The gate name was replaced.
+    // Put a normal 0660 file back, then swap the sidecar.
+    sys.unlinkat(dir, ".lock", 0) catch {};
+    const restored = try sys.openat(dir, ".lock", .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .EXCL = true,
+        .NOFOLLOW = true,
+    }, 0o660);
+    try sys.fchmod(restored, 0o660);
+    sys.close(restored);
+    GroupPlant.which = 2;
+    lock_ops.flock = realFlock;
+    lock_ops.fcntl = GroupPlant.fcntl;
+    try std.testing.expectError(error.NotGroupLock, GroupLock.acquire(gpa, base, my_gid, 0));
+}
+
+test "a symlink at the group lock is refused before the timeout" {
+    const gpa = std.testing.allocator;
+    var pb: [sys.path_max]u8 = undefined;
+    const base = try groupScratch(gpa, "grouplink", &pb);
+    defer fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+    var zb: [sys.path_max:0]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.mkdirat(fsx.cwd, (try sys.z(&zb, base)).ptr, 0o770));
+    const dir = try fsx.openDir(fsx.cwd, base, false);
+    defer sys.close(dir);
+    try sys.fchmod(dir, 0o770);
+    _ = linux.symlinkat("nowhere", dir, ".lock");
+    const my_gid = sys.getegid();
+    var t0: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &t0);
+    try std.testing.expectError(error.GateNotGroupLock, GroupLock.acquire(gpa, base, my_gid, 5000));
+    var t1: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &t1);
+    const ms = (t1.sec - t0.sec) * 1000 + @divTrunc(t1.nsec - t0.nsec, 1_000_000);
+    try std.testing.expect(ms < 1000);
+}
+
+const DropMember = struct {
+    var dir: fsx.fd_t = -1;
+    var root: []const u8 = "";
+    var gid: linux.gid_t = 0;
+
+    fn run() u8 {
+        var dummy = [_]linux.gid_t{65534};
+        if (linux.errno(linux.setgroups(0, &dummy)) != .SUCCESS) return 21;
+        if (linux.errno(linux.setresgid(65534, 65534, 65534)) != .SUCCESS) return 22;
+        if (linux.errno(linux.setresuid(65534, 65534, 65534)) != .SUCCESS) return 23;
+        if (linux.geteuid() == 0) return 24;
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        const a = arena_state.allocator();
+        const held = GroupLock.acquireFd(a, dir, root, gid, 0) catch |err| {
+            return if (err == error.NotGroupMember) 0 else 25;
+        };
+        _ = held;
+        return 26;
+    }
+};
+
+fn outsideGroupDir() ?struct { path: []const u8, gid: linux.gid_t } {
+    // `/tmp` and `/var/tmp` are world-writable, so with the membership check
+    // removed `acquireFd` returns `NotGroupDir` before it creates any file.
+    // `/` is not world-writable, so it is not used.
+    const candidates = [_][]const u8{ "/tmp", "/var/tmp" };
+    for (candidates) |path| {
+        const st = fsx.statAt(fsx.cwd, path, false) catch continue;
+        if (!st.isDir() or callerInGroup(st.gid)) continue;
+        if ((st.mode & 0o002) == 0) continue;
+        return .{ .path = path, .gid = st.gid };
+    }
+    return null;
+}
+
+test "acquireFd returns NotGroupMember for a directory whose group excludes the caller" {
+    if (linux.geteuid() != 0) {
+        const found = outsideGroupDir() orelse return error.SkipZigTest;
+        const gpa = std.testing.allocator;
+        const dir = try fsx.openDir(fsx.cwd, found.path, true);
+        defer sys.close(dir);
+        try std.testing.expectError(error.NotGroupMember, GroupLock.acquireFd(gpa, dir, found.path, found.gid, 0));
+    } else {
+        const gpa = std.testing.allocator;
+        var pb: [sys.path_max]u8 = undefined;
+        const base = try groupScratch(gpa, "groupuid", &pb);
+        defer fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+        var zb: [sys.path_max:0]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), linux.mkdirat(fsx.cwd, (try sys.z(&zb, base)).ptr, 0o770));
+        const dir = try fsx.openDir(fsx.cwd, base, false);
+        defer sys.close(dir);
+        try sys.fchmod(dir, 0o770);
+        try sys.fchown(dir, 0, 0);
+        DropMember.dir = dir;
+        DropMember.root = base;
+        DropMember.gid = 0;
+        try expectChildExit(DropMember.run);
     }
 }
