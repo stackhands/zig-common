@@ -253,9 +253,11 @@ pub fn rewriteBinaryWithOptions(
         return try a.dupe(u8, data);
     }
 
+    var elf_arena = std.heap.ArenaAllocator.init(a);
+    defer elf_arena.deinit();
     var parsed_elf: ?elf_mod.Elf = null;
     if (opts.mode == .elf_safe and data.len >= 16 and std.mem.eql(u8, data[0..4], "\x7fELF")) {
-        parsed_elf = elf_mod.parseBytes(a, data) catch null;
+        parsed_elf = elf_mod.parseBytes(elf_arena.allocator(), data) catch null;
     }
 
     const buf = try a.dupe(u8, data);
@@ -1685,6 +1687,76 @@ test "elf_safe skips pycache, preserves tail-merged dynstr via slash padding, an
     // With slash padding disabled, tail-merged .dynstr is refused cleanly instead of corrupting DT_NEEDED!
     try std.testing.expectError(error.Refused, rewriteBytes(a, &elf_buf, "/home/alice/eessi", "/home/bob/eessi", "libdemo.so", .{ .mode = .elf_safe, .allow_equal_len_slash_pad = false }, &why));
     try std.testing.expect(std.mem.indexOf(u8, why, "tail-merges") != null);
+}
+
+fn tailMergedLibfooElf() [512]u8 {
+    const dynstr = "\x00/home/alice/eessi/lib/libfoo.so\x00";
+    var elf_buf = std.mem.zeroes([512]u8);
+    @memcpy(elf_buf[0..4], "\x7fELF");
+    elf_buf[4] = 2;
+    elf_buf[5] = 1;
+    std.mem.writeInt(u16, elf_buf[16..18], 3, .little);
+    std.mem.writeInt(u16, elf_buf[18..20], 62, .little);
+    std.mem.writeInt(u64, elf_buf[32..40], 64, .little);
+    std.mem.writeInt(u16, elf_buf[54..56], 56, .little);
+    std.mem.writeInt(u16, elf_buf[56..58], 2, .little);
+    std.mem.writeInt(u32, elf_buf[64..68], 1, .little); // PT_LOAD
+    std.mem.writeInt(u64, elf_buf[64 + 32 ..][0..8], 512, .little);
+    std.mem.writeInt(u32, elf_buf[120..124], 2, .little); // PT_DYNAMIC
+    std.mem.writeInt(u64, elf_buf[120 + 8 ..][0..8], 176, .little);
+    std.mem.writeInt(u64, elf_buf[120 + 32 ..][0..8], 80, .little);
+    std.mem.writeInt(u64, elf_buf[176..184], 5, .little); // DT_STRTAB
+    std.mem.writeInt(u64, elf_buf[184..192], 256, .little);
+    std.mem.writeInt(u64, elf_buf[192..200], 10, .little); // DT_STRSZ
+    std.mem.writeInt(u64, elf_buf[200..208], dynstr.len, .little);
+    std.mem.writeInt(u64, elf_buf[208..216], 15, .little); // DT_RPATH
+    std.mem.writeInt(u64, elf_buf[216..224], 1, .little);
+    std.mem.writeInt(u64, elf_buf[224..232], 1, .little); // DT_NEEDED
+    std.mem.writeInt(u64, elf_buf[232..240], 23, .little); // "libfoo.so"
+    @memcpy(elf_buf[256 .. 256 + dynstr.len], dynstr);
+    return elf_buf;
+}
+
+fn expectBobLibfoo(bytes: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "/home/bob/eessi") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "libfoo.so") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "alice") == null);
+}
+
+test "elf_safe frees the parsed ELF on a slash-pad rewrite and a refusal" {
+    const gpa = std.testing.allocator;
+    const elf_buf = tailMergedLibfooElf();
+    var why: []const u8 = "";
+
+    const padded = try rewriteBytes(gpa, &elf_buf, "/home/alice/eessi", "/home/bob/eessi", "libdemo.so", .{ .mode = .elf_safe, .allow_equal_len_slash_pad = true }, &why);
+    defer gpa.free(padded);
+    try expectBobLibfoo(padded);
+    try std.testing.expectEqual(@as(usize, 0), why.len);
+
+    try std.testing.expectError(error.Refused, rewriteBytes(gpa, &elf_buf, "/home/alice/eessi", "/home/bob/eessi", "libdemo.so", .{ .mode = .elf_safe, .allow_equal_len_slash_pad = false }, &why));
+    defer gpa.free(why);
+    try std.testing.expect(std.mem.indexOf(u8, why, "tail-merges") != null);
+}
+
+test "elf_safe slash-pad rewrite handles every allocation failure" {
+    const gpa = std.testing.allocator;
+    const elf_buf = tailMergedLibfooElf();
+    var index: usize = 0;
+    while (index < 10000) : (index += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = index });
+        const alloc = failing.allocator();
+        const unchanged: []const u8 = "";
+        var why: []const u8 = unchanged;
+        if (rewriteBytes(alloc, &elf_buf, "/home/alice/eessi", "/home/bob/eessi", "libdemo.so", .{ .mode = .elf_safe, .allow_equal_len_slash_pad = true }, &why)) |padded| {
+            defer alloc.free(padded);
+            if (why.ptr != unchanged.ptr) alloc.free(why);
+            try expectBobLibfoo(padded);
+        } else |err| {
+            defer if (why.ptr != unchanged.ptr) alloc.free(why);
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+        if (!failing.has_induced_failure) break;
+    } else return error.TestUnexpectedResult;
 }
 
 test "scanTree and relocateTree drop stale pycache and rewrite text, symlinks, and longer text-only prefixes" {
