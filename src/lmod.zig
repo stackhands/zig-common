@@ -195,7 +195,7 @@ pub fn findCmd(gpa: Allocator, e: env_mod.Env) Allocator.Error!?[]u8 {
     };
     for (candidates) |cand| {
         if (fsx.statAt(fsx.cwd, cand, true)) |st| {
-            if (st.isFile() and (st.mode & 0o111) != 0) {
+            if (st.isReg() and (st.mode & 0o111) != 0) {
                 return try gpa.dupe(u8, cand);
             }
         } else |_| {}
