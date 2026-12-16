@@ -1,15 +1,23 @@
-//! Batched asynchronous filesystem metadata (`IORING_OP_STATX`) powered by
-//! Zig's built-in `std.os.linux.IoUring` (zero C/liburing dependencies).
+//! Batched asynchronous filesystem operations (`IORING_OP_STATX`,
+//! `IORING_OP_UNLINKAT`) powered by Zig's built-in `std.os.linux.IoUring`
+//! (zero C/liburing dependencies).
 //!
 //! On high-latency parallel filesystems (GPFS, Lustre, NFSv4, BeeGFS, Ceph,
-//! CVMFS), overlapping 32–128 `statx(2)` requests per `io_uring_enter(2)` hides
-//! metadata-server round-trip latency across directory listings. Passing
-//! `AT_STATX_DONT_SYNC` avoids Lustre OST glimpse RPCs and NFS server getattr
-//! round trips when cached inode attributes suffice.
+//! CVMFS), overlapping 32–128 `statx(2)` or `unlinkat(2)` requests per
+//! `io_uring_enter(2)` hides metadata-server round-trip latency across
+//! directory listings and recursive cleanups. Passing `AT_STATX_DONT_SYNC`
+//! with a minimal `STATX` mask avoids Lustre OST glimpse RPCs and NFS server
+//! getattr round trips when cached inode attributes suffice.
 //!
-//! When `io_uring_setup(2)` is blocked (`kernel.io_uring_disabled`, seccomp,
-//! or Linux < 5.6 without `IORING_OP_STATX`), `BatchStat` falls back
-//! transparently to synchronous `fsx.statAtFlags` with identical results.
+//! Ring initialization prefers Linux 6.1+ `IORING_SETUP_SINGLE_ISSUER |
+//! IORING_SETUP_DEFER_TASKRUN` (eliminating `uring_lock` acquisition and
+//! cross-CPU IPI task_work wakeups on single-threaded walkers), falling back
+//! gracefully through `IORING_SETUP_COOP_TASKRUN` -> vanilla `0` -> synchronous
+//! mode when older kernels, `kernel.io_uring_disabled`, or seccomp disallow it.
+//!
+//! Per-batch kernel buffers (`Statx[]`, `io_uring_cqe[]`, path arena, offset
+//! tables) are carved out of a single reusable page-backed slab owned by
+//! `BatchStat`, giving zero heap allocations per directory traversal.
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
@@ -26,12 +34,51 @@ pub const StatOutcome = union(enum) {
     err: fsx.Error,
 };
 
-/// Reusable batched `statx` engine. Create once per tree walk and reuse
-/// across directories to amortize ring setup (`io_uring_setup(2)`) and
-/// scratch buffer allocations.
+/// Outcome for one entry in a batched `unlinkat` call.
+pub const UnlinkOutcome = union(enum) {
+    ok,
+    err: fsx.Error,
+};
+
+const max_depth: usize = 256;
+const inline_path_arena_bytes: usize = 64 * 1024;
+
+/// Single contiguous scratch slab owned by `BatchStat` so repeated per-directory
+/// calls perform zero heap allocations and never retain pointers into a caller's
+/// ephemeral arena allocator.
+const ScratchSlab = struct {
+    raw_bufs: [max_depth]linux.Statx,
+    cqes: [max_depth]linux.io_uring_cqe,
+    path_offsets: [max_depth]usize,
+    valid_entry: [max_depth]bool,
+    path_buf: [inline_path_arena_bytes]u8,
+};
+
+fn initRingWithFlags(depth: u16, flags: u32) ?linux.IoUring {
+    return linux.IoUring.init(depth, flags) catch null;
+}
+
+fn initBestRing(depth: u16) ?linux.IoUring {
+    // Linux 6.1+: SINGLE_ISSUER | DEFER_TASKRUN avoids uring_lock and IPIs.
+    if (initRingWithFlags(depth, linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN)) |r| return r;
+    // Linux 6.0 / 5.19+: COOP_TASKRUN avoids interrupting userspace via IPIs.
+    if (initRingWithFlags(depth, linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_COOP_TASKRUN)) |r| return r;
+    if (initRingWithFlags(depth, linux.IORING_SETUP_COOP_TASKRUN)) |r| return r;
+    // Linux 5.6+: vanilla ring.
+    return initRingWithFlags(depth, 0);
+}
+
+/// Reusable batched `statx`/`unlinkat` engine. Create once per tree walk and
+/// reuse across directories to amortize ring setup (`io_uring_setup(2)`) and
+/// scratch slab allocation.
 pub const BatchStat = struct {
     ring: ?linux.IoUring,
     depth: u16,
+    /// Separate capability flag for `IORING_OP_UNLINKAT` (Linux 5.11+), so a
+    /// Linux 5.6–5.10 kernel keeps using `io_uring` for `statx` even if
+    /// `unlinkat` degrades to synchronous mode.
+    unlink_supported: bool = true,
+    slab: ?*ScratchSlab = null,
 
     /// Initialize an `io_uring` ring of `entries` slots (power-of-2, clamped
     /// to `[8, 256]`). Passing `0` chooses synchronous mode (ideal for `tmpfs`
@@ -39,9 +86,9 @@ pub const BatchStat = struct {
     /// `io_uring` is disabled or unsupported: degrades cleanly to sync mode.
     pub fn init(entries: u16) BatchStat {
         if (entries == 0) return initSync();
-        const clamped: u16 = std.math.ceilPowerOfTwo(u16, @max(@min(entries, 256), 8)) catch 64;
-        const ring = linux.IoUring.init(clamped, 0) catch null;
-        return .{ .ring = ring, .depth = clamped };
+        const clamped: u16 = std.math.ceilPowerOfTwo(u16, @max(@min(entries, max_depth), 8)) catch 64;
+        const ring = initBestRing(clamped);
+        return .{ .ring = ring, .depth = clamped, .unlink_supported = ring != null, .slab = null };
     }
 
     /// Initialize tuned automatically for a probed filesystem `Profile`
@@ -54,7 +101,7 @@ pub const BatchStat = struct {
     /// Initialize explicitly in synchronous fallback mode (useful for testing
     /// or when the caller knows `io_uring` should not be touched).
     pub fn initSync() BatchStat {
-        return .{ .ring = null, .depth = 64 };
+        return .{ .ring = null, .depth = 64, .unlink_supported = false, .slab = null };
     }
 
     pub fn deinit(self: *BatchStat) void {
@@ -62,6 +109,18 @@ pub const BatchStat = struct {
             r.deinit();
             self.ring = null;
         }
+        self.unlink_supported = false;
+        if (self.slab) |s| {
+            std.heap.page_allocator.destroy(s);
+            self.slab = null;
+        }
+    }
+
+    fn ensureSlab(self: *BatchStat) Allocator.Error!*ScratchSlab {
+        if (self.slab) |s| return s;
+        const s = try std.heap.page_allocator.create(ScratchSlab);
+        self.slab = s;
+        return s;
     }
 
     /// True when backed by a live kernel `io_uring` ring.
@@ -99,8 +158,8 @@ pub const BatchStat = struct {
     }
 
     /// Issue `statx(2)` with explicit `AT_*` flags (e.g. `AT_STATX_DONT_SYNC`
-    /// on Lustre, GPFS, NFS, and CVMFS) and `STATX` mask. Uses a single contiguous
-    /// NUL-delimited path arena per batch — zero per-filename heap allocations.
+    /// on Lustre, GPFS, NFS, and CVMFS) and `STATX` mask. Uses the reusable
+    /// per-engine `ScratchSlab` for zero heap allocations per directory.
     pub fn statxAllWithFlags(
         self: *BatchStat,
         a: Allocator,
@@ -119,54 +178,55 @@ pub const BatchStat = struct {
             return;
         }
 
+        const slab = try self.ensureSlab();
         const batch_cap: usize = @min(names.len, @as(usize, self.depth));
-        const raw_bufs = try a.alloc(linux.Statx, batch_cap);
-        defer a.free(raw_bufs);
-        const cqes = try a.alloc(linux.io_uring_cqe, batch_cap);
-        defer a.free(cqes);
 
-        // Single contiguous buffer holding NUL-terminated filenames for the whole chunk.
-        var path_arena: std.ArrayList(u8) = .empty;
-        defer path_arena.deinit(a);
-        const path_offsets = try a.alloc(usize, batch_cap);
-        defer a.free(path_offsets);
-        const valid_entry = try a.alloc(bool, batch_cap);
-        defer a.free(valid_entry);
+        var overflow_arena: std.ArrayList(u8) = .empty;
+        defer overflow_arena.deinit(a);
 
         var offset: usize = 0;
         while (offset < names.len) {
             const count = @min(batch_cap, names.len - offset);
-            path_arena.clearRetainingCapacity();
 
-            // Pre-size path_arena once so pointers never invalidate during SQE population.
             var total_bytes: usize = 0;
             for (0..count) |i| {
                 const name = names[offset + i];
                 if (name.len == 0 or name.len >= sys.path_max or std.mem.indexOfScalar(u8, name, 0) != null) {
-                    valid_entry[i] = false;
+                    slab.valid_entry[i] = false;
                     out[offset + i] = .{ .err = if (name.len >= sys.path_max) error.NameTooLong else error.InvalidArgument };
                 } else {
-                    valid_entry[i] = true;
+                    slab.valid_entry[i] = true;
                     total_bytes += name.len + 1;
                 }
             }
-            try path_arena.ensureTotalCapacity(a, total_bytes);
+
+            const arena_bytes: []u8 = if (total_bytes <= slab.path_buf.len)
+                slab.path_buf[0..total_bytes]
+            else blk: {
+                overflow_arena.clearRetainingCapacity();
+                try overflow_arena.ensureTotalCapacity(a, total_bytes);
+                overflow_arena.items.len = total_bytes;
+                break :blk overflow_arena.items;
+            };
+
+            var write_pos: usize = 0;
             for (0..count) |i| {
-                if (!valid_entry[i]) continue;
+                if (!slab.valid_entry[i]) continue;
                 const name = names[offset + i];
-                path_offsets[i] = path_arena.items.len;
-                path_arena.appendSliceAssumeCapacity(name);
-                path_arena.appendAssumeCapacity(0);
+                slab.path_offsets[i] = write_pos;
+                @memcpy(arena_bytes[write_pos .. write_pos + name.len], name);
+                arena_bytes[write_pos + name.len] = 0;
+                write_pos += name.len + 1;
             }
 
             var submitted_count: usize = 0;
             var ring = &self.ring.?;
             for (0..count) |i| {
-                if (!valid_entry[i]) continue;
-                const start = path_offsets[i];
-                const zslice: [:0]const u8 = path_arena.items[start .. start + names[offset + i].len :0];
-                raw_bufs[i] = std.mem.zeroes(linux.Statx);
-                _ = ring.statx(@intCast(i), dir, zslice, flags, mask, &raw_bufs[i]) catch {
+                if (!slab.valid_entry[i]) continue;
+                const start = slab.path_offsets[i];
+                const zslice: [:0]const u8 = arena_bytes[start .. start + names[offset + i].len :0];
+                slab.raw_bufs[i] = std.mem.zeroes(linux.Statx);
+                _ = ring.statx(@intCast(i), dir, zslice, flags, mask, &slab.raw_bufs[i]) catch {
                     self.deinit();
                     statxSync(dir, names[offset..], flags, mask, out[offset..]);
                     return;
@@ -188,15 +248,15 @@ pub const BatchStat = struct {
             var seen: usize = 0;
             var unsupported_op = false;
             while (seen < submitted_count) {
-                const got = ring.copy_cqes(cqes[0..@min(cqes.len, submitted_count - seen)], 1) catch {
+                const got = ring.copy_cqes(slab.cqes[0..@min(batch_cap, submitted_count - seen)], 1) catch {
                     self.deinit();
                     statxSync(dir, names[offset..], flags, mask, out[offset..]);
                     return;
                 };
-                for (cqes[0..got]) |cqe| {
+                for (slab.cqes[0..got]) |cqe| {
                     const idx: usize = @intCast(cqe.user_data);
                     if (cqe.res == 0) {
-                        out[offset + idx] = .{ .ok = fsx.statFromStatx(raw_bufs[idx]) };
+                        out[offset + idx] = .{ .ok = fsx.statFromStatx(slab.raw_bufs[idx]) };
                     } else {
                         const raw_rc: usize = @bitCast(@as(isize, cqe.res));
                         const e = linux.errno(raw_rc);
@@ -222,12 +282,148 @@ pub const BatchStat = struct {
             offset += count;
         }
     }
+
+    /// Issue `unlinkat(2)` for every entry in `names` relative to `dir`
+    /// (`flags` = `0` for files/symlinks or `linux.AT.REMOVEDIR` for empty
+    /// directories), writing per-entry outcomes into `out`. Overlaps up to
+    /// `self.depth` unlinks in flight via `IORING_OP_UNLINKAT` (Linux 5.11+),
+    /// falling back transparently to synchronous `sys.unlinkat` on older
+    /// kernels or when `io_uring` is unavailable.
+    pub fn unlinkAtAll(
+        self: *BatchStat,
+        a: Allocator,
+        dir: fsx.fd_t,
+        names: []const []const u8,
+        flags: u32,
+        out: []UnlinkOutcome,
+    ) Allocator.Error!void {
+        std.debug.assert(out.len == names.len);
+        if (names.len == 0) return;
+
+        if (self.ring == null or !self.unlink_supported or names.len < 4) {
+            unlinkSync(dir, names, flags, out);
+            return;
+        }
+
+        const slab = try self.ensureSlab();
+        const batch_cap: usize = @min(names.len, @as(usize, self.depth));
+
+        var overflow_arena: std.ArrayList(u8) = .empty;
+        defer overflow_arena.deinit(a);
+
+        var offset: usize = 0;
+        while (offset < names.len) {
+            const count = @min(batch_cap, names.len - offset);
+
+            var total_bytes: usize = 0;
+            for (0..count) |i| {
+                const name = names[offset + i];
+                if (name.len == 0 or name.len >= sys.path_max or std.mem.indexOfScalar(u8, name, 0) != null) {
+                    slab.valid_entry[i] = false;
+                    out[offset + i] = .{ .err = if (name.len >= sys.path_max) error.NameTooLong else error.InvalidArgument };
+                } else {
+                    slab.valid_entry[i] = true;
+                    total_bytes += name.len + 1;
+                }
+            }
+
+            const arena_bytes: []u8 = if (total_bytes <= slab.path_buf.len)
+                slab.path_buf[0..total_bytes]
+            else blk: {
+                overflow_arena.clearRetainingCapacity();
+                try overflow_arena.ensureTotalCapacity(a, total_bytes);
+                overflow_arena.items.len = total_bytes;
+                break :blk overflow_arena.items;
+            };
+
+            var write_pos: usize = 0;
+            for (0..count) |i| {
+                if (!slab.valid_entry[i]) continue;
+                const name = names[offset + i];
+                slab.path_offsets[i] = write_pos;
+                @memcpy(arena_bytes[write_pos .. write_pos + name.len], name);
+                arena_bytes[write_pos + name.len] = 0;
+                write_pos += name.len + 1;
+            }
+
+            var submitted_count: usize = 0;
+            var ring = &self.ring.?;
+            for (0..count) |i| {
+                if (!slab.valid_entry[i]) continue;
+                const start = slab.path_offsets[i];
+                const zptr: [*:0]const u8 = @ptrCast(arena_bytes[start..].ptr);
+                _ = ring.unlinkat(@intCast(i), dir, zptr, flags) catch {
+                    self.unlink_supported = false;
+                    unlinkSync(dir, names[offset..], flags, out[offset..]);
+                    return;
+                };
+                submitted_count += 1;
+            }
+
+            if (submitted_count == 0) {
+                offset += count;
+                continue;
+            }
+
+            _ = ring.submit_and_wait(@intCast(submitted_count)) catch {
+                self.unlink_supported = false;
+                unlinkSync(dir, names[offset..], flags, out[offset..]);
+                return;
+            };
+
+            var seen: usize = 0;
+            var unsupported_op = false;
+            while (seen < submitted_count) {
+                const got = ring.copy_cqes(slab.cqes[0..@min(batch_cap, submitted_count - seen)], 1) catch {
+                    self.unlink_supported = false;
+                    unlinkSync(dir, names[offset..], flags, out[offset..]);
+                    return;
+                };
+                for (slab.cqes[0..got]) |cqe| {
+                    const idx: usize = @intCast(cqe.user_data);
+                    if (cqe.res == 0) {
+                        out[offset + idx] = .ok;
+                    } else {
+                        const raw_rc: usize = @bitCast(@as(isize, cqe.res));
+                        const e = linux.errno(raw_rc);
+                        if (e == .NOSYS or e == .OPNOTSUPP) {
+                            unsupported_op = true;
+                        }
+                        if (sys.result(raw_rc)) |_| {
+                            out[offset + idx] = .{ .err = error.Unexpected };
+                        } else |err| {
+                            out[offset + idx] = .{ .err = err };
+                        }
+                    }
+                }
+                seen += got;
+            }
+
+            if (unsupported_op) {
+                self.unlink_supported = false;
+                unlinkSync(dir, names[offset..], flags, out[offset..]);
+                return;
+            }
+
+            offset += count;
+        }
+    }
 };
 
 fn statxSync(dir: fsx.fd_t, names: []const []const u8, flags: u32, mask: linux.STATX, out: []StatOutcome) void {
     for (names, 0..) |name, i| {
         if (fsx.statAtFlags(dir, name, flags, mask)) |st| {
             out[i] = .{ .ok = st };
+        } else |err| {
+            out[i] = .{ .err = err };
+        }
+    }
+}
+
+fn unlinkSync(dir: fsx.fd_t, names: []const []const u8, flags: u32, out: []UnlinkOutcome) void {
+    for (names, 0..) |name, i| {
+        if (sys.unlinkat(dir, name, flags)) |_| {
+            out[i] = .ok;
         } else |err| {
             out[i] = .{ .err = err };
         }
@@ -303,12 +499,55 @@ test "BatchStat io_uring and synchronous fallback produce identical Stat results
     try std.testing.expect(out_ring[41].ok.isLink());
     try std.testing.expectEqual(error.NotFound, out_ring[42].err);
 
-    // Also verify AT_STATX_DONT_SYNC mode with minimal mask matches.
+    // Also verify AT_STATX_DONT_SYNC mode with minimal meta mask matches across reuse.
     const dont_sync_flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC;
-    const min_mask: linux.STATX = .{ .TYPE = true, .MODE = true, .INO = true, .NLINK = true, .MNT_ID = true };
-    try ring_engine.statxAllWithFlags(gpa, scratch.fd, names_const, dont_sync_flags, min_mask, out_ring);
+    try ring_engine.statxAllWithFlags(gpa, scratch.fd, names_const, dont_sync_flags, fsx.meta_statx_mask, out_ring);
     try std.testing.expect(out_ring[0].ok.isReg());
     try std.testing.expect(out_ring[40].ok.isDir());
     try std.testing.expect(out_ring[41].ok.isLink());
     try std.testing.expectEqual(error.NotFound, out_ring[42].err);
+}
+
+test "BatchStat unlinkAtAll removes files and dirs via io_uring and sync fallback" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "uring-batch-unlink");
+    defer scratch.deinit();
+
+    var names_list: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names_list.items) |n| gpa.free(n);
+        names_list.deinit(gpa);
+    }
+
+    for (0..36) |i| {
+        const name = try std.fmt.allocPrint(gpa, "tmp_{d:0>2}.bin", .{i});
+        try names_list.append(gpa, name);
+        const fd = try sys.openat(scratch.fd, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+        sys.close(fd);
+    }
+    try names_list.append(gpa, try gpa.dupe(u8, "never_existed.bin"));
+
+    const outcomes = try gpa.alloc(UnlinkOutcome, names_list.items.len);
+    defer gpa.free(outcomes);
+
+    var engine = BatchStat.init(16);
+    defer engine.deinit();
+    try engine.unlinkAtAll(gpa, scratch.fd, names_list.items, 0, outcomes);
+
+    for (0..36) |i| {
+        try std.testing.expectEqual(UnlinkOutcome.ok, outcomes[i]);
+        try std.testing.expectError(error.NotFound, fsx.statAt(scratch.fd, names_list.items[i], false));
+    }
+    try std.testing.expectEqual(UnlinkOutcome{ .err = error.NotFound }, outcomes[36]);
+
+    // Also test AT_REMOVEDIR via sync fallback.
+    var sync_engine = BatchStat.initSync();
+    defer sync_engine.deinit();
+    _ = try sys.call(linux.mkdirat, .{ scratch.fd, "d1", @as(linux.mode_t, 0o700) });
+    _ = try sys.call(linux.mkdirat, .{ scratch.fd, "d2", @as(linux.mode_t, 0o700) });
+    var dir_out: [3]UnlinkOutcome = undefined;
+    try sync_engine.unlinkAtAll(gpa, scratch.fd, &.{ "d1", "d2", "d3" }, linux.AT.REMOVEDIR, &dir_out);
+    try std.testing.expectEqual(UnlinkOutcome.ok, dir_out[0]);
+    try std.testing.expectEqual(UnlinkOutcome.ok, dir_out[1]);
+    try std.testing.expectEqual(UnlinkOutcome{ .err = error.NotFound }, dir_out[2]);
 }

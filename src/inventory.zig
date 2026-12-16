@@ -958,9 +958,19 @@ fn isRegEntry(dir_fd: sys.fd_t, e: fsx.Entry, statx_flags: u32) bool {
     return (stx.mode & linux.S.IFMT) == linux.S.IFREG;
 }
 
+const ModFileCandidate = struct {
+    name: []u8,
+    ino: u64,
+};
+
+fn lessModFileCandidate(_: void, a: ModFileCandidate, b: ModFileCandidate) bool {
+    return a.ino < b.ino;
+}
+
 fn walkModuleDir(
     gpa: Allocator,
     dir_fd: sys.fd_t,
+    dir_buf: []align(8) u8,
     module_name: []const u8,
     sub_prefix: []const u8,
     statx_flags: u32,
@@ -968,39 +978,54 @@ fn walkModuleDir(
     mods: *std.ArrayList(ModuleRecord),
     als: *std.ArrayList(ModuleAlias),
 ) Error!void {
-    var it = try fsx.DirIter.init(gpa, dir_fd);
-    defer it.deinit(gpa);
+    var subdirs: std.ArrayList([]u8) = .empty;
+    defer {
+        for (subdirs.items) |s| gpa.free(s);
+        subdirs.deinit(gpa);
+    }
+    var files: std.ArrayList(ModFileCandidate) = .empty;
+    defer {
+        for (files.items) |f| gpa.free(f.name);
+        files.deinit(gpa);
+    }
 
-    while (try it.next()) |e| {
-        if (std.mem.eql(u8, e.name, ".modulerc.lua")) {
-            if (fsx.openRegular(dir_fd, e.name, true)) |rf| {
-                defer sys.close(rf.fd);
-                if (fsx.readAll(gpa, rf.fd, 512 * 1024)) |text| {
-                    defer gpa.free(text);
-                    try parseModulercLua(gpa, text, als);
+    // Drain getdents64 completely using the caller's single reusable 64 KiB buffer
+    // before opening files or recursing, eliminating per-directory mmap/munmap churn.
+    {
+        var it = fsx.DirIter.initBorrowed(dir_fd, dir_buf);
+        while (try it.next()) |e| {
+            if (std.mem.eql(u8, e.name, ".modulerc.lua")) {
+                if (fsx.openRegularNoAtime(dir_fd, e.name, true)) |rf| {
+                    defer sys.close(rf.fd);
+                    if (fsx.readAll(gpa, rf.fd, 512 * 1024)) |text| {
+                        defer gpa.free(text);
+                        try parseModulercLua(gpa, text, als);
+                    } else |_| {}
                 } else |_| {}
-            } else |_| {}
-            continue;
+                continue;
+            }
+            // Skip hidden dotfiles (.version, .modulerc, .lmod*, etc.) and editor backups.
+            if (e.name.len == 0 or e.name[0] == '.' or e.name[e.name.len - 1] == '~') continue;
+
+            if (isDirEntry(dir_fd, e, statx_flags)) {
+                try subdirs.append(gpa, try gpa.dupe(u8, e.name));
+                continue;
+            }
+
+            if (!isRegEntry(dir_fd, e, statx_flags)) continue;
+            try files.append(gpa, .{ .name = try gpa.dupe(u8, e.name), .ino = e.ino });
         }
-        // Skip hidden dotfiles (.version, .modulerc, .lmod*, etc.) and editor backups.
-        if (e.name.len == 0 or e.name[0] == '.' or e.name[e.name.len - 1] == '~') continue;
+    }
 
-        if (isDirEntry(dir_fd, e, statx_flags)) {
-            const sub_fd = fsx.openDir(dir_fd, e.name, true) catch continue;
-            defer sys.close(sub_fd);
-            const next_prefix = if (sub_prefix.len == 0)
-                try gpa.dupe(u8, e.name)
-            else
-                try std.fmt.allocPrint(gpa, "{s}/{s}", .{ sub_prefix, e.name });
-            defer gpa.free(next_prefix);
-            try walkModuleDir(gpa, sub_fd, module_name, next_prefix, statx_flags, only_filter, mods, als);
-            continue;
-        }
+    // Sort regular modulefiles by d_ino before openat + SHA-256 for ext4/XFS/Lustre locality.
+    if (files.items.len > 1) {
+        std.mem.sort(ModFileCandidate, files.items, {}, lessModFileCandidate);
+    }
 
-        if (!isRegEntry(dir_fd, e, statx_flags)) continue;
-
-        const is_lua = std.mem.endsWith(u8, e.name, ".lua");
-        const ver_leaf = if (is_lua) e.name[0 .. e.name.len - 4] else e.name;
+    for (files.items) |cand| {
+        const name = cand.name;
+        const is_lua = std.mem.endsWith(u8, name, ".lua");
+        const ver_leaf = if (is_lua) name[0 .. name.len - 4] else name;
         if (ver_leaf.len == 0) continue;
 
         const version = if (sub_prefix.len == 0)
@@ -1016,8 +1041,8 @@ fn walkModuleDir(
             }
         }
 
-        // Open and SHA-256 hash directly via anchored FD (single openat, no extra stat).
-        const mf = fsx.openRegular(dir_fd, e.name, true) catch {
+        // Open with O_NOATIME and SHA-256 hash directly via anchored FD.
+        const mf = fsx.openRegularNoAtime(dir_fd, name, true) catch {
             gpa.free(version);
             continue;
         };
@@ -1031,9 +1056,9 @@ fn walkModuleDir(
         const mod_copy = try gpa.dupe(u8, module_name);
         errdefer gpa.free(mod_copy);
         const rel_path = if (sub_prefix.len == 0)
-            try std.fmt.allocPrint(gpa, "{s}/{s}", .{ module_name, e.name })
+            try std.fmt.allocPrint(gpa, "{s}/{s}", .{ module_name, name })
         else
-            try std.fmt.allocPrint(gpa, "{s}/{s}/{s}", .{ module_name, sub_prefix, e.name });
+            try std.fmt.allocPrint(gpa, "{s}/{s}/{s}", .{ module_name, sub_prefix, name });
         errdefer gpa.free(rel_path);
         const dig_copy = try gpa.dupe(u8, &dig_buf);
         errdefer gpa.free(dig_copy);
@@ -1045,6 +1070,17 @@ fn walkModuleDir(
             .digest = dig_copy,
             .kind = if (is_lua) .lua else .tcl,
         });
+    }
+
+    for (subdirs.items) |sub_name| {
+        const sub_fd = fsx.openDir(dir_fd, sub_name, true) catch continue;
+        defer sys.close(sub_fd);
+        const next_prefix = if (sub_prefix.len == 0)
+            try gpa.dupe(u8, sub_name)
+        else
+            try std.fmt.allocPrint(gpa, "{s}/{s}", .{ sub_prefix, sub_name });
+        defer gpa.free(next_prefix);
+        try walkModuleDir(gpa, sub_fd, dir_buf, module_name, next_prefix, statx_flags, only_filter, mods, als);
     }
 }
 
@@ -1068,6 +1104,10 @@ pub fn scanModulesDirs(gpa: Allocator, modules_dirs: []const []const u8, opts: S
         als.deinit(gpa);
     }
 
+    // One reusable 64 KiB getdents64 buffer shared across all module subdirectories.
+    const sub_dir_buf = try gpa.alignedAlloc(u8, .@"8", 64 * 1024);
+    defer gpa.free(sub_dir_buf);
+
     for (modules_dirs) |root_path| {
         const statx_flags: u32 = if (fsprofile.probePath(gpa, root_path)) |prof|
             prof.statxFlags(true)
@@ -1082,7 +1122,7 @@ pub fn scanModulesDirs(gpa: Allocator, modules_dirs: []const []const u8, opts: S
 
         while (try top_it.next()) |e| {
             if (std.mem.eql(u8, e.name, ".modulerc.lua")) {
-                if (fsx.openRegular(root_fd, e.name, true)) |rf| {
+                if (fsx.openRegularNoAtime(root_fd, e.name, true)) |rf| {
                     defer sys.close(rf.fd);
                     if (fsx.readAll(gpa, rf.fd, 512 * 1024)) |text| {
                         defer gpa.free(text);
@@ -1096,7 +1136,7 @@ pub fn scanModulesDirs(gpa: Allocator, modules_dirs: []const []const u8, opts: S
 
             const mod_fd = fsx.openDir(root_fd, e.name, true) catch continue;
             defer sys.close(mod_fd);
-            try walkModuleDir(gpa, mod_fd, e.name, "", statx_flags, opts.only_filter, &mods, &als);
+            try walkModuleDir(gpa, mod_fd, sub_dir_buf, e.name, "", statx_flags, opts.only_filter, &mods, &als);
         }
     }
 

@@ -48,7 +48,7 @@ pub const mountinfo = @import("mountinfo.zig");
 pub const fsprofile = @import("fsprofile.zig");
 /// Unprivileged Linux Landlock LSM filesystem sandboxing (Linux 5.13+, ABI v1+).
 pub const landlock = @import("landlock.zig");
-/// Batched asynchronous filesystem metadata (`IORING_OP_STATX`) via `std.os.linux.IoUring`.
+/// Batched asynchronous filesystem operations (`IORING_OP_STATX`, `IORING_OP_UNLINKAT`) via `std.os.linux.IoUring`.
 pub const uring = @import("uring.zig");
 /// Modern Linux FD-based Mount API (`open_tree`, `mount_setattr`, `move_mount`).
 pub const mount = @import("mount.zig");
@@ -58,6 +58,8 @@ pub const lmod = @import("lmod.zig");
 pub const userns = @import("userns.zig");
 /// Signed, world-readable per-shard module inventories and cross-target `where` lookup.
 pub const inventory = @import("inventory.zig");
+/// Portable SIMD byte and substring search primitives (`Finder`, `findByte`, `countByte`).
+pub const simd = @import("simd.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

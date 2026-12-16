@@ -21,10 +21,10 @@ var counter: usize = 0;
 fn begin() []const u8 {
     arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     A = arena_state.allocator();
-    var cwd_buf: [sys.path_max]u8 = undefined;
-    const cwd = fsx.realpath(fsx.cwd, ".", &cwd_buf) catch unreachable;
+    var root_buf: [sys.path_max]u8 = undefined;
+    const base = test_support.scratchRoot(&root_buf) catch unreachable;
     counter += 1;
-    const root = A.print("{s}/.zig-cache/proc-test-{d}-{d}", .{ cwd, linux.getpid(), counter }) catch unreachable;
+    const root = A.print("{s}/proc-test-{d}-{d}", .{ base, linux.getpid(), counter }) catch unreachable;
     atomic.makedirs(root) catch unreachable;
     return root;
 }
@@ -128,9 +128,14 @@ fn nowMs() i64 {
 test "continuous output is never stored and the deadline still holds" {
     const root = begin();
     defer end(root);
-    const r = sh(root, "echo $$ > leader\nyes n &\nyes w >&2 &\nwait\n", bounded(50));
+    var pgid = std.atomic.Value(i32).init(0);
+    var opts = bounded(100);
+    opts.pgid_out = &pgid;
+    const r = sh(root, "echo $$ > leader\nyes n &\nyes w >&2 &\nwait\n", opts);
     try testing.expectError(error.TimedOut, r);
-    try testing.expectEqual(@as(usize, 0), groupMembers(try waitPid(root, "leader")));
+    const g = readPid(root, "leader") orelse pgid.load(.seq_cst);
+    try testing.expect(g > 0);
+    try testing.expectEqual(@as(usize, 0), groupMembers(g));
 }
 
 test "oversized streams keep the leading limit and the exit code" {
@@ -189,15 +194,20 @@ test "a writer that left the group cannot hold the call or outlive its pipe" {
 test "a timeout returns after every group member has exited" {
     const root = begin();
     defer end(root);
+    var pgid = std.atomic.Value(i32).init(0);
+    var opts = bounded(100);
+    opts.pgid_out = &pgid;
     const r = sh(root,
         \\echo $$ > leader
         \\for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
         \\  ( trap '' TERM; while :; do printf x >> output; sleep 0.01; done ) &
         \\done
         \\sleep 3600
-    , bounded(50));
+    , opts);
     try testing.expectError(error.TimedOut, r);
-    try testing.expectEqual(@as(usize, 0), groupMembers(try waitPid(root, "leader")));
+    const g = readPid(root, "leader") orelse pgid.load(.seq_cst);
+    try testing.expect(g > 0);
+    try testing.expectEqual(@as(usize, 0), groupMembers(g));
 }
 
 var cancel_flag = std.atomic.Value(bool).init(false);

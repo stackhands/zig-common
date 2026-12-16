@@ -4,9 +4,34 @@ const std = @import("std");
 const linux = std.os.linux;
 const sys = @import("sys.zig");
 const fsx = @import("fsx.zig");
+const env = @import("env.zig");
 const proc = @import("proc.zig");
 
-/// An empty directory `.zig-cache/zig-common-TAG-PID` for one test. A
+/// Base directory for unit test scratch trees. Honors `ZIG_TEST_TMPDIR`, then
+/// `TMPDIR` (moving scratch I/O onto tmpfs when available instead of a slow
+/// encrypted or parallel filesystem), falling back to `<cwd>/.zig-cache`.
+pub fn scratchRoot(buf: *[sys.path_max]u8) ![]const u8 {
+    const process_env = env.Env.fromEnvp(std.testing.environ.block.slice.ptr);
+    const candidates = [_]?[]const u8{
+        process_env.get("ZIG_TEST_TMPDIR"),
+        process_env.get("TMPDIR"),
+    };
+    for (candidates) |maybe| {
+        const dir = maybe orelse continue;
+        if (dir.len == 0) continue;
+        if (fsx.realpath(fsx.cwd, dir, buf)) |real| {
+            return real;
+        } else |_| {}
+    }
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const here = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const cache = std.fmt.bufPrint(buf, "{s}/.zig-cache", .{here}) catch return error.NameTooLong;
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = linux.mkdirat(fsx.cwd, (try sys.z(&zb, cache)).ptr, 0o755);
+    return cache;
+}
+
+/// An empty directory `<scratchRoot>/zig-common-TAG-PID` for one test. A
 /// directory a killed run of the same pid left behind is removed first, so
 /// the test starts from nothing. `path` is absolute; `fd` is open on it.
 pub const ScratchDir = struct {
@@ -15,9 +40,9 @@ pub const ScratchDir = struct {
     fd: fsx.fd_t,
 
     pub fn init(gpa: std.mem.Allocator, tag: []const u8) !ScratchDir {
-        var cwd_buf: [sys.path_max]u8 = undefined;
-        const here = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
-        const path = try std.fmt.allocPrint(gpa, "{s}/.zig-cache/zig-common-{s}-{d}", .{ here, tag, linux.getpid() });
+        var root_buf: [sys.path_max]u8 = undefined;
+        const root = try scratchRoot(&root_buf);
+        const path = try std.fmt.allocPrint(gpa, "{s}/zig-common-{s}-{d}", .{ root, tag, linux.getpid() });
         errdefer gpa.free(path);
         fsx.deleteTree(gpa, fsx.cwd, path) catch {};
         var zb: [sys.path_max:0]u8 = undefined;
