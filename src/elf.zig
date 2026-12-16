@@ -437,14 +437,35 @@ fn parseReader(a: Allocator, reader: Reader) ParseError!Elf {
     return elf;
 }
 
-/// Parse an ELF executable or shared object from an open file descriptor.
+/// Parse an ELF executable or shared object
+/// from an open file descriptor.
 /// Every returned string and slice is allocated from `a`.
+/// No field can be freed on its own, since the interp string can be
+/// shorter than its buffer.
+/// A NUL can sit anywhere inside p_filesz.
+/// A PT_INTERP of /lib/ld.so\0EXTRA is 16 bytes and returns a 10 byte
+/// slice from a 16 byte buffer.
+/// Freeing that slice panics.
+/// Pass an arena and drop it when done.
+/// Passing an arena covers every path, failed or successful.
+/// A successful parse with DT_NEEDED and no DT_STRTAB leaves the offset
+/// list in the caller allocator.
 pub fn parseFd(a: Allocator, fd: sys.fd_t) ParseError!Elf {
     return parseReader(a, .{ .fd = fd });
 }
 
 /// Parse an ELF executable or shared object from an in-memory buffer.
 /// Every returned string and slice is allocated from `a`.
+/// No field can be freed on its own, since the interp string can be
+/// shorter than its buffer.
+/// A NUL can sit anywhere inside p_filesz.
+/// A PT_INTERP of /lib/ld.so\0EXTRA is 16 bytes and returns a 10 byte
+/// slice from a 16 byte buffer.
+/// Freeing that slice panics.
+/// Pass an arena and drop it when done.
+/// Passing an arena covers every path, failed or successful.
+/// A successful parse with DT_NEEDED and no DT_STRTAB leaves the offset
+/// list in the caller allocator.
 pub fn parseBytes(a: Allocator, data: []const u8) ParseError!Elf {
     return parseReader(a, .{ .bytes = data });
 }
