@@ -1,0 +1,49 @@
+#+TITLE: Emit and query signed shard inventories with eb-where
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Emit and query signed shard inventories with ~eb-where~
+
+~zig-common~ exports the ~inventory~ module (~src/inventory.zig~) and
+builds a standalone statically linked Linux musl binary ~eb-where~
+(~zig build eb-where -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl~).
+
+** Why a Zig engine for shard inventories
+
+- Directory traversal uses 64 KiB ~getdents64~ buffers (~fsx.DirIter~),
+  ~d_type~ fast paths, and ~AT_STATX_DONT_SYNC~ on parallel filesystems
+  (detected via ~fsprofile~) to avoid Lustre/GPFS OST glimpse RPCs.
+- Each modulefile is opened once through an anchored directory descriptor
+  and SHA-256 hashed in streaming chunks.
+- Canonical JSON (~eb-stack-inventory-v1~) sorts keys alphabetically and
+  signs ~"eb-stack-inventory-v1\n" ++ sha256_hex(payload)~ with Ed25519
+  (accepting RFC 8410 PKCS#8 PEM, SPKI PEM, or raw 64-hex keys),
+  producing output byte-for-byte identical to Rust ~eb-stack~.
+- Writes use atomic temp files with explicit ~fchmod(0644)~ and ~fsync~
+  before ~renameat~ + directory ~fsync~, so login nodes never read a
+  truncated or build-umask-restricted inventory.
+
+** Build and run
+
+#+begin_src bash
+zig build eb-where -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-musl
+
+# Emit a signed shard inventory from a build node
+./zig-out/bin/eb-where emit \
+  --target x86_64-zen4 \
+  --shard shard-01 \
+  --modules-dir /sw/arch/x86_64-zen4/modules/all \
+  --out-dir /sw/noarch/inventory \
+  --key /etc/eb-stack/inventory.pem
+
+# Query or verify from any login node
+./zig-out/bin/eb-where query dask \
+  --inventory-dir /sw/noarch/inventory \
+  --public-key /sw/noarch/inventory/inventory.pub.pem \
+  --require-signature
+
+./zig-out/bin/eb-where verify \
+  --inventory-dir /sw/noarch/inventory \
+  --public-key /sw/noarch/inventory/inventory.pub.pem \
+  --require-signature
+#+end_src

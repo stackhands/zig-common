@@ -94,26 +94,49 @@ pub fn isPycachePath(path: []const u8) bool {
 
 fn partsOf(a: Allocator, path: []const u8) Allocator.Error![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(a);
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |seg| if (seg.len > 0) try list.append(a, seg);
-    return list.items;
+    return try list.toOwnedSlice(a);
 }
 
-/// Compute the differing prefix pair between `staged` and `live` by stripping
-/// their longest shared directory suffix.
+/// Absolute path, or `fsx.normPath` when `fsx.absPath` fails for a reason
+/// other than out of memory.
+/// A removed working directory is that case.
+fn absOrNorm(a: Allocator, path: []const u8) Allocator.Error![]u8 {
+    return fsx.absPath(a, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return fsx.normPath(a, path),
+    };
+}
+
+/// Compute the differing prefix pair between `staged` and `live` by
+/// stripping their longest shared directory suffix.
+/// A relative path is normalized when `absPath` fails for any reason other
+/// than out of memory, including a removed working directory.
 pub fn prefixPair(a: Allocator, staged: []const u8, live: []const u8, why: *[]const u8) Error!Pair {
-    const staged_abs = fsx.absPath(a, staged) catch |err| return failOs(a, why, err, staged);
-    const live_abs = fsx.absPath(a, live) catch |err| return failOs(a, why, err, live);
+    const staged_abs = absOrNorm(a, staged) catch |err| return failOs(a, why, err, staged);
+    defer a.free(staged_abs);
+    const live_abs = absOrNorm(a, live) catch |err| return failOs(a, why, err, live);
+    defer a.free(live_abs);
     const sp = try partsOf(a, staged_abs);
+    defer a.free(sp);
     const lp = try partsOf(a, live_abs);
+    defer a.free(lp);
     var shared: usize = 0;
     while (shared < sp.len and shared < lp.len and std.mem.eql(u8, sp[sp.len - 1 - shared], lp[lp.len - 1 - shared])) shared += 1;
     if (shared == 0) {
         why.* = try a.print("staged path {s} and live path {s} share no directory suffix", .{ staged, live });
         return error.Refused;
     }
-    const old = try std.fmt.allocPrint(a, "/{s}", .{try std.mem.join(a, "/", sp[0 .. sp.len - shared])});
-    const new = try std.fmt.allocPrint(a, "/{s}", .{try std.mem.join(a, "/", lp[0 .. lp.len - shared])});
+    const old_body = try std.mem.join(a, "/", sp[0 .. sp.len - shared]);
+    defer a.free(old_body);
+    const new_body = try std.mem.join(a, "/", lp[0 .. lp.len - shared]);
+    defer a.free(new_body);
+    const old = try std.fmt.allocPrint(a, "/{s}", .{old_body});
+    errdefer a.free(old);
+    const new = try std.fmt.allocPrint(a, "/{s}", .{new_body});
+    errdefer a.free(new);
     if (old.len <= 1 or new.len <= 1) {
         why.* = "refusing to rewrite an empty install prefix";
         return error.Refused;
@@ -148,6 +171,7 @@ pub fn replacePrefix(a: Allocator, data: []const u8, old: []const u8, new: []con
         return error.Refused;
     }
     var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
     var count: usize = 0;
     var cursor: usize = 0;
     var search: usize = 0;
@@ -168,7 +192,7 @@ pub fn replacePrefix(a: Allocator, data: []const u8, old: []const u8, new: []con
     }
     if (count == 0) return .{ .bytes = try a.dupe(u8, data), .count = 0 };
     try out.appendSlice(a, data[cursor..]);
-    return .{ .bytes = out.items, .count = count };
+    return .{ .bytes = try out.toOwnedSlice(a), .count = count };
 }
 
 /// Pad a shorter POSIX path string to `target_len` by inserting redundant `/`
@@ -229,16 +253,20 @@ pub fn rewriteBinaryWithOptions(
         return try a.dupe(u8, data);
     }
 
+    var elf_arena = std.heap.ArenaAllocator.init(a);
+    defer elf_arena.deinit();
     var parsed_elf: ?elf_mod.Elf = null;
     if (opts.mode == .elf_safe and data.len >= 16 and std.mem.eql(u8, data[0..4], "\x7fELF")) {
-        parsed_elf = elf_mod.parseBytes(a, data) catch null;
+        parsed_elf = elf_mod.parseBytes(elf_arena.allocator(), data) catch null;
     }
 
     const buf = try a.dupe(u8, data);
+    errdefer a.free(buf);
     var begin: usize = 0;
     while (begin < buf.len) {
         const end = std.mem.indexOfScalarPos(u8, buf, begin, 0) orelse buf.len;
         const updated = try replacePrefix(a, buf[begin..end], old, new, why);
+        defer a.free(updated.bytes);
         const orig_len = end - begin;
         if (updated.count > 0 and updated.bytes.len > orig_len) {
             why.* = try a.print("{s} records the generation path in a binary, and the stable prefix is longer than that string", .{path});
@@ -275,6 +303,7 @@ pub fn rewriteBinaryWithOptions(
                         }
                         if (tail_safe) {
                             if (try equalLenSlashPad(a, updated.bytes, new_end, orig_len)) |padded| {
+                                defer a.free(padded);
                                 @memcpy(buf[begin..end], padded);
                                 if (end == buf.len) break;
                                 begin = end + 1;
@@ -288,6 +317,7 @@ pub fn rewriteBinaryWithOptions(
             }
             if (opts.allow_equal_len_slash_pad) {
                 if (try slashPadAfterPrefix(a, updated.bytes, new, orig_len)) |padded| {
+                    defer a.free(padded);
                     @memcpy(buf[begin..end], padded);
                     if (end == buf.len) break;
                     begin = end + 1;
@@ -330,6 +360,7 @@ pub fn rewriteBytes(
                 const nl = std.mem.indexOfScalar(u8, updated.bytes, '\n') orelse updated.bytes.len;
                 const line = std.mem.trimEnd(u8, updated.bytes[0..nl], "\r");
                 if (line.len > limit) {
+                    a.free(updated.bytes);
                     why.* = try a.print("{s}: rewritten shebang is {d} bytes (exceeds {d}-byte Linux limit); rebuild required", .{ path, line.len, limit });
                     return error.Refused;
                 }
@@ -851,10 +882,13 @@ fn publish(a: Allocator, anchor: Anchor, names: []const []const u8, image: []con
 
 fn rewriteSymlink(a: Allocator, anchor: Anchor, path: []const u8, old: []const u8, new: []const u8, opts: Options, why: *[]const u8) Error!void {
     const target = readlinkAnchored(a, anchor, path) catch |err| return failOs(a, why, err, path);
+    defer a.free(target);
     const updated = try replacePrefix(a, target, old, new, why);
+    defer a.free(updated.bytes);
     if (updated.count == 0) return;
     const parent = std.fs.path.dirname(path) orelse ".";
     const temporary = try std.fmt.allocPrint(a, "{s}/.{s}.{d}.ebsr-symlink", .{ parent, std.fs.path.basename(path), linux.getpid() });
+    defer a.free(temporary);
     var window = try openWritable(a, anchor, parent, opts.flush, why);
     const sealing = window.ticket != null;
     symlinkAnchored(anchor, updated.bytes, temporary) catch {
@@ -1493,6 +1527,7 @@ fn relocateWalk(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, 
             sys.close(fd);
             return failOs(a, why, err, group.names.items[0]);
         };
+        defer a.free(data);
         sys.close(fd);
         if (std.mem.indexOf(u8, data, old) == null) continue;
         if (opts.mode == .elf_safe and isPycachePath(group.names.items[0])) {
@@ -1510,6 +1545,7 @@ fn relocateWalk(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, 
             continue;
         }
         const updated = try rewriteBytes(a, data, old, new, group.names.items[0], opts, why);
+        defer a.free(updated);
         if (std.mem.eql(u8, updated, data)) continue;
         try publish(a, anchor, group.names.items, updated, opts, why);
     }
@@ -1651,6 +1687,76 @@ test "elf_safe skips pycache, preserves tail-merged dynstr via slash padding, an
     // With slash padding disabled, tail-merged .dynstr is refused cleanly instead of corrupting DT_NEEDED!
     try std.testing.expectError(error.Refused, rewriteBytes(a, &elf_buf, "/home/alice/eessi", "/home/bob/eessi", "libdemo.so", .{ .mode = .elf_safe, .allow_equal_len_slash_pad = false }, &why));
     try std.testing.expect(std.mem.indexOf(u8, why, "tail-merges") != null);
+}
+
+fn tailMergedLibfooElf() [512]u8 {
+    const dynstr = "\x00/home/alice/eessi/lib/libfoo.so\x00";
+    var elf_buf = std.mem.zeroes([512]u8);
+    @memcpy(elf_buf[0..4], "\x7fELF");
+    elf_buf[4] = 2;
+    elf_buf[5] = 1;
+    std.mem.writeInt(u16, elf_buf[16..18], 3, .little);
+    std.mem.writeInt(u16, elf_buf[18..20], 62, .little);
+    std.mem.writeInt(u64, elf_buf[32..40], 64, .little);
+    std.mem.writeInt(u16, elf_buf[54..56], 56, .little);
+    std.mem.writeInt(u16, elf_buf[56..58], 2, .little);
+    std.mem.writeInt(u32, elf_buf[64..68], 1, .little); // PT_LOAD
+    std.mem.writeInt(u64, elf_buf[64 + 32 ..][0..8], 512, .little);
+    std.mem.writeInt(u32, elf_buf[120..124], 2, .little); // PT_DYNAMIC
+    std.mem.writeInt(u64, elf_buf[120 + 8 ..][0..8], 176, .little);
+    std.mem.writeInt(u64, elf_buf[120 + 32 ..][0..8], 80, .little);
+    std.mem.writeInt(u64, elf_buf[176..184], 5, .little); // DT_STRTAB
+    std.mem.writeInt(u64, elf_buf[184..192], 256, .little);
+    std.mem.writeInt(u64, elf_buf[192..200], 10, .little); // DT_STRSZ
+    std.mem.writeInt(u64, elf_buf[200..208], dynstr.len, .little);
+    std.mem.writeInt(u64, elf_buf[208..216], 15, .little); // DT_RPATH
+    std.mem.writeInt(u64, elf_buf[216..224], 1, .little);
+    std.mem.writeInt(u64, elf_buf[224..232], 1, .little); // DT_NEEDED
+    std.mem.writeInt(u64, elf_buf[232..240], 23, .little); // "libfoo.so"
+    @memcpy(elf_buf[256 .. 256 + dynstr.len], dynstr);
+    return elf_buf;
+}
+
+fn expectBobLibfoo(bytes: []const u8) !void {
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "/home/bob/eessi") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "libfoo.so") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "alice") == null);
+}
+
+test "elf_safe frees the parsed ELF on a slash-pad rewrite and a refusal" {
+    const gpa = std.testing.allocator;
+    const elf_buf = tailMergedLibfooElf();
+    var why: []const u8 = "";
+
+    const padded = try rewriteBytes(gpa, &elf_buf, "/home/alice/eessi", "/home/bob/eessi", "libdemo.so", .{ .mode = .elf_safe, .allow_equal_len_slash_pad = true }, &why);
+    defer gpa.free(padded);
+    try expectBobLibfoo(padded);
+    try std.testing.expectEqual(@as(usize, 0), why.len);
+
+    try std.testing.expectError(error.Refused, rewriteBytes(gpa, &elf_buf, "/home/alice/eessi", "/home/bob/eessi", "libdemo.so", .{ .mode = .elf_safe, .allow_equal_len_slash_pad = false }, &why));
+    defer gpa.free(why);
+    try std.testing.expect(std.mem.indexOf(u8, why, "tail-merges") != null);
+}
+
+test "elf_safe slash-pad rewrite handles every allocation failure" {
+    const gpa = std.testing.allocator;
+    const elf_buf = tailMergedLibfooElf();
+    var index: usize = 0;
+    while (index < 10000) : (index += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = index });
+        const alloc = failing.allocator();
+        const unchanged: []const u8 = "";
+        var why: []const u8 = unchanged;
+        if (rewriteBytes(alloc, &elf_buf, "/home/alice/eessi", "/home/bob/eessi", "libdemo.so", .{ .mode = .elf_safe, .allow_equal_len_slash_pad = true }, &why)) |padded| {
+            defer alloc.free(padded);
+            if (why.ptr != unchanged.ptr) alloc.free(why);
+            try expectBobLibfoo(padded);
+        } else |err| {
+            defer if (why.ptr != unchanged.ptr) alloc.free(why);
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+        if (!failing.has_induced_failure) break;
+    } else return error.TestUnexpectedResult;
 }
 
 test "scanTree and relocateTree drop stale pycache and rewrite text, symlinks, and longer text-only prefixes" {
@@ -2300,4 +2406,180 @@ test "containsChunked skips sparse holes via SEEK_DATA and finds needle inside d
 
     try std.testing.expect(try containsChunked(fd, "/stage/old/prefix"));
     try std.testing.expect(!try containsChunked(fd, "/stage/missing/prefix"));
+}
+
+fn expectChildExit(comptime body: fn () u8) !void {
+    const pid: isize = @bitCast(linux.fork());
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) linux.exit_group(body());
+    var status: i32 = 0;
+    while (linux.errno(linux.wait4(@intCast(pid), &status, 0, null)) == .INTR) {}
+    const word: u32 = @bitCast(status);
+    const code = if (word & 0x7f == 0) linux.W.EXITSTATUS(word) else 0xff;
+    if (code != 0) std.debug.print("child status {d} code {d}\n", .{ word, code });
+    try std.testing.expectEqual(@as(u32, 0), code);
+}
+
+fn prefixPairGoneCwd() u8 {
+    var here_buf: [sys.path_max]u8 = undefined;
+    const here = fsx.realpath(fsx.cwd, ".", &here_buf) catch return 10;
+    _ = linux.mkdirat(fsx.cwd, ".zig-cache", 0o755);
+    var gb: [sys.path_max]u8 = undefined;
+    const gone = std.fmt.bufPrint(&gb, "{s}/.zig-cache/prefixpair-gone-{d}", .{ here, linux.getpid() }) catch return 11;
+    var gz: [sys.path_max:0]u8 = undefined;
+    const gone_z = sys.z(&gz, gone) catch return 12;
+    if (linux.mkdirat(fsx.cwd, gone_z.ptr, 0o700) != 0) return 13;
+    if (linux.chdir(gone_z.ptr) != 0) return 14;
+    sys.unlinkat(fsx.cwd, gone, linux.AT.REMOVEDIR) catch return 15;
+    var checking: std.heap.DebugAllocator(.{}) = .init;
+    const a = checking.allocator();
+    var why: []const u8 = "";
+    const pair = prefixPair(a, "gen/app/1.0", "live/app/1.0", &why) catch return 16;
+    if (!std.mem.eql(u8, pair.old, "/gen")) return 17;
+    if (!std.mem.eql(u8, pair.new, "/live")) return 18;
+    a.free(pair.old);
+    a.free(pair.new);
+    return if (checking.deinit() == .leak) 1 else 0;
+}
+
+test "prefixPair frees temporary paths and keeps an exact slice" {
+    const a = std.testing.allocator;
+    var why: []const u8 = "";
+    const pair = try prefixPair(a, "/var/gen/app/1.0", "/var/live/app/1.0", &why);
+    defer a.free(pair.old);
+    defer a.free(pair.new);
+    try std.testing.expectEqualStrings("/var/gen", pair.old);
+    try std.testing.expectEqualStrings("/var/live", pair.new);
+    try std.testing.expectEqualStrings("", why);
+}
+
+test "prefixPair normalizes a relative pair when the working directory is gone" {
+    try expectChildExit(prefixPairGoneCwd);
+}
+
+test "prefixPair frees a relative pair while the working directory exists" {
+    const a = std.testing.allocator;
+    var why: []const u8 = "";
+    const pair = try prefixPair(a, "gen/app/1.0", "live/app/1.0", &why);
+    defer a.free(pair.old);
+    defer a.free(pair.new);
+    try std.testing.expect(std.mem.endsWith(u8, pair.old, "/gen"));
+    try std.testing.expect(std.mem.endsWith(u8, pair.new, "/live"));
+    try std.testing.expectEqualStrings("", why);
+}
+
+test "rewriteSymlink frees the temporary name" {
+    const a = std.testing.allocator;
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    _ = linux.mkdirat(fsx.cwd, ".zig-cache", 0o755);
+    var rb: [sys.path_max]u8 = undefined;
+    const root = try std.fmt.bufPrint(&rb, "{s}/.zig-cache/zig-common-symlink-free-{d}", .{ cwd, linux.getpid() });
+    var zb: [sys.path_max:0]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), linux.mkdirat(fsx.cwd, (try sys.z(&zb, root)).ptr, 0o755));
+    defer fsx.deleteTree(std.heap.page_allocator, fsx.cwd, root) catch {};
+    var lb: [sys.path_max]u8 = undefined;
+    const link = try std.fmt.bufPrint(&lb, "{s}/current", .{root});
+    var tb: [sys.path_max:0]u8 = undefined;
+    var nb: [sys.path_max:0]u8 = undefined;
+    _ = try sys.result(linux.symlinkat((try sys.z(&tb, "/old/share")).ptr, fsx.cwd, (try sys.z(&nb, link)).ptr));
+    var why: []const u8 = "";
+    const anchor: Anchor = .{ .fd = fsx.cwd, .path = cwd };
+    try rewriteSymlink(a, anchor, link, "/old", "/new", .{ .mode = .cstring_in_place, .flush = .deferred }, &why);
+    const got = try readlinkAnchored(a, anchor, link);
+    defer a.free(got);
+    try std.testing.expectEqualStrings("/new/share", got);
+    try std.testing.expectEqualStrings("", why);
+}
+
+test "replacePrefix does not rescan a new prefix that ends with the old one" {
+    const a = std.testing.allocator;
+    var why: []const u8 = "";
+    const cases = [_]struct { data: []const u8, old: []const u8, new: []const u8, want: []const u8 }{
+        .{ .data = " /opt ", .old = "/opt", .new = "//opt", .want = " //opt " },
+        .{ .data = "/opt", .old = "/opt", .new = "x /opt", .want = "x /opt" },
+        .{ .data = "/opt", .old = "/opt", .new = "=/opt", .want = "=/opt" },
+        .{ .data = "a", .old = "a", .new = "/a", .want = "/a" },
+        .{ .data = "x=/opt/bin", .old = "/opt", .new = "//opt", .want = "x=//opt/bin" },
+    };
+    for (cases) |c| {
+        const got = try replacePrefix(a, c.data, c.old, c.new, &why);
+        defer a.free(got.bytes);
+        try std.testing.expectEqual(@as(usize, 1), got.count);
+        try std.testing.expectEqualStrings(c.want, got.bytes);
+    }
+    const twice = try replacePrefix(a, "/opt /opt", "/opt", "/NEW", &why);
+    defer a.free(twice.bytes);
+    try std.testing.expectEqual(@as(usize, 2), twice.count);
+    try std.testing.expectEqualStrings("/NEW /NEW", twice.bytes);
+}
+
+fn boundaryByte(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '+' or c == '-';
+}
+
+test "a prefix match stops at every byte outside A-Za-z0-9._+-" {
+    const a = std.testing.allocator;
+    var why: []const u8 = "";
+    var left_buf: [5]u8 = undefined;
+    var right_buf: [5]u8 = undefined;
+    var b: u16 = 0;
+    while (b < 256) : (b += 1) {
+        const c: u8 = @intCast(b);
+        const boundary = boundaryByte(c);
+        left_buf[0] = c;
+        @memcpy(left_buf[1..5], "/opt");
+        const left = try replacePrefix(a, left_buf[0..5], "/opt", "/NEW", &why);
+        defer a.free(left.bytes);
+        if (boundary) {
+            try std.testing.expectEqual(@as(usize, 0), left.count);
+            try std.testing.expectEqualStrings(left_buf[0..5], left.bytes);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), left.count);
+            try std.testing.expectEqual(c, left.bytes[0]);
+            try std.testing.expectEqualStrings("/NEW", left.bytes[1..]);
+        }
+        @memcpy(right_buf[0..4], "/opt");
+        right_buf[4] = c;
+        const right = try replacePrefix(a, &right_buf, "/opt", "/NEW", &why);
+        defer a.free(right.bytes);
+        if (boundary) {
+            try std.testing.expectEqual(@as(usize, 0), right.count);
+            try std.testing.expectEqualStrings(&right_buf, right.bytes);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), right.count);
+            try std.testing.expectEqualStrings("/NEW", right.bytes[0..4]);
+            try std.testing.expectEqual(c, right.bytes[4]);
+        }
+    }
+}
+
+test "rewriteBinary frees each C string, refuses a longer one, and pads a shorter one with slashes" {
+    const a = std.testing.allocator;
+    const data = "/ab/x\x00next\x00";
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, rewriteBinary(a, data, "/ab", "/abc", "f.bin", &why));
+    try std.testing.expect(why.len != 0);
+    try std.testing.expect(std.mem.indexOf(u8, why, "f.bin") != null);
+    a.free(why);
+    why = "";
+    const same = try rewriteBinary(a, data, "/ab", "/xy", "f.bin", &why);
+    defer a.free(same);
+    try std.testing.expectEqualStrings("/xy/x\x00next\x00", same);
+    const short = try rewriteBinary(a, data, "/ab", "/a", "f.bin", &why);
+    defer a.free(short);
+    try std.testing.expectEqualStrings("/a//x\x00next\x00", short);
+    try std.testing.expectEqualStrings("", why);
+}
+
+test "replacePrefix returns OutOfMemory when the unmatched copy fails" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const failing_a = failing.allocator();
+    var why: []const u8 = "";
+    try std.testing.expectError(error.OutOfMemory, replacePrefix(failing_a, "no-match", "/opt", "/NEW", &why));
+    const got = try replacePrefix(std.testing.allocator, "no-match", "/opt", "/NEW", &why);
+    defer std.testing.allocator.free(got.bytes);
+    try std.testing.expectEqual(@as(usize, 0), got.count);
+    try std.testing.expectEqualStrings("no-match", got.bytes);
+    try std.testing.expectEqualStrings("", why);
 }

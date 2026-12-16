@@ -78,6 +78,34 @@ pub fn build(b: *std.Build) void {
     const install_tempdir = b.addInstallArtifact(tempdir_probe, .{});
     b.step("tempdir-probe", "Build the tempfile parity probe").dependOn(&install_tempdir.step);
 
+    // Standalone static Zig CLI binary for signed shard inventories and fast
+    // cross-target `where` queries (`eb-where`).
+    const where_mod = b.createModule(.{
+        .root_source_file = b.path("src/eb_where.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    where_mod.addImport("zig_common", mod);
+    const where_exe = b.addExecutable(.{
+        .name = "eb-where",
+        .root_module = where_mod,
+        .linkage = .static,
+    });
+    const install_where = b.addInstallArtifact(where_exe, .{});
+    b.step("eb-where", "Build the standalone static eb-where CLI binary").dependOn(&install_where.step);
+
+    // The TOML 1.0 parity probe, whose output tests/test_toml_parity.py
+    // compares against Python's stdlib `tomllib`.
+    const toml_probe_mod = b.createModule(.{
+        .root_source_file = b.path("tests/toml_parity_probe.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    toml_probe_mod.addImport("zig_common", mod);
+    const toml_probe = b.addExecutable(.{ .name = "toml_parity_probe", .root_module = toml_probe_mod });
+    const install_toml_probe = b.addInstallArtifact(toml_probe, .{});
+    b.step("toml-parity-probe", "Build the TOML 1.0 Python tomllib parity probe").dependOn(&install_toml_probe.step);
+
     // The API reference from the doc comments, into <prefix>/docs.
     const lib = b.addLibrary(.{ .name = "zig_common", .root_module = mod });
     const docs = b.addInstallDirectory(.{

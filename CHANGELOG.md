@@ -2,6 +2,21 @@
 
 <!-- towncrier release notes start -->
 
+## 0.21.0 (2026-12-16)
+
+### Features
+
+- `toml.parse` reads TOML 1.0 into an arena-allocated value tree and reports a syntax error with a line and a column. Arrays and inline tables nest no deeper than `toml.max_depth` (64). `zig build toml-parity-probe` writes the document the probe parsed, and `tests/test_toml_parity.py` checks that document against Python `tomllib`.
+- `inventory` writes one signed `eb-stack-inventory-v1` document per shard and answers which targets have a module. `zig build eb-where` builds the `eb-where` program. `emit` walks a module tree with 64 KiB directory reads, uses `d_type` when the filesystem provides it, and uses `AT_STATX_DONT_SYNC` on a parallel filesystem that `fsprofile` recognises. Each module file is opened once and hashed. The document is written to `<out-dir>/shards/<target>/<shard>.json` at mode 0644: a temporary file is fsynced, renamed into place, and the directory is fsynced. The signature is Ed25519 over the domain `eb-stack-inventory-v1` and the SHA-256 of the payload. A key may be PKCS#8 PEM, SPKI PEM, or 64 hex bytes. `query` checks those signatures and names the targets that have the module and the targets that do not. `.modulerc.lua` aliases and a `noarch` target are expanded, and `targets.toml` supplies the target names.
+
+### Fixes
+
+- `lmod.findCmd` accepts `/usr/share/lmod/lmod/libexec/lmod` or `/usr/libexec/lmod` only when `fsx.Stat.isReg` reports a regular file and an execute bit is set. The previous check called `Stat.isFile`, which is not a method, so that source did not build.
+- A group lock is accepted only when its mode is exactly 0660, including the set-id and sticky bits. A file with any other mode is refused before an owner rewrite to 0660.
+- An elf_safe rewrite parses the ELF into a local arena. That arena is dropped on every return, including a refusal and a failed parse.
+- A relative path is normalized when `absPath` fails for any reason other than out of memory, including a removed working directory. Temporary buffers used to rewrite a prefix are freed. The temporary name of a replaced symbolic link is freed.
+
+
 ## 0.20.0 (2026-12-15)
 
 ### Features
