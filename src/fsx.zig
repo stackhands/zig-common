@@ -109,6 +109,36 @@ pub const default_statx_mask: linux.STATX = .{
     .MNT_ID = true,
 };
 
+/// Minimal `STATX` mask when only file type and mode bits are needed.
+pub const type_statx_mask: linux.STATX = .{
+    .TYPE = true,
+    .MODE = true,
+};
+
+/// Metadata-server-only `STATX` mask (`TYPE`, `MODE`, `NLINK`, `UID`, `GID`,
+/// `INO`, `MNT_ID`). Excludes `SIZE`, `BLOCKS`, and timestamps so Lustre MDS
+/// lookups can skip OST glimpse RPCs completely.
+pub const meta_statx_mask: linux.STATX = .{
+    .TYPE = true,
+    .MODE = true,
+    .NLINK = true,
+    .UID = true,
+    .GID = true,
+    .INO = true,
+    .MNT_ID = true,
+};
+
+/// Lightweight `STATX` mask for modification-time and identity ordering
+/// (e.g. picking newest log file) without fetching `SIZE`, `BLOCKS`, or `ATIME`.
+pub const mtime_statx_mask: linux.STATX = .{
+    .TYPE = true,
+    .MODE = true,
+    .NLINK = true,
+    .MTIME = true,
+    .INO = true,
+    .MNT_ID = true,
+};
+
 const statx_mask = default_statx_mask;
 
 pub fn statFromStatx(x: linux.Statx) Stat {
@@ -596,6 +626,43 @@ pub fn openRegular(dir: fd_t, path: []const u8, follow: bool) Error!struct { fd:
     return .{ .fd = fd, .stat = st };
 }
 
+/// Open an existing file read-only with `O_NOATIME` (eliminating atime
+/// metadata write amplification on Lustre, GPFS, NFS, and Btrfs scans),
+/// falling back cleanly without `O_NOATIME` when the caller does not own the
+/// inode (`EPERM` -> `error.AccessDenied`).
+pub fn openReadOnlyNoAtime(dir: fd_t, path: []const u8, follow: bool) Error!fd_t {
+    return sys.openat(dir, path, .{
+        .ACCMODE = .RDONLY,
+        .NOATIME = true,
+        .NOFOLLOW = !follow,
+        .NONBLOCK = true,
+    }, 0) catch |err| switch (err) {
+        error.AccessDenied => return sys.openat(dir, path, .{
+            .ACCMODE = .RDONLY,
+            .NOFOLLOW = !follow,
+            .NONBLOCK = true,
+        }, 0),
+        else => return err,
+    };
+}
+
+/// Open an existing regular file read-only with `O_NOATIME` (with `EPERM`
+/// fallback), rejecting FIFOs and devices without blocking.
+pub fn openRegularNoAtime(dir: fd_t, path: []const u8, follow: bool) Error!struct { fd: fd_t, stat: Stat } {
+    const fd = try openReadOnlyNoAtime(dir, path, follow);
+    errdefer sys.close(fd);
+    const st = try fstat(fd);
+    if (regularTypeError(st)) |err| return err;
+    return .{ .fd = fd, .stat = st };
+}
+
+/// Advise the kernel that cached pages for `fd` are no longer needed
+/// (`POSIX_FADV_DONTNEED`), preventing large tree scans and copies from
+/// evicting active working sets from the Linux page cache.
+pub fn adviseDontNeed(fd: fd_t) void {
+    _ = linux.fadvise(fd, 0, 0, linux.POSIX_FADV.DONTNEED);
+}
+
 fn regularTypeError(st: Stat) ?Error {
     if (st.isReg()) return null;
     if (st.isLink()) return error.SymLink;
@@ -852,6 +919,7 @@ fn copyFd(src: fd_t, dst: fd_t) Error!void {
                         use_cfr = false;
                         break;
                     }
+                    if (off >= 4 * 1024 * 1024) adviseDontNeed(src);
                     return;
                 }
             },
@@ -869,7 +937,10 @@ fn copyFd(src: fd_t, dst: fd_t) Error!void {
     var buf: [256 * 1024]u8 = undefined;
     while (true) {
         const n = try sys.call(linux.pread, .{ src, &buf, buf.len, off });
-        if (n == 0) return;
+        if (n == 0) {
+            if (off >= 4 * 1024 * 1024) adviseDontNeed(src);
+            return;
+        }
         try sys.writeAll(dst, buf[0..n]);
         off += @intCast(n);
     }
@@ -2075,6 +2146,10 @@ pub const Entry = struct {
     /// A `DT` value; `DT.UNKNOWN` when the file system does not say, which
     /// `entryType` resolves.
     type: u8,
+    /// Inode number (`d_ino`) from `getdents64` (0 if unset). Callers can sort
+    /// entries by `ino` before `stat`/`open`/`unlink` for ext4/XFS/Lustre
+    /// inode-order locality.
+    ino: u64 = 0,
 };
 
 /// The offset `linux.lseek` would return. A 32-bit syscall register cannot
@@ -2125,6 +2200,8 @@ pub const Dirent = struct {
     type: u8,
     /// Index of the following record, `off + reclen`.
     next: usize,
+    /// Inode number (`d_ino`) from `linux.dirent64`.
+    ino: u64 = 0,
 };
 
 /// The record at `off` in the first `n` bytes of `buf`.
@@ -2151,6 +2228,7 @@ pub fn direntAt(buf: []const u8, off: usize, n: usize) Error!Dirent {
         .name = bytes[0..nul],
         .type = ent.type,
         .next = off + reclen,
+        .ino = ent.ino,
     };
 }
 
@@ -2161,18 +2239,31 @@ pub const DirIter = struct {
     buf: []align(8) u8,
     pos: usize = 0,
     end: usize = 0,
+    owned: bool = true,
 
     /// Iterate `fd` from its first entry, whatever an earlier iteration
     /// of the same descriptor left its offset at.
     pub fn init(gpa: Allocator, fd: fd_t) Allocator.Error!DirIter {
-        _ = lseek(fd, 0, linux.SEEK.SET);
-        return .{ .fd = fd, .buf = try gpa.alignedAlloc(u8, .@"8", 64 * 1024) };
+        return initWithBufSize(gpa, fd, 64 * 1024);
     }
 
-    /// Free the buffer `init` allocated. The descriptor stays open; the
-    /// caller closes it.
+    /// Iterate `fd` with a custom-sized heap buffer (e.g. 128 KiB on GPFS/Lustre).
+    pub fn initWithBufSize(gpa: Allocator, fd: fd_t, size: usize) Allocator.Error!DirIter {
+        _ = lseek(fd, 0, linux.SEEK.SET);
+        return .{ .fd = fd, .buf = try gpa.alignedAlloc(u8, .@"8", @max(size, 4096)), .owned = true };
+    }
+
+    /// Iterate `fd` using a caller-owned reusable `getdents64` buffer, avoiding
+    /// per-directory `mmap`/`munmap` allocations across deep tree walks.
+    pub fn initBorrowed(fd: fd_t, buf: []align(8) u8) DirIter {
+        _ = lseek(fd, 0, linux.SEEK.SET);
+        return .{ .fd = fd, .buf = buf, .owned = false };
+    }
+
+    /// Free the buffer if `init` / `initWithBufSize` allocated it. No-op for
+    /// `initBorrowed`. The descriptor stays open; the caller closes it.
     pub fn deinit(it: *DirIter, gpa: Allocator) void {
-        gpa.free(it.buf);
+        if (it.owned) gpa.free(it.buf);
     }
 
     /// The next entry, or null after the last one.
@@ -2192,7 +2283,7 @@ pub const DirIter = struct {
             const rec = try direntAt(it.buf, it.pos, it.end);
             it.pos = rec.next;
             if (std.mem.eql(u8, rec.name, ".") or std.mem.eql(u8, rec.name, "..")) continue;
-            return .{ .name = rec.name, .type = rec.type };
+            return .{ .name = rec.name, .type = rec.type, .ino = rec.ino };
         }
     }
 };
@@ -4274,4 +4365,40 @@ test "SyscallTrap injects real kernel ENOSYS on openat2 and proves openBeneath f
     const term = try test_support.SyscallTrap.run(.openat2, Child{ .dir = scratch.fd }, &handler);
     try std.testing.expectEqual(@as(u32, 0), term.code());
     try std.testing.expect(handler.hits >= 2);
+}
+
+test "DirIter.initBorrowed exposes d_ino and openReadOnlyNoAtime reads regular files" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-borrowed-noatime");
+    defer scratch.deinit();
+
+    try putBytes(scratch.fd, "alpha.txt", "hello");
+    try putBytes(scratch.fd, "beta.txt", "world");
+
+    const st_alpha = try statAtFlags(scratch.fd, "alpha.txt", linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC, meta_statx_mask);
+    try std.testing.expect(st_alpha.isReg());
+    try std.testing.expect(st_alpha.ino != 0);
+
+    var buf: [8192]u8 align(8) = undefined;
+    var it = DirIter.initBorrowed(scratch.fd, &buf);
+    defer it.deinit(gpa);
+    var seen_alpha = false;
+    var count: usize = 0;
+    while (try it.next()) |e| {
+        count += 1;
+        try std.testing.expect(e.ino != 0);
+        if (std.mem.eql(u8, e.name, "alpha.txt")) {
+            try std.testing.expectEqual(st_alpha.ino, e.ino);
+            seen_alpha = true;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), count);
+    try std.testing.expect(seen_alpha);
+
+    const rfd = try openReadOnlyNoAtime(scratch.fd, "alpha.txt", false);
+    defer sys.close(rfd);
+    const bytes = try readAll(gpa, rfd, 64);
+    defer gpa.free(bytes);
+    try std.testing.expectEqualStrings("hello", bytes);
+    adviseDontNeed(rfd);
 }

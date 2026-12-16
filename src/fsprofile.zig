@@ -399,6 +399,22 @@ pub fn fromStatFs(sf: fsx.StatFs, mount: ?mountinfo.Entry) Profile {
     return p;
 }
 
+fn applyLustreStripeFd(fd: fsx.fd_t, prof: *Profile) void {
+    if (!prof.has_lustre_lov_xattr) return;
+    if (readLustreStripeFd(fd)) |stripe| {
+        if (stripe.stripe_size >= 64 * 1024 and stripe.stripe_size <= 4 * 1024 * 1024) {
+            prof.io_chunk_size = stripe.stripe_size;
+        }
+    }
+}
+
+fn applyLustreStripePath(path: []const u8, prof: *Profile) void {
+    if (!prof.has_lustre_lov_xattr) return;
+    const rfd = sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NONBLOCK = true }, 0) catch return;
+    defer sys.close(rfd);
+    applyLustreStripeFd(rfd, prof);
+}
+
 /// Probe the filesystem holding `fd`, using a caller-supplied parsed
 /// `/proc/self/mountinfo` table (zero `/proc` I/O).
 pub fn probeFdWithMountInfo(fd: fsx.fd_t, list: []const mountinfo.Entry) fsx.Error!Profile {
@@ -418,13 +434,7 @@ pub fn probeFdWithMountInfo(fd: fsx.fd_t, list: []const mountinfo.Entry) fsx.Err
         }
     }
     var prof = fromStatFs(sf, entry);
-    if (prof.has_lustre_lov_xattr) {
-        if (readLustreStripeFd(fd)) |stripe| {
-            if (stripe.stripe_size >= 64 * 1024 and stripe.stripe_size <= 4 * 1024 * 1024) {
-                prof.io_chunk_size = stripe.stripe_size;
-            }
-        }
-    }
+    applyLustreStripeFd(fd, &prof);
     return prof;
 }
 
@@ -438,13 +448,7 @@ pub fn probeFd(a: Allocator, fd: fsx.fd_t) fsx.Error!Profile {
     const kind = classifyMagic(magic);
     if (kind != .fuse_other and kind != .unknown) {
         var prof = fromStatFs(sf, null);
-        if (prof.has_lustre_lov_xattr) {
-            if (readLustreStripeFd(fd)) |stripe| {
-                if (stripe.stripe_size >= 64 * 1024 and stripe.stripe_size <= 4 * 1024 * 1024) {
-                    prof.io_chunk_size = stripe.stripe_size;
-                }
-            }
-        }
+        applyLustreStripeFd(fd, &prof);
         return prof;
     }
     var arena = std.heap.ArenaAllocator.init(a);
@@ -464,7 +468,11 @@ pub fn probePath(a: Allocator, path: []const u8) fsx.Error!Profile {
     const sf = fsx.fstatfs(fd) catch try fsx.statfs(path);
     const magic: u64 = @bitCast(sf.fs_type);
     const kind = classifyMagic(magic);
-    if (kind != .fuse_other and kind != .unknown) return fromStatFs(sf, null);
+    if (kind != .fuse_other and kind != .unknown) {
+        var prof = fromStatFs(sf, null);
+        applyLustreStripePath(path, &prof);
+        return prof;
+    }
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -478,7 +486,9 @@ pub fn probePath(a: Allocator, path: []const u8) fsx.Error!Profile {
         const target = fsx.realpathFd(fd, &rbuf) catch path;
         entry = mountinfo.holdingMount(list, target);
     }
-    return fromStatFs(sf, entry);
+    var prof = fromStatFs(sf, entry);
+    applyLustreStripePath(path, &prof);
+    return prof;
 }
 
 fn readSelfMountInfo(a: Allocator) []const mountinfo.Entry {

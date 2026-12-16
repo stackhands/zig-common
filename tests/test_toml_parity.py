@@ -60,7 +60,7 @@ schema_version = 1
 kind = "site"
 
 [site]
-name = "snellius"
+name = "example-cluster"
 
 [scheduler]
 kind = "slurm"

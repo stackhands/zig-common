@@ -372,7 +372,9 @@ pub fn finishTree(a: Allocator, root: []const u8, why: *[]const u8) Error!void {
         for (found.items) |p| a.free(p);
         found.deinit(a);
     }
-    try collect(a, fd, root, &found, why);
+    const dir_buf = a.alignedAlloc(u8, .@"8", 64 * 1024) catch return error.OutOfMemory;
+    defer a.free(dir_buf);
+    try collect(a, fd, dir_buf, root, &found, why);
     std.mem.sort([]const u8, found.items, {}, deeper);
     for (found.items) |p| try finishPath(a, p, why);
     try finishPath(a, root, why);
@@ -398,50 +400,52 @@ fn deeper(_: void, left: []const u8, right: []const u8) bool {
     return std.mem.order(u8, left, right) == .lt;
 }
 
-fn collect(a: Allocator, fd: sys.fd_t, dir_path: []const u8, found: *std.ArrayList([]const u8), why: *[]const u8) Error!void {
-    var it = fsx.DirIter.init(a, fd) catch return error.OutOfMemory;
-    defer it.deinit(a);
+fn collect(a: Allocator, fd: sys.fd_t, dir_buf: []align(8) u8, dir_path: []const u8, found: *std.ArrayList([]const u8), why: *[]const u8) Error!void {
     var subs: std.ArrayList([]const u8) = .empty;
     defer {
         for (subs.items) |p| a.free(p);
         subs.deinit(a);
     }
-    while (true) {
-        const entry = it.next() catch |err| return osFail(a, err, dir_path, why);
-        const item = entry orelse break;
-        if (item.name.len == 0 or std.mem.eql(u8, item.name, ".") or std.mem.eql(u8, item.name, "..")) continue;
-        if (sealedBase(item.name)) |base| {
-            if (escapes(base)) {
-                why.* = "a seal name escapes its directory";
-                return error.Refused;
+    {
+        var it = fsx.DirIter.initBorrowed(fd, dir_buf);
+        while (true) {
+            const entry = it.next() catch |err| return osFail(a, err, dir_path, why);
+            const item = entry orelse break;
+            if (item.name.len == 0 or std.mem.eql(u8, item.name, ".") or std.mem.eql(u8, item.name, "..")) continue;
+            if (sealedBase(item.name)) |base| {
+                if (escapes(base)) {
+                    why.* = "a seal name escapes its directory";
+                    return error.Refused;
+                }
+                const child = std.fs.path.join(a, &.{ dir_path, base }) catch return error.OutOfMemory;
+                found.append(a, child) catch return error.OutOfMemory;
+                continue;
             }
-            const child = std.fs.path.join(a, &.{ dir_path, base }) catch return error.OutOfMemory;
-            found.append(a, child) catch return error.OutOfMemory;
-            continue;
+            // Skip non-directories immediately when getdents64 reports d_type,
+            // avoiding O(files) statx RPCs on GPFS/Lustre/NFS during finishTree.
+            const is_dir = switch (item.type) {
+                fsx.DT.DIR => true,
+                fsx.DT.REG, fsx.DT.LNK, fsx.DT.FIFO, fsx.DT.CHR, fsx.DT.BLK, fsx.DT.SOCK => false,
+                else => blk: {
+                    const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC;
+                    const st = fsx.statAtFlags(fd, item.name, flags, fsx.type_statx_mask) catch |err| {
+                        if (err == error.NotFound) continue;
+                        const child = std.fs.path.join(a, &.{ dir_path, item.name }) catch return error.OutOfMemory;
+                        defer a.free(child);
+                        return osFail(a, err, child, why);
+                    };
+                    break :blk st.isDir() and !st.isLink();
+                },
+            };
+            if (!is_dir) continue;
+            const child = std.fs.path.join(a, &.{ dir_path, item.name }) catch return error.OutOfMemory;
+            subs.append(a, child) catch return error.OutOfMemory;
         }
-        // Skip non-directories immediately when getdents64 reports d_type,
-        // avoiding O(files) statx RPCs on GPFS/Lustre/NFS during finishTree.
-        const is_dir = switch (item.type) {
-            fsx.DT.DIR => true,
-            fsx.DT.REG, fsx.DT.LNK, fsx.DT.FIFO, fsx.DT.CHR, fsx.DT.BLK, fsx.DT.SOCK => false,
-            else => blk: {
-                const st = fsx.statAtCached(fd, item.name, false) catch |err| {
-                    if (err == error.NotFound) continue;
-                    const child = std.fs.path.join(a, &.{ dir_path, item.name }) catch return error.OutOfMemory;
-                    defer a.free(child);
-                    return osFail(a, err, child, why);
-                };
-                break :blk st.isDir() and !st.isLink();
-            },
-        };
-        if (!is_dir) continue;
-        const child = std.fs.path.join(a, &.{ dir_path, item.name }) catch return error.OutOfMemory;
-        subs.append(a, child) catch return error.OutOfMemory;
     }
     for (subs.items) |child| {
         const sub = openAt(fd, child) catch |err| return osFail(a, err, child, why);
         defer sys.close(sub);
-        try collect(a, sub, child, found, why);
+        try collect(a, sub, dir_buf, child, found, why);
     }
 }
 
