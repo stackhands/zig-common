@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 0.22.2 (2026-12-17)
+
+### Documentation
+
+- Document `simd`, `toml`, `inventory`, `landlock`, `mount`, `userns`, `lmod`, `time`, `syslog`, `argparse`, `env_scrub`, `uring.BatchStat.unlinkAtAll`, and new `fsx` helpers in `README.md`, `docs/orgmode/index.org`, and `docs/orgmode/reference/api.org`, and remove a dead pull-request link from `CHANGELOG.md`.
+
+
 ## 0.22.1 (2026-12-17)
 
 ### Documentation
@@ -23,7 +30,7 @@
 
 ### Fixes
 
-- Apply `lustre.lov` stripe sizing in `fsprofile.probePath` consistently with `probeFd` and `probeFdWithMountInfo`, and remove a site-specific cluster name from `tests/test_toml_parity.py`. ([#probe-path-lustre-stripe](https://github.com/stackhands/zig-common/pull/probe-path-lustre-stripe))
+- Apply `lustre.lov` stripe sizing in `fsprofile.probePath` consistently with `probeFd` and `probeFdWithMountInfo`, and remove a site-specific cluster name from `tests/test_toml_parity.py`.
 
 
 ## 0.21.0 (2026-12-16)

@@ -15,16 +15,17 @@
          <p class="sh-hero-sub">Shared zero-libc Linux primitives underneath the stackhands Zig tools</p>
        </div>
      </div>
-     <p class="sh-hero-tagline">Descriptor-checked file operations, POSIX/NFSv4/GPFS ACL-preserving atomic writes, single-user and group locks, ELF inspection, prefix relocation, atomic directory swaps, process-group deadlines, in-place gzip for <code>.licensed-logs</code>, and Python-identical JSON/text handling shared by <code>eb-local</code>, <code>eb-keep-logs</code>, <code>eb-staged-rebuild</code>, and <code>eessi-arch-guard</code>.</p>
+     <p class="sh-hero-tagline">Descriptor-checked file operations, filesystem profiling, Linux 6.1+ <code>io_uring</code> batching, portable SIMD search, Landlock sandboxing, POSIX/NFSv4/GPFS ACL-preserving atomic writes, single-user and group locks, ELF inspection, prefix relocation, atomic directory swaps, TOML/JSON/argparse parity, signed inventories, and process-group deadlines shared by <code>eb-local</code>, <code>eb-keep-logs</code>, <code>eb-staged-rebuild</code>, and <code>eessi-arch-guard</code>.</p>
      <div class="sh-hero-pills">
        <span>Zig 0.17.1</span>
        <span>Zero libc</span>
        <span>O_NOFOLLOW + fstat</span>
+       <span>io_uring · SIMD · Landlock</span>
        <span>ACL-safe atomic write</span>
        <span>ELF · relocate · swap</span>
        <span>Process-group deadlines</span>
      </div>
-     <p class="sh-hero-flow">sys · fsx · anchor · atomic · state · elf · dirseal · relocate · swap · proc · logs · env · json · pytext  ->  static stackhands binaries</p>
+     <p class="sh-hero-flow">sys · fsx · fsprofile · uring · simd · landlock · mount · anchor · atomic · state · elf · elfinfo · dirseal · relocate · swap · proc · lmod · toml · inventory · json · pytext  ->  static stackhands binaries</p>
    </div>
 #+end_export
 
