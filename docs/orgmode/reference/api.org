@@ -50,14 +50,39 @@ Error set: [[zig:zig_common.fsx.Error]] (alias of [[zig:zig_common.sys.Error]]).
 | [[zig:zig_common.fsx.Stat.isDir]]           | none                                                              |
 | [[zig:zig_common.fsx.Stat.isLink]]          | none                                                              |
 | [[zig:zig_common.fsx.Stat.perm]]            | none                                                              |
+| [[zig:zig_common.fsx.Stat.sameMount]]       | none                                                              |
 | [[zig:zig_common.fsx.DirIter.init]]         | =Allocator.Error=                                                 |
+| [[zig:zig_common.fsx.DirIter.initWithBufSize]] | =Allocator.Error=                                              |
+| [[zig:zig_common.fsx.DirIter.initBorrowed]] | none                                                              |
 | [[zig:zig_common.fsx.DirIter.deinit]]       | none                                                              |
 | [[zig:zig_common.fsx.DirIter.next]]         | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.statFromStatx]]        | none                                                              |
 | [[zig:zig_common.fsx.fstat]]                | [[zig:zig_common.fsx.Error]]                                      |
 | [[zig:zig_common.fsx.statAt]]               | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.statAtCached]]         | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.statAtFlags]]          | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.fgetxattr]]            | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.tryReflink]]           | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.utimensAt]]            | [[zig:zig_common.fsx.Error]]                                      |
 | [[zig:zig_common.fsx.realpathFd]]           | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.selfExe]]              | none                                                              |
+| [[zig:zig_common.fsx.isDir]]                | none                                                              |
+| [[zig:zig_common.fsx.isFile]]               | none                                                              |
+| [[zig:zig_common.fsx.statfs]]               | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.fstatfs]]              | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.sha256Hex]]            | none                                                              |
+| [[zig:zig_common.fsx.sha256Fd]]             | [[zig:zig_common.fsx.Error]]                                      |
 | [[zig:zig_common.fsx.realpath]]             | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.normPath]]             | =Allocator.Error=                                                 |
+| [[zig:zig_common.fsx.absPath]]              | [[zig:zig_common.fsx.Error]], =Allocator.Error=                   |
 | [[zig:zig_common.fsx.openRegular]]          | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.openReadOnlyNoAtime]]  | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.openRegularNoAtime]]   | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.adviseDontNeed]]       | none                                                              |
+| [[zig:zig_common.fsx.openBeneath]]          | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.createAnonymous]]      | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.linkAnonymous]]        | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.writeNewAtomic]]       | [[zig:zig_common.fsx.Error]]                                      |
 | [[zig:zig_common.fsx.openDir]]              | [[zig:zig_common.fsx.Error]]                                      |
 | [[zig:zig_common.fsx.copyTo]]               | [[zig:zig_common.fsx.Error]]                                      |
 | [[zig:zig_common.fsx.appendLine]]           | [[zig:zig_common.fsx.Error]], =Allocator.Error=                   |
@@ -69,6 +94,19 @@ Error set: [[zig:zig_common.fsx.Error]] (alias of [[zig:zig_common.sys.Error]]).
 | [[zig:zig_common.fsx.entryType]]            | [[zig:zig_common.fsx.Error]]                                      |
 | [[zig:zig_common.fsx.deleteTree]]           | [[zig:zig_common.fsx.Error]], =Allocator.Error=                   |
 | [[zig:zig_common.fsx.tempTag]]              | [[zig:zig_common.fsx.Error]], =Allocator.Error=                   |
+| [[zig:zig_common.fsx.tempBeside]]           | =Allocator.Error=                                                 |
+| [[zig:zig_common.fsx.tmpName]]              | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.fsyncNameParent]]      | [[zig:zig_common.fsx.Error]]                                      |
+| [[zig:zig_common.fsx.mkdtemp]]              | [[zig:zig_common.fsx.Error]], =Allocator.Error=                   |
+| [[zig:zig_common.fsx.mkdtempReport]]        | [[zig:zig_common.fsx.Error]], =Allocator.Error=                   |
+| [[zig:zig_common.fsx.mkstemp]]              | [[zig:zig_common.fsx.Error]], =Allocator.Error=                   |
+| [[zig:zig_common.fsx.tempDirCandidates]]    | =Allocator.Error=                                                 |
+| [[zig:zig_common.fsx.freeTempDirCandidates]]| none                                                              |
+| [[zig:zig_common.fsx.TempDir.deinit]]       | none                                                              |
+| [[zig:zig_common.fsx.TempDir.get]]          | =error{NoTempDir, OutOfMemory}=                                   |
+| [[zig:zig_common.fsx.lseek]]                | none                                                              |
+| [[zig:zig_common.fsx.seek]]                 | [[zig:zig_common.sys.Error]]                                      |
+| [[zig:zig_common.fsx.direntAt]]             | [[zig:zig_common.fsx.Error]]                                      |
 
 *** =zig_common.proc=
 
@@ -415,6 +453,56 @@ Error set: [[zig:zig_common.swap.Error]].
 | [[zig:zig_common.uring.BatchStat.statxAll]] | =Allocator.Error= |
 | [[zig:zig_common.uring.BatchStat.statxAllForProfile]] | =Allocator.Error= |
 | [[zig:zig_common.uring.BatchStat.statxAllWithFlags]] | =Allocator.Error= |
+| [[zig:zig_common.uring.BatchStat.unlinkAtAll]] | =Allocator.Error= |
+
+*** =zig_common.simd=
+
+| Function | Error set |
+|---|---|
+| [[zig:zig_common.simd.Finder.init]] | none |
+| [[zig:zig_common.simd.Finder.find]] | none |
+| [[zig:zig_common.simd.Finder.findPos]] | none |
+| [[zig:zig_common.simd.Finder.contains]] | none |
+| [[zig:zig_common.simd.findByte]] | none |
+| [[zig:zig_common.simd.findBytePos]] | none |
+| [[zig:zig_common.simd.countByte]] | none |
+
+*** =zig_common.landlock=
+
+Error set: [[zig:zig_common.landlock.Error]].
+
+| Function | Error set |
+|---|---|
+| [[zig:zig_common.landlock.AccessFs.writeRights]] | none |
+| [[zig:zig_common.landlock.AccessFs.allFs]] | none |
+| [[zig:zig_common.landlock.AccessFs.forTarget]] | none |
+| [[zig:zig_common.landlock.abiVersion]] | none |
+| [[zig:zig_common.landlock.Ruleset.init]] | [[zig:zig_common.landlock.Error]] |
+| [[zig:zig_common.landlock.Ruleset.deinit]] | none |
+| [[zig:zig_common.landlock.Ruleset.addPathFd]] | [[zig:zig_common.landlock.Error]] |
+| [[zig:zig_common.landlock.Ruleset.addPath]] | [[zig:zig_common.landlock.Error]] |
+| [[zig:zig_common.landlock.Ruleset.allowReadOnly]] | [[zig:zig_common.landlock.Error]] |
+| [[zig:zig_common.landlock.Ruleset.allowReadWrite]] | [[zig:zig_common.landlock.Error]] |
+| [[zig:zig_common.landlock.Ruleset.restrictSelf]] | [[zig:zig_common.landlock.Error]] |
+| [[zig:zig_common.landlock.enforceReadOnlyRootExcept]] | [[zig:zig_common.landlock.Error]] |
+
+*** =zig_common.mount=
+
+| Function | Error set |
+|---|---|
+| [[zig:zig_common.mount.openTreeClone]] | [[zig:zig_common.sys.Error]] |
+| [[zig:zig_common.mount.mountSetattr]] | [[zig:zig_common.sys.Error]] |
+| [[zig:zig_common.mount.moveMountFromFd]] | [[zig:zig_common.sys.Error]] |
+| [[zig:zig_common.mount.bindReadonlyDetached]] | [[zig:zig_common.sys.Error]] |
+
+*** =zig_common.userns=
+
+| Function | Error set |
+|---|---|
+| [[zig:zig_common.userns.Failure.namespaceRefused]] | none |
+| [[zig:zig_common.userns.enter]] | none |
+| [[zig:zig_common.userns.bindMount]] | none |
+| [[zig:zig_common.userns.mountFs]] | none |
 
 *** =zig_common.mountinfo=
 
@@ -424,6 +512,106 @@ Error set: [[zig:zig_common.swap.Error]].
 | [[zig:zig_common.mountinfo.entries]] | =Allocator.Error= |
 | [[zig:zig_common.mountinfo.findById]] | none |
 | [[zig:zig_common.mountinfo.holdingMount]] | none |
+
+*** =zig_common.toml=
+
+Error set: [[zig:zig_common.toml.Error]].
+
+| Function | Error set |
+|---|---|
+| [[zig:zig_common.toml.Table.get]] | none |
+| [[zig:zig_common.toml.Table.getTable]] | none |
+| [[zig:zig_common.toml.Table.getString]] | none |
+| [[zig:zig_common.toml.Table.getInt]] | none |
+| [[zig:zig_common.toml.Table.getFloat]] | none |
+| [[zig:zig_common.toml.Table.getBool]] | none |
+| [[zig:zig_common.toml.Table.getArray]] | none |
+| [[zig:zig_common.toml.parse]] | [[zig:zig_common.toml.Error]] |
+
+*** =zig_common.inventory=
+
+Error set: [[zig:zig_common.inventory.Error]].
+
+| Function | Error set |
+|---|---|
+| [[zig:zig_common.inventory.ShardInventory.deinit]] | none |
+| [[zig:zig_common.inventory.ShardInventory.canonicalize]] | none |
+| [[zig:zig_common.inventory.parseSigningKey]] | [[zig:zig_common.inventory.Error]] |
+| [[zig:zig_common.inventory.parsePublicKey]] | [[zig:zig_common.inventory.Error]] |
+| [[zig:zig_common.inventory.readSigningKeyFile]] | [[zig:zig_common.inventory.Error]] |
+| [[zig:zig_common.inventory.readPublicKeyFile]] | [[zig:zig_common.inventory.Error]] |
+| [[zig:zig_common.inventory.canonicalPayloadJson]] | =Allocator.Error= |
+| [[zig:zig_common.inventory.signInventory]] | [[zig:zig_common.inventory.Error]] |
+| [[zig:zig_common.inventory.verifyInventory]] | [[zig:zig_common.inventory.Error]] |
+| [[zig:zig_common.inventory.serializeInventoryJson]] | =Allocator.Error= |
+| [[zig:zig_common.inventory.parseInventoryJson]] | [[zig:zig_common.inventory.Error]] |
+| [[zig:zig_common.inventory.parseModulercLua]] | =Allocator.Error= |
+| [[zig:zig_common.inventory.scanModulesDirs]] | [[zig:zig_common.inventory.Error]] |
+| [[zig:zig_common.inventory.writeShardInventory]] | [[zig:zig_common.inventory.Error]] |
+| [[zig:zig_common.inventory.parseTargetsToml]] | =Allocator.Error= |
+| [[zig:zig_common.inventory.loadInventoryDir]] | [[zig:zig_common.inventory.Error]] |
+| [[zig:zig_common.inventory.globMatch]] | none |
+| [[zig:zig_common.inventory.queryWhere]] | [[zig:zig_common.inventory.Error]] |
+
+*** =zig_common.lmod=
+
+| Function | Error set |
+|---|---|
+| [[zig:zig_common.lmod.OpResult.deinit]] | none |
+| [[zig:zig_common.lmod.parsePython]] | =Allocator.Error= |
+| [[zig:zig_common.lmod.applyChanges]] | =Allocator.Error= |
+| [[zig:zig_common.lmod.findCmd]] | =Allocator.Error= |
+| [[zig:zig_common.lmod.runOp]] | =Allocator.Error= |
+| [[zig:zig_common.lmod.applyOp]] | =Allocator.Error= |
+| [[zig:zig_common.lmod.terseAvail]] | =Allocator.Error= |
+
+*** =zig_common.time=
+
+| Function | Error set |
+|---|---|
+| [[zig:zig_common.time.monotonicMs]] | none |
+| [[zig:zig_common.time.realtimeSec]] | none |
+| [[zig:zig_common.time.civilFromDays]] | none |
+| [[zig:zig_common.time.daysFromCivil]] | none |
+| [[zig:zig_common.time.isLeapYear]] | none |
+| [[zig:zig_common.time.daysInMonth]] | none |
+| [[zig:zig_common.time.formatRfc3339Utc]] | none |
+
+*** =zig_common.syslog=
+
+| Function | Error set |
+|---|---|
+| [[zig:zig_common.syslog.parsePen]] | none |
+| [[zig:zig_common.syslog.formatTarget]] | =Allocator.Error= |
+| [[zig:zig_common.syslog.parseTarget]] | none |
+| [[zig:zig_common.syslog.formatRfc5424For]] | =Allocator.Error= |
+| [[zig:zig_common.syslog.formatJournaldFor]] | =Allocator.Error= |
+| [[zig:zig_common.syslog.send]] | none |
+| [[zig:zig_common.syslog.emitFor]] | none |
+
+*** =zig_common.argparse=
+
+| Function | Error set |
+|---|---|
+| [[zig:zig_common.argparse.Parsed.deinit]] | none |
+| [[zig:zig_common.argparse.Parsed.optionIndex]] | none |
+| [[zig:zig_common.argparse.Parsed.seen]] | none |
+| [[zig:zig_common.argparse.Parsed.value]] | none |
+| [[zig:zig_common.argparse.Parsed.values]] | none |
+| [[zig:zig_common.argparse.Parsed.positional]] | none |
+| [[zig:zig_common.argparse.Parsed.subcommand]] | none |
+| [[zig:zig_common.argparse.UsageError.deinit]] | none |
+| [[zig:zig_common.argparse.UsageError.formatStderr]] | =Allocator.Error= |
+| [[zig:zig_common.argparse.optionLike]] | none |
+| [[zig:zig_common.argparse.reprToken]] | =Allocator.Error= |
+| [[zig:zig_common.argparse.parse]] | =Allocator.Error= |
+| [[zig:zig_common.argparse.parseOrExit]] | none |
+
+*** =zig_common.env_scrub=
+
+| Function | Error set |
+|---|---|
+| [[zig:zig_common.env_scrub.childClearNames]] | none |
 
 #+begin_export rst
 .. toctree::
