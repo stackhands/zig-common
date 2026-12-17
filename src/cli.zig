@@ -137,28 +137,32 @@ test "put and print ignore write errors and versionLine formats tool and version
 test "Stdout and writeOut deliver output and report first write failure once" {
     const linux = std.os.linux;
     const fsx = @import("fsx.zig");
+    const test_support = @import("test_support.zig");
     const a = std.testing.allocator;
 
     {
-        var out_fds: [2]i32 = undefined;
-        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&out_fds, .{ .CLOEXEC = true })));
-        defer sys.close(out_fds[0]);
-        var err_fds: [2]i32 = undefined;
-        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&err_fds, .{ .CLOEXEC = true })));
-        defer sys.close(err_fds[0]);
+        // Use regular files rather than an unread self-pipe: when a UID is over
+        // Linux's fs.pipe-user-pages-soft limit, new pipes shrink to one 4 KiB
+        // page and a single-threaded 9 KiB write deadlocks in anon_pipe_write.
+        const scratch = try test_support.ScratchDir.init(a, "cli-stdout");
+        defer scratch.deinit();
+        const out_fd = try sys.openat(scratch.fd, "out.txt", .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o600);
+        defer sys.close(out_fd);
+        const err_fd = try sys.openat(scratch.fd, "err.txt", .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, 0o600);
+        defer sys.close(err_fd);
 
-        var s: Stdout = .{ .tool = "demo", .fd = out_fds[1], .err_fd = err_fds[1] };
+        var s: Stdout = .{ .tool = "demo", .fd = out_fd, .err_fd = err_fd };
         try std.testing.expect(s.write("hello "));
         try std.testing.expect(s.print("world {d}\n", .{7}));
         var big: [9000]u8 = undefined;
         @memset(&big, 'a');
         try std.testing.expect(s.print("{s}\n", .{big[0..]}));
-        sys.close(out_fds[1]);
-        sys.close(err_fds[1]);
 
-        const got_out = try fsx.readAll(a, out_fds[0], 32 * 1024);
+        _ = try fsx.seek(out_fd, 0, linux.SEEK.SET);
+        _ = try fsx.seek(err_fd, 0, linux.SEEK.SET);
+        const got_out = try fsx.readAll(a, out_fd, 32 * 1024);
         defer a.free(got_out);
-        const got_err = try fsx.readAll(a, err_fds[0], 4096);
+        const got_err = try fsx.readAll(a, err_fd, 4096);
         defer a.free(got_err);
         try std.testing.expectEqual(@as(usize, 14 + 9001), got_out.len);
         try std.testing.expect(std.mem.startsWith(u8, got_out, "hello world 7\naaa"));
