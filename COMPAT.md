@@ -2,6 +2,7 @@
 
 | zig-common | Zig | tools built on it |
 |---|---|---|
+| 0.22.1 | 0.17.1 | eb-local, eb-staged-rebuild, eb-keep-logs, eessi-arch-guard, and eb-pipeline (`elf.parseFd`/`elf.parseBytes` allocator ownership documented; neutral site name in TOML parity fixture) |
 | 0.22.0 | 0.17.1 | eb-local, eb-staged-rebuild, eb-keep-logs, and eessi-arch-guard on their next releases (new `simd` rare-byte two-lane prefilter module; `uring.BatchStat` uses `IORING_SETUP_SINGLE_ISSUER` / `DEFER_TASKRUN`, reusable `ScratchSlab`, and `unlinkAtAll`; `fsx` adds `DirIter.initBorrowed`, `Entry.ino`, `openReadOnlyNoAtime`, `adviseDontNeed`, and minimal `STATX` masks; `fsprofile.probePath` matches `probeFd` Lustre stripe sizing; `test_support.scratchRoot` honors `ZIG_TEST_TMPDIR`/`TMPDIR`) |
 | 0.21.0 | 0.17.1 | eb-local and eb-staged-rebuild on their next releases (`lmod.findCmd` uses `Stat.isReg`; a group lock must be mode 0660; `relocate` frees the ELF arena and the prefix temporaries); new `toml` and `inventory` modules and the `eb-where` program; eb-keep-logs and eessi-arch-guard build against it unchanged |
 | 0.20.0 | 0.17.1 | eb-local and eb-staged-rebuild on their next releases (a rewrite under a directory with a default POSIX ACL on GPFS drops the inherited ACL before restoring the mode-derived one; `elfinfo` diffs report versioned-symbol and symbol-kind regressions); new `fsprofile`, `uring`, `mount` and `userns` modules; eb-keep-logs and eessi-arch-guard build against it unchanged |
