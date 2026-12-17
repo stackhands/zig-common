@@ -2,6 +2,17 @@
 
 <!-- towncrier release notes start -->
 
+## 0.22.0 (2026-12-16)
+
+### Features
+
+- Add portable two-byte rare-byte SIMD substring search (`simd`), upgrade `uring.BatchStat` to Linux 6.1+ `IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN` with a reusable zero-alloc `ScratchSlab` and batched `unlinkAtAll`, add zero-allocation borrowed `fsx.DirIter.initBorrowed` with `d_ino`, minimal `STATX` masks, `openReadOnlyNoAtime`, and `adviseDontNeed`, apply those primitives in `relocate`, `dirseal`, and `inventory`, honor `ZIG_TEST_TMPDIR`/`TMPDIR` in `test_support`, and parallelize `elfinfo_test` corruption fixtures.
+
+### Fixes
+
+- Apply `lustre.lov` stripe sizing in `fsprofile.probePath` consistently with `probeFd` and `probeFdWithMountInfo`, and remove a site-specific cluster name from `tests/test_toml_parity.py`. ([#probe-path-lustre-stripe](https://github.com/stackhands/zig-common/pull/probe-path-lustre-stripe))
+
+
 ## 0.21.0 (2026-12-16)
 
 ### Features
