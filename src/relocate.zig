@@ -26,6 +26,7 @@ const dirseal = @import("dirseal.zig");
 const elf_mod = @import("elf.zig");
 const fsprofile = @import("fsprofile.zig");
 const uring = @import("uring.zig");
+const simd = @import("simd.zig");
 const Allocator = std.mem.Allocator;
 
 /// Refused, with the reason in the caller's `why`, or out of memory.
@@ -157,10 +158,16 @@ fn afterOption(data: []const u8, index: usize) bool {
     return i == 0 or (!pathChar(data[i - 1]) and data[i - 1] != '/');
 }
 
-/// Replace whole path-boundary occurrences of `old` with `new`. Inserted text
-/// is never scanned again. An absolute `old` directly after an option, as in
-/// `-L/old/lib`, is an occurrence too.
-pub fn replacePrefix(a: Allocator, data: []const u8, old: []const u8, new: []const u8, why: *[]const u8) Error!struct { bytes: []u8, count: usize } {
+pub const ReplaceResult = struct { bytes: []u8, count: usize };
+
+fn replacePrefixWithFinder(
+    a: Allocator,
+    data: []const u8,
+    old: []const u8,
+    new: []const u8,
+    finder: simd.Finder,
+    why: *[]const u8,
+) Error!ReplaceResult {
     if (std.mem.eql(u8, old, new)) return .{ .bytes = try a.dupe(u8, data), .count = 0 };
     if (old.len == 0) {
         why.* = "refusing to rewrite an empty install prefix";
@@ -175,7 +182,7 @@ pub fn replacePrefix(a: Allocator, data: []const u8, old: []const u8, new: []con
     var count: usize = 0;
     var cursor: usize = 0;
     var search: usize = 0;
-    while (std.mem.indexOfPos(u8, data, search, old)) |hit| {
+    while (finder.findPos(data, search)) |hit| {
         const after = hit + old.len;
         const left_ok = hit == 0 or !pathChar(data[hit - 1]) or (old[0] == '/' and afterOption(data, hit));
         const right_ok = after >= data.len or !pathChar(data[after]);
@@ -193,6 +200,13 @@ pub fn replacePrefix(a: Allocator, data: []const u8, old: []const u8, new: []con
     if (count == 0) return .{ .bytes = try a.dupe(u8, data), .count = 0 };
     try out.appendSlice(a, data[cursor..]);
     return .{ .bytes = try out.toOwnedSlice(a), .count = count };
+}
+
+/// Replace whole path-boundary occurrences of `old` with `new`. Inserted text
+/// is never scanned again. An absolute `old` directly after an option, as in
+/// `-L/old/lib`, is an occurrence too.
+pub fn replacePrefix(a: Allocator, data: []const u8, old: []const u8, new: []const u8, why: *[]const u8) Error!ReplaceResult {
+    return replacePrefixWithFinder(a, data, old, new, simd.Finder.init(old), why);
 }
 
 /// Pad a shorter POSIX path string to `target_len` by inserting redundant `/`
@@ -252,6 +266,25 @@ pub fn rewriteBinaryWithOptions(
     if (opts.mode == .elf_safe and opts.skip_pycache and isPycachePath(path)) {
         return try a.dupe(u8, data);
     }
+    if (data.len == 0 or std.mem.eql(u8, old, new)) {
+        return try a.dupe(u8, data);
+    }
+    if (old.len == 0) {
+        why.* = "refusing to rewrite an empty install prefix";
+        return error.Refused;
+    }
+    if (std.mem.findAny(u8, new, "\n\"\x00") != null) {
+        why.* = "refusing to write a prefix that contains a quote, newline, or NUL";
+        return error.Refused;
+    }
+    if (simd.findByte(old, 0) != null) {
+        return try a.dupe(u8, data);
+    }
+
+    // Fast SIMD pre-scan: skip ELF parsing and per-C-string iteration entirely
+    // when `old` does not appear anywhere in the binary.
+    const finder = simd.Finder.init(old);
+    const first_hit = finder.find(data) orelse return try a.dupe(u8, data);
 
     var elf_arena = std.heap.ArenaAllocator.init(a);
     defer elf_arena.deinit();
@@ -262,10 +295,12 @@ pub fn rewriteBinaryWithOptions(
 
     const buf = try a.dupe(u8, data);
     errdefer a.free(buf);
-    var begin: usize = 0;
-    while (begin < buf.len) {
-        const end = std.mem.indexOfScalarPos(u8, buf, begin, 0) orelse buf.len;
-        const updated = try replacePrefix(a, buf[begin..end], old, new, why);
+    var hit_opt: ?usize = first_hit;
+    while (hit_opt) |hit| {
+        // Locate enclosing NUL-terminated C string `[begin, end)` around `hit`.
+        const begin = if (std.mem.lastIndexOfScalar(u8, buf[0..hit], 0)) |z| z + 1 else 0;
+        const end = simd.findBytePos(buf, hit + old.len, 0) orelse buf.len;
+        const updated = try replacePrefixWithFinder(a, buf[begin..end], old, new, finder, why);
         defer a.free(updated.bytes);
         const orig_len = end - begin;
         if (updated.count > 0 and updated.bytes.len > orig_len) {
@@ -294,7 +329,7 @@ pub fn rewriteBinaryWithOptions(
                         var tail_safe = true;
                         for (e.dynstr_refs) |ref_off| {
                             if (ref_off > rel_begin and ref_off < rel_begin + orig_len) {
-                                const orig_prefix_end = rel_begin + (std.mem.indexOf(u8, buf[begin..end], old) orelse 0) + old.len;
+                                const orig_prefix_end = rel_begin + (finder.find(buf[begin..end]) orelse 0) + old.len;
                                 if (ref_off < orig_prefix_end) {
                                     tail_safe = false;
                                     break;
@@ -305,8 +340,7 @@ pub fn rewriteBinaryWithOptions(
                             if (try equalLenSlashPad(a, updated.bytes, new_end, orig_len)) |padded| {
                                 defer a.free(padded);
                                 @memcpy(buf[begin..end], padded);
-                                if (end == buf.len) break;
-                                begin = end + 1;
+                                hit_opt = if (end < buf.len) finder.findPos(buf, end + 1) else null;
                                 continue;
                             }
                         }
@@ -319,8 +353,7 @@ pub fn rewriteBinaryWithOptions(
                 if (try slashPadAfterPrefix(a, updated.bytes, new, orig_len)) |padded| {
                     defer a.free(padded);
                     @memcpy(buf[begin..end], padded);
-                    if (end == buf.len) break;
-                    begin = end + 1;
+                    hit_opt = if (end < buf.len) finder.findPos(buf, end + 1) else null;
                     continue;
                 }
             }
@@ -328,8 +361,7 @@ pub fn rewriteBinaryWithOptions(
             buf[begin + updated.bytes.len] = 0;
             @memset(buf[begin + updated.bytes.len + 1 .. end], 0);
         }
-        if (end == buf.len) break;
-        begin = end + 1;
+        hit_opt = if (end < buf.len) finder.findPos(buf, end + 1) else null;
     }
     return buf;
 }
@@ -350,7 +382,7 @@ pub fn rewriteBytes(
     opts: Options,
     why: *[]const u8,
 ) Error![]u8 {
-    if (std.mem.indexOfScalar(u8, data, 0) != null) {
+    if (simd.findByte(data, 0) != null) {
         return rewriteBinaryWithOptions(a, data, old, new, path, opts, why);
     }
     const updated = try replacePrefix(a, data, old, new, why);
@@ -1046,16 +1078,32 @@ fn addRegular(a: Allocator, groups: *std.ArrayList(Group), inode_map: *InodeMap,
     try groups.append(a, .{ .dev = info.dev, .ino = info.ino, .nlink = info.nlink, .names = names });
 }
 
+const StatCandidate = struct {
+    name: []const u8,
+    ino: u64,
+};
+
+fn lessStatCandidate(_: void, a: StatCandidate, b: StatCandidate) bool {
+    return a.ino < b.ino;
+}
+
+fn lessGroupByInode(_: void, a: Group, b: Group) bool {
+    if (a.dev != b.dev) return a.dev < b.dev;
+    return a.ino < b.ino;
+}
+
 fn collect(a: Allocator, anchor: Anchor, root: []const u8, skip_names: []const []const u8, groups: *std.ArrayList(Group), links: *std.ArrayList([]const u8), why: *[]const u8) Error!void {
     const prof = fsprofile.probeFd(a, anchor.fd) catch fsprofile.Profile{};
     var batch = uring.BatchStat.initForProfile(prof);
     defer batch.deinit();
     var inode_map: InodeMap = .empty;
     defer inode_map.deinit(a);
+    const dir_buf = try a.alignedAlloc(u8, .@"8", 64 * 1024);
+    defer a.free(dir_buf);
     const statx_flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT |
         (if (prof.prefer_dont_sync_statx) linux.AT.STATX_DONT_SYNC else @as(u32, 0));
     const statx_mask: linux.STATX = .{ .TYPE = true, .MODE = true, .INO = true, .NLINK = true };
-    try collectDir(a, anchor, root, skip_names, &batch, statx_flags, statx_mask, &inode_map, groups, links, why);
+    try collectDir(a, anchor, root, skip_names, &batch, dir_buf, statx_flags, statx_mask, &inode_map, groups, links, why);
 }
 
 fn collectDir(
@@ -1064,6 +1112,7 @@ fn collectDir(
     root: []const u8,
     skip_names: []const []const u8,
     batch: *uring.BatchStat,
+    dir_buf: []align(8) u8,
     statx_flags: u32,
     statx_mask: linux.STATX,
     inode_map: *InodeMap,
@@ -1075,12 +1124,11 @@ fn collectDir(
     {
         const fd = openAnchored(anchor, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return failOs(a, why, err, root);
         defer sys.close(fd);
-        var it = fsx.DirIter.init(a, fd) catch |err| return failOs(a, why, err, root);
-        defer it.deinit(a);
-        // Gather entry names needing statx so we can issue one io_uring batch
-        // directly on `fd` (avoiding per-file path re-walks from `anchor`).
-        var need_stat_names: std.ArrayList([]const u8) = .empty;
-        defer need_stat_names.deinit(a);
+        var it = fsx.DirIter.initBorrowed(fd, dir_buf);
+        // Gather entry names needing statx so we can sort by d_ino and issue
+        // one io_uring batch directly on `fd` (avoiding per-file path re-walks).
+        var candidates: std.ArrayList(StatCandidate) = .empty;
+        defer candidates.deinit(a);
         while (true) {
             const entry = it.next() catch |err| return failOs(a, why, err, root);
             const item = entry orelse break;
@@ -1091,15 +1139,21 @@ fn collectDir(
                 fsx.DT.FIFO, fsx.DT.CHR, fsx.DT.BLK, fsx.DT.SOCK => {},
                 else => {
                     // Regular files (need dev/ino/nlink) and DT_UNKNOWN entries go through batched statx.
-                    try need_stat_names.append(a, try a.dupe(u8, item.name));
+                    try candidates.append(a, .{ .name = try a.dupe(u8, item.name), .ino = item.ino });
                 },
             }
         }
-        if (need_stat_names.items.len > 0) {
-            const outcomes = try a.alloc(uring.StatOutcome, need_stat_names.items.len);
+        if (candidates.items.len > 0) {
+            if (candidates.items.len > 1) {
+                std.mem.sort(StatCandidate, candidates.items, {}, lessStatCandidate);
+            }
+            const need_stat_names = try a.alloc([]const u8, candidates.items.len);
+            defer a.free(need_stat_names);
+            for (candidates.items, 0..) |c, i| need_stat_names[i] = c.name;
+            const outcomes = try a.alloc(uring.StatOutcome, need_stat_names.len);
             defer a.free(outcomes);
-            try batch.statxAllWithFlags(a, fd, need_stat_names.items, statx_flags, statx_mask, outcomes);
-            for (need_stat_names.items, outcomes) |name, outcome| {
+            try batch.statxAllWithFlags(a, fd, need_stat_names, statx_flags, statx_mask, outcomes);
+            for (need_stat_names, outcomes) |name, outcome| {
                 const child = try std.fs.path.join(a, &.{ root, name });
                 switch (outcome) {
                     .ok => |info| {
@@ -1119,7 +1173,7 @@ fn collectDir(
             }
         }
     }
-    for (subdirs.items) |dir| try collectDir(a, anchor, dir, skip_names, batch, statx_flags, statx_mask, inode_map, groups, links, why);
+    for (subdirs.items) |dir| try collectDir(a, anchor, dir, skip_names, batch, dir_buf, statx_flags, statx_mask, inode_map, groups, links, why);
 }
 
 const SEEK_DATA: usize = 3;
@@ -1127,12 +1181,18 @@ const SEEK_HOLE: usize = 4;
 
 fn containsChunked(fd: fsx.fd_t, old: []const u8) !bool {
     if (old.len == 0 or old.len > 4096) return error.Unexpected;
+    return containsChunkedWithFinder(fd, simd.Finder.init(old));
+}
+
+fn containsChunkedWithFinder(fd: fsx.fd_t, finder: simd.Finder) !bool {
+    const old = finder.needle;
+    if (old.len == 0 or old.len > 4096) return error.Unexpected;
     _ = linux.fadvise(fd, 0, 0, linux.POSIX_FADV.SEQUENTIAL);
     // When `old` contains no NUL bytes (every real filesystem prefix), skip
     // sparse zero holes in O(extents) using Linux `SEEK_DATA` / `SEEK_HOLE`.
-    const can_skip_holes = std.mem.indexOfScalar(u8, old, 0) == null;
+    const can_skip_holes = simd.findByte(old, 0) == null;
     if (can_skip_holes) {
-        if (containsChunkedSparse(fd, old)) |found| return found else |err| switch (err) {
+        if (containsChunkedSparse(fd, finder)) |found| return found else |err| switch (err) {
             error.Unsupported => {
                 // Filesystem lacks SEEK_DATA/SEEK_HOLE: rewind and scan linearly.
                 _ = try fsx.seek(fd, 0, linux.SEEK.SET);
@@ -1140,10 +1200,11 @@ fn containsChunked(fd: fsx.fd_t, old: []const u8) !bool {
             else => return err,
         }
     }
-    return containsChunkedLinear(fd, old);
+    return containsChunkedLinear(fd, finder);
 }
 
-fn containsChunkedSparse(fd: fsx.fd_t, old: []const u8) !bool {
+fn containsChunkedSparse(fd: fsx.fd_t, finder: simd.Finder) !bool {
+    const old = finder.needle;
     var carry: [4096]u8 = undefined;
     var buf: [256 * 1024]u8 = undefined;
     const max_carry = old.len - 1;
@@ -1174,13 +1235,13 @@ fn containsChunkedSparse(fd: fsx.fd_t, old: []const u8) !bool {
             const want: usize = @intCast(@min(@as(i64, buf.len), hole_off - cur));
             const n = try sys.call(linux.pread, .{ fd, &buf, want, cur });
             if (n == 0) return false;
-            if (std.mem.indexOf(u8, buf[0..n], old) != null) return true;
+            if (finder.contains(buf[0..n])) return true;
             if (carry_len > 0) {
                 var window: [4096 * 2]u8 = undefined;
                 const take = @min(old.len, n);
                 @memcpy(window[0..carry_len], carry[0..carry_len]);
                 @memcpy(window[carry_len .. carry_len + take], buf[0..take]);
-                if (std.mem.indexOf(u8, window[0 .. carry_len + take], old) != null) return true;
+                if (finder.contains(window[0 .. carry_len + take])) return true;
             }
             updateCarry(&carry, &carry_len, max_carry, buf[0..n]);
             cur += @intCast(n);
@@ -1210,7 +1271,8 @@ fn updateCarry(carry: *[4096]u8, carry_len: *usize, max_carry: usize, chunk: []c
     }
 }
 
-fn containsChunkedLinear(fd: fsx.fd_t, old: []const u8) !bool {
+fn containsChunkedLinear(fd: fsx.fd_t, finder: simd.Finder) !bool {
+    const old = finder.needle;
     var carry: [4096]u8 = undefined;
     var carry_len: usize = 0;
     var buf: [256 * 1024]u8 = undefined;
@@ -1218,13 +1280,13 @@ fn containsChunkedLinear(fd: fsx.fd_t, old: []const u8) !bool {
     while (true) {
         const n = try sys.read(fd, &buf);
         if (n == 0) return false;
-        if (std.mem.indexOf(u8, buf[0..n], old) != null) return true;
+        if (finder.contains(buf[0..n])) return true;
         if (carry_len > 0) {
             var window: [4096 * 2]u8 = undefined;
             const take = @min(old.len, n);
             @memcpy(window[0..carry_len], carry[0..carry_len]);
             @memcpy(window[carry_len .. carry_len + take], buf[0..take]);
-            if (std.mem.indexOf(u8, window[0 .. carry_len + take], old) != null) return true;
+            if (finder.contains(window[0 .. carry_len + take])) return true;
         }
         updateCarry(&carry, &carry_len, max_carry, buf[0..n]);
     }
@@ -1487,21 +1549,30 @@ fn relocateWalk(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, 
     var groups: std.ArrayList(Group) = .empty;
     var links: std.ArrayList([]const u8) = .empty;
     try collect(a, anchor, anchor.path, opts.skip_names, &groups, &links, why);
+    // Visit regular files in (dev, ino) order for ext4/XFS/Lustre inode-table locality.
+    if (groups.items.len > 1) {
+        std.mem.sort(Group, groups.items, {}, lessGroupByInode);
+    }
+    const finder = simd.Finder.init(old);
     for (groups.items) |group| {
         if (group.nlink != group.names.items.len) {
             why.* = try a.print("{s} has {d} hard links and this tree holds {d}; refusing to split them", .{ group.names.items[0], group.nlink, group.names.items.len });
             return error.Refused;
         }
-        const fd = openAnchored(anchor, group.names.items[0], .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| return failOs(a, why, err, group.names.items[0]);
+        const fd = openAnchored(anchor, group.names.items[0], .{ .ACCMODE = .RDONLY, .NOATIME = true, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| switch (err) {
+            error.AccessDenied => openAnchored(anchor, group.names.items[0], .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err2| return failOs(a, why, err2, group.names.items[0]),
+            else => return failOs(a, why, err, group.names.items[0]),
+        };
         const info = fsx.fstat(fd) catch |err| {
             sys.close(fd);
             return failOs(a, why, err, group.names.items[0]);
         };
         if (info.size > opts.max_bytes) {
-            const found = containsChunked(fd, old) catch |err| {
+            const found = containsChunkedWithFinder(fd, finder) catch |err| {
                 sys.close(fd);
                 return failOs(a, why, err, group.names.items[0]);
             };
+            fsx.adviseDontNeed(fd);
             sys.close(fd);
             if (!found) continue;
             why.* = try a.print("{s} is larger than 1 GiB and records the generation path", .{group.names.items[0]});
@@ -1510,11 +1581,12 @@ fn relocateWalk(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, 
         // Stream-scan large files before allocating up to 1 GiB in heap RAM;
         // almost all large shared libraries in EasyBuild trees are untouched.
         if (info.size > 16 * 1024 * 1024 and old.len > 0 and old.len <= 4096) {
-            const found = containsChunked(fd, old) catch |err| {
+            const found = containsChunkedWithFinder(fd, finder) catch |err| {
                 sys.close(fd);
                 return failOs(a, why, err, group.names.items[0]);
             };
             if (!found) {
+                fsx.adviseDontNeed(fd);
                 sys.close(fd);
                 continue;
             }
@@ -1528,8 +1600,9 @@ fn relocateWalk(a: Allocator, anchor: Anchor, old: []const u8, new: []const u8, 
             return failOs(a, why, err, group.names.items[0]);
         };
         defer a.free(data);
+        if (info.size >= 4 * 1024 * 1024) fsx.adviseDontNeed(fd);
         sys.close(fd);
-        if (std.mem.indexOf(u8, data, old) == null) continue;
+        if (!finder.contains(data)) continue;
         if (opts.mode == .elf_safe and isPycachePath(group.names.items[0])) {
             if (opts.drop_stale_pycache) {
                 for (group.names.items) |p| {
@@ -1594,13 +1667,22 @@ pub fn scanTree(a: Allocator, root: []const u8, old: []const u8, opts: Options, 
     var groups: std.ArrayList(Group) = .empty;
     var links: std.ArrayList([]const u8) = .empty;
     try collect(a, anchor, root, opts.skip_names, &groups, &links, why);
+    if (groups.items.len > 1) {
+        std.mem.sort(Group, groups.items, {}, lessGroupByInode);
+    }
+    const finder = simd.Finder.init(old);
     for (groups.items) |group| {
         const p = group.names.items[0];
-        const f = openAnchored(anchor, p, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| return failOs(a, why, err, p);
+        const f = openAnchored(anchor, p, .{ .ACCMODE = .RDONLY, .NOATIME = true, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| switch (err) {
+            error.AccessDenied => openAnchored(anchor, p, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err2| return failOs(a, why, err2, p),
+            else => return failOs(a, why, err, p),
+        };
         defer sys.close(f);
         const info = fsx.fstat(f) catch |err| return failOs(a, why, err, p);
         if (info.size > opts.max_bytes) {
-            if (containsChunked(f, old) catch false) {
+            const matched = containsChunkedWithFinder(f, finder) catch false;
+            fsx.adviseDontNeed(f);
+            if (matched) {
                 report.binary_files += 1;
                 report.has_binary_prefix_refs = true;
             }
@@ -1608,21 +1690,25 @@ pub fn scanTree(a: Allocator, root: []const u8, old: []const u8, opts: Options, 
         }
         // Stream-scan large files before allocating them in heap RAM.
         if (info.size > 16 * 1024 * 1024 and old.len > 0 and old.len <= 4096) {
-            if (!(containsChunked(f, old) catch false)) continue;
+            if (!(containsChunkedWithFinder(f, finder) catch false)) {
+                fsx.adviseDontNeed(f);
+                continue;
+            }
             _ = fsx.seek(f, 0, linux.SEEK.SET) catch |err| return failOs(a, why, err, p);
         }
         const data = fsx.readAll(a, f, opts.max_bytes) catch |err| return failOs(a, why, err, p);
-        if (std.mem.indexOf(u8, data, old) == null) continue;
+        if (info.size >= 4 * 1024 * 1024) fsx.adviseDontNeed(f);
+        if (!finder.contains(data)) continue;
         if (isPycachePath(p)) {
             report.pycache_files += 1;
-        } else if (std.mem.indexOfScalar(u8, data, 0) != null) {
+        } else if (simd.findByte(data, 0) != null) {
             report.binary_files += 1;
             report.has_binary_prefix_refs = true;
             if (data.len >= 4 and std.mem.eql(u8, data[0..4], "\x7fELF")) report.elf_files += 1;
         } else {
             report.text_files += 1;
             if (std.mem.startsWith(u8, data, "#!")) {
-                const nl = std.mem.indexOfScalar(u8, data, '\n') orelse data.len;
+                const nl = simd.findByte(data, '\n') orelse data.len;
                 const line_len = std.mem.trimEnd(u8, data[0..nl], "\r").len;
                 if (line_len > report.max_shebang_len) report.max_shebang_len = line_len;
             }
@@ -1630,7 +1716,7 @@ pub fn scanTree(a: Allocator, root: []const u8, old: []const u8, opts: Options, 
     }
     for (links.items) |link| {
         const target = readlinkAnchored(a, anchor, link) catch continue;
-        if (std.mem.indexOf(u8, target, old) != null) report.symlinks += 1;
+        if (finder.contains(target)) report.symlinks += 1;
     }
     return report;
 }

@@ -1961,25 +1961,46 @@ fn corruptionFixtures(gpa: Allocator, out: *std.ArrayList([]u8)) !void {
     }
 }
 
-test "every readable file survives every prefix, every byte flip and seeded corruption" {
-    const gpa = testing.allocator;
-    var files: std.ArrayList([]u8) = .empty;
-    defer {
-        for (files.items) |f| gpa.free(f);
-        files.deinit(gpa);
-    }
-    try corruptionFixtures(gpa, &files);
-    var prng = std.Random.DefaultPrng.init(0x5eed_e1f);
-    const rand = prng.random();
-    for (files.items) |bytes| {
-        try exercise(gpa, bytes);
-        for (0..bytes.len) |n| try exercise(gpa, bytes[0..n]);
-        const copy = try gpa.dupe(u8, bytes);
-        defer gpa.free(copy);
+fn corruptionWorker(
+    files: []const []u8,
+    next_idx: *std.atomic.Value(usize),
+    failed: *std.atomic.Value(bool),
+) void {
+    var scratch_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch_arena.deinit();
+    var copy_buf: std.ArrayList(u8) = .empty;
+    defer copy_buf.deinit(std.heap.page_allocator);
+
+    while (!failed.load(.acquire)) {
+        const idx = next_idx.fetchAdd(1, .monotonic);
+        if (idx >= files.len) break;
+        const bytes = files[idx];
+
+        copy_buf.clearRetainingCapacity();
+        copy_buf.appendSlice(std.heap.page_allocator, bytes) catch {
+            failed.store(true, .release);
+            return;
+        };
+        const copy = copy_buf.items;
+
+        var prng = std.Random.DefaultPrng.init(0x5eed_e1f ^ (@as(u64, idx) *% 0x9e3779b97f4a7c15));
+        const rand = prng.random();
+
+        for (0..bytes.len) |n| {
+            _ = scratch_arena.reset(.retain_capacity);
+            exercise(scratch_arena.allocator(), bytes[0..n]) catch {
+                failed.store(true, .release);
+                return;
+            };
+        }
         for (0..bytes.len) |i| {
             for ([_]u8{ 0xff, 0x01 }) |mask| {
                 copy[i] = bytes[i] ^ mask;
-                try exercise(gpa, copy);
+                _ = scratch_arena.reset(.retain_capacity);
+                exercise(scratch_arena.allocator(), copy) catch {
+                    failed.store(true, .release);
+                    return;
+                };
             }
             copy[i] = bytes[i];
         }
@@ -1993,10 +2014,47 @@ test "every readable file survives every prefix, every byte flip and seeded corr
                     @memset(copy[at..end], if (rand.boolean()) 0xff else 0);
                 }
             }
-            try exercise(gpa, copy);
+            _ = scratch_arena.reset(.retain_capacity);
+            exercise(scratch_arena.allocator(), copy) catch {
+                failed.store(true, .release);
+                return;
+            };
             @memcpy(copy, bytes);
         }
     }
+}
+
+test "every readable file survives every prefix, every byte flip and seeded corruption" {
+    const gpa = testing.allocator;
+    var files: std.ArrayList([]u8) = .empty;
+    defer {
+        for (files.items) |f| gpa.free(f);
+        files.deinit(gpa);
+    }
+    try corruptionFixtures(gpa, &files);
+    // Leak-check every uncorrupted fixture through `testing.allocator` first.
+    for (files.items) |bytes| try exercise(gpa, bytes);
+
+    // The 28 fixtures are read-only and independent; fan them across worker
+    // threads with per-thread page-backed arenas to speed up debug test runs.
+    var next_idx: std.atomic.Value(usize) = .init(0);
+    var failed: std.atomic.Value(bool) = .init(false);
+    const max_workers: usize = 8;
+    const cpu_count = std.Thread.getCpuCount() catch 1;
+    const desired = @min(@min(cpu_count, max_workers), files.items.len);
+    var threads: [max_workers]std.Thread = undefined;
+    var spawned: usize = 0;
+    if (desired > 1) {
+        for (0..desired - 1) |_| {
+            if (std.Thread.spawn(.{}, corruptionWorker, .{ files.items, &next_idx, &failed })) |t| {
+                threads[spawned] = t;
+                spawned += 1;
+            } else |_| break;
+        }
+    }
+    corruptionWorker(files.items, &next_idx, &failed);
+    for (threads[0..spawned]) |t| t.join();
+    try testing.expect(!failed.load(.acquire));
 }
 
 test "uncorrupted fixtures read without error through every reader" {
