@@ -2,6 +2,7 @@
 
 | zig-common | Zig | tools built on it |
 |---|---|---|
+| 0.22.4 | 0.17.1 | eb-local, eb-staged-rebuild, eb-keep-logs, eessi-arch-guard, and eb-pipeline (handle Ubuntu `kernel.apparmor_restrict_unprivileged_userns=1` cleanly in `userns` tests and lift the sysctl in CI so namespace tests run on Ubuntu runners) |
 | 0.22.3 | 0.17.1 | eb-local, eb-staged-rebuild, eb-keep-logs, eessi-arch-guard, and eb-pipeline (hardened `uring`, `landlock`, `userns`, `mount`, `mountinfo`, `fsprofile`, `sys`/`cli`, `anchor`, `proc`, `fsx`, `dirseal` v2 journals, `swap` nonce intents, `atomic` `O_TMPFILE`/parent-fd pinning, `state` `O_NOFOLLOW` + `F_OFD_SETLK`, `syslog` RFC 5424/journald validation, `logs` `RENAME_NOREPLACE`, `toml` arena ownership & depth caps, `elf`/`elfinfo` segment validation, `inventory` symlink/cycle guards, `relocate` safe `.dynstr` & publish checks, `argparse` ownership/subcommand validation) |
 | 0.22.2 | 0.17.1 | eb-local, eb-staged-rebuild, eb-keep-logs, eessi-arch-guard, and eb-pipeline (complete `README.md`, `index.org`, and `reference/api.org` documentation for `simd`, `uring`, `fsx`, `landlock`, `mount`, `toml`, `inventory`, `userns`, `lmod`, `time`, `syslog`, `argparse`, and `env_scrub`; removed dead pull-request link from `CHANGELOG.md`) |
 | 0.22.1 | 0.17.1 | eb-local, eb-staged-rebuild, eb-keep-logs, eessi-arch-guard, and eb-pipeline (`elf.parseFd`/`elf.parseBytes` allocator ownership documented; neutral site name in TOML parity fixture) |
