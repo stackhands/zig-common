@@ -153,23 +153,61 @@ fn sdEscape(arena: Allocator, value: []const u8) Allocator.Error![]u8 {
     return out.items;
 }
 
-fn rfc5424Token(arena: Allocator, value: []const u8) Allocator.Error![]const u8 {
+fn rfc5424Token(arena: Allocator, value: []const u8, limit: usize) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (value) |ch| {
         if (ch >= 33 and ch <= 126) {
             try out.append(arena, ch);
-            if (out.items.len == 255) break;
+            if (out.items.len == limit) break;
         }
     }
     if (out.items.len == 0) return "-";
     return out.items;
 }
 
+fn sdCharOk(ch: u8) bool {
+    if (ch < 33 or ch > 126) return false;
+    return switch (ch) {
+        '=', ']', '"', '\\', '@' => false,
+        else => true,
+    };
+}
+
+/// SD-NAME: printable ASCII, at most 32, without the bytes that close the
+/// element or start another enterprise number.
+fn sdIdentifier(arena: Allocator, value: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (value) |ch| {
+        if (!sdCharOk(ch)) continue;
+        try out.append(arena, ch);
+        if (out.items.len == 32) break;
+    }
+    if (out.items.len == 0) return "event";
+    return out.items;
+}
+
+fn paramNameOk(key: []const u8) bool {
+    if (key.len == 0 or key.len > 32) return false;
+    for (key) |ch| if (!sdCharOk(ch)) return false;
+    return true;
+}
+
+/// Native journal field names: `^[A-Z_][A-Z0-9_]{0,63}$`.
+fn journalFieldName(key: []const u8) bool {
+    if (key.len == 0 or key.len > 64) return false;
+    const head = key[0];
+    if (!((head >= 'A' and head <= 'Z') or head == '_')) return false;
+    for (key[1..]) |ch| {
+        if (!((ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_')) return false;
+    }
+    return true;
+}
+
 fn hostname(arena: Allocator) []const u8 {
     var uts: linux.utsname = undefined;
     if (linux.errno(linux.uname(&uts)) != .SUCCESS) return "-";
     const raw = std.mem.sliceTo(&uts.nodename, 0);
-    return rfc5424Token(arena, raw) catch "-";
+    return rfc5424Token(arena, raw, 255) catch "-";
 }
 
 fn utcTimestamp(arena: Allocator) []const u8 {
@@ -208,10 +246,15 @@ pub fn formatRfc5424For(
     const ts = utcTimestamp(arena);
     const host = hostname(arena);
     const pid = linux.getpid();
+    const app = try rfc5424Token(arena, id.app, 48);
+    const mid = try rfc5424Token(arena, msgid, 32);
+    const sd = try sdIdentifier(arena, id.sd_name);
+    const enterprise = parsePen(pen) orelse default_pen;
     try out.print(arena, "<{d}>1 {s} {s} {s} {d} {s} [{s}@{s}", .{
-        pri, ts, host, id.app, pid, msgid, id.sd_name, pen,
+        pri, ts, host, app, pid, mid, sd, enterprise,
     });
     for (params) |p| {
+        if (!paramNameOk(p.key)) continue;
         const esc = try sdEscape(arena, p.value);
         try out.print(arena, " {s}=\"{s}\"", .{ p.key, esc });
     }
@@ -221,6 +264,7 @@ pub fn formatRfc5424For(
 }
 
 fn journalKv(arena: Allocator, out: *std.ArrayList(u8), key: []const u8, value: []const u8) Allocator.Error!void {
+    if (!journalFieldName(key)) return;
     if (std.mem.findAny(u8, value, "\n\x00") != null) {
         try out.appendSlice(arena, key);
         try out.append(arena, '\n');
@@ -249,9 +293,9 @@ pub fn formatJournaldFor(
     const sev_s = std.fmt.bufPrint(&sev_buf, "{d}", .{severity}) catch "6";
     try journalKv(arena, &out, "MESSAGE", try oneLine(arena, msg, 500));
     try journalKv(arena, &out, "PRIORITY", sev_s);
-    try journalKv(arena, &out, "SYSLOG_IDENTIFIER", id.app);
+    try journalKv(arena, &out, "SYSLOG_IDENTIFIER", try oneLine(arena, id.app, 48));
     try journalKv(arena, &out, "SYSLOG_FACILITY", "1");
-    try journalKv(arena, &out, "MSGID", msgid);
+    try journalKv(arena, &out, "MSGID", try oneLine(arena, msgid, 32));
     for (fields) |f| {
         if (f.value.len == 0) continue;
         try journalKv(arena, &out, f.key, try oneLine(arena, f.value, 500));
@@ -514,6 +558,28 @@ test "the formatters write the identity they are given" {
     try std.testing.expect(std.mem.find(u8, line, "eb-keep-logs") == null);
     const datagram = try formatJournaldFor(a, id, 6, "EVENT", &.{}, "hello");
     try std.testing.expect(std.mem.find(u8, datagram, "SYSLOG_IDENTIFIER=some-tool\n") != null);
+}
+
+test "formatters reject header and journal field injection" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const id: Identity = .{ .app = "a b\n<11>1 forged", .sd_name = "sd]injected" };
+    const line = try formatRfc5424For(a, id, 4, "M [fake@1 x=\"y\"]", &.{
+        .{ .key = "legit=\"ok\" injected", .value = "v" },
+        .{ .key = "ok", .value = "v" },
+    }, "hello", "1] injected=\"1\"");
+    try std.testing.expect(std.mem.find(u8, line, "\n") == null);
+    try std.testing.expect(std.mem.find(u8, line, "injected=\"") == null);
+    try std.testing.expect(std.mem.find(u8, line, "[sdinjected@32473 ok=\"v\"]") != null);
+    try std.testing.expect(std.mem.find(u8, line, " ab<11>1forged ") != null);
+    const datagram = try formatJournaldFor(a, id, 6, "EVENT", &.{
+        .{ .key = "A=b\nINJECTED", .value = "c" },
+        .{ .key = "LEGAL_1", .value = "c" },
+    }, "hello");
+    try std.testing.expect(std.mem.find(u8, datagram, "INJECTED=") == null);
+    try std.testing.expect(std.mem.find(u8, datagram, "LEGAL_1=c\n") != null);
+    try std.testing.expect(std.mem.find(u8, datagram, "SYSLOG_IDENTIFIER=a b <11>1 forged\n") != null);
 }
 
 fn refuseConnect(fd: linux.fd_t, addr: *const anyopaque, len: linux.socklen_t) usize {

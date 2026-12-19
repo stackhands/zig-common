@@ -166,14 +166,36 @@ pub fn gzipInPlaceAtStep(gpa: Allocator, io: Io, dir: fsx.fd_t, name: []const u8
     // Once, before the rename. A later failure must not close again.
     open = false;
     _ = try sys.result(gzip_ops.close(dst));
-    try sys.renameat(dir, tmp_name, dir, gz_name);
-    sys.unlinkat(dir, name, 0) catch |err| {
-        // The archive is complete, but the original is still there. Drop
-        // the archive so a retry compresses the original instead of
-        // skipping an existing .gz and leaving both.
-        sys.unlinkat(dir, gz_name, 0) catch {};
-        return err;
+    if (gzip_ops.before_publish) |hook| hook(dir, gz_name);
+    renameNoReplace(dir, tmp_name, gz_name) catch |err| switch (err) {
+        error.Exists => return error.Exists,
+        else => |e| return e,
     };
+    if (gzip_ops.before_unlink) |hook| hook(dir, name);
+    // Unlink the source only when this call's inode is still the directory
+    // entry. A missing name, or a name reused by a newer log, keeps the
+    // archive: deleting it would throw away the only copy of the bytes.
+    const drop_source = fsx.statAt(dir, name, false) catch |err| switch (err) {
+        error.NotFound => null,
+        else => |e| return e,
+    };
+    if (drop_source) |now| {
+        if (now.dev == src.stat.dev and now.ino == src.stat.ino) {
+            sys.unlinkat(dir, name, 0) catch |err| switch (err) {
+                error.NotFound => {},
+                else => |e| {
+                    const still = fsx.statAt(dir, name, false) catch |stat_err| switch (stat_err) {
+                        error.NotFound => null,
+                        else => return e,
+                    };
+                    if (still == null or (still.?.dev == src.stat.dev and still.?.ino == src.stat.ino)) {
+                        sys.unlinkat(dir, gz_name, 0) catch {};
+                        return e;
+                    }
+                },
+            };
+        }
+    }
     done = true;
     failed_at.* = .directory_sync;
     const parent_fd = try fsx.openDir(dir, gz_parent, true);
@@ -199,7 +221,30 @@ pub const GzipOps = struct {
     /// renamed. A real run leaves this false; a test sets it to show the
     /// final name is unpublished when compression stops early.
     fail_compress: bool = false,
+    /// Called after the archive bytes are durable and before `renameat2`
+    /// publishes `name.gz`. Null in a real run.
+    before_publish: ?*const fn (dir: fsx.fd_t, gz_name: []const u8) void = null,
+    /// Called after the archive name is published and before the source
+    /// inode is compared. Null in a real run.
+    before_unlink: ?*const fn (dir: fsx.fd_t, name: []const u8) void = null,
 };
+
+fn renameNoReplace(dir: fsx.fd_t, from: []const u8, to: []const u8) sys.Error!void {
+    var za: [sys.path_max:0]u8 = undefined;
+    var zb: [sys.path_max:0]u8 = undefined;
+    const zfrom = try sys.z(&za, from);
+    const zto = try sys.z(&zb, to);
+    _ = sys.call(linux.renameat2, .{ dir, zfrom.ptr, dir, zto.ptr, linux.RENAME{ .NOREPLACE = true } }) catch |err| switch (err) {
+        error.InvalidArgument, error.Unsupported => {
+            if (fsx.statAt(dir, to, false)) |_| return error.Exists else |stat_err| switch (stat_err) {
+                error.NotFound => {},
+                else => |e| return e,
+            }
+            return sys.renameat(dir, from, dir, to);
+        },
+        else => |e| return e,
+    };
+}
 
 var test_gzip_ops: GzipOps = .{};
 const real_gzip_ops: GzipOps = .{};
@@ -678,4 +723,80 @@ test "dir close: gzip directory close publishes on EINTR" {
     try std.testing.expectEqual(before, try test_support.fdCount(gpa));
     try std.testing.expectError(error.NotFound, fsx.statAt(dir, "a.log", false));
     try std.testing.expect((try fsx.statAt(dir, "a.log.gz", false)).isReg());
+}
+
+const GzipRace = struct {
+    var mode: u8 = 0;
+
+    fn publish(dir: fsx.fd_t, gz_name: []const u8) void {
+        if (mode != 1) return;
+        const fd = sys.openat(dir, gz_name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644) catch return;
+        sys.writeAll(fd, "kept") catch {};
+        sys.close(fd);
+    }
+
+    fn unlink(dir: fsx.fd_t, name: []const u8) void {
+        if (mode == 2) {
+            sys.renameat(dir, name, dir, "app.log.1") catch {};
+            const fd = sys.openat(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644) catch return;
+            sys.writeAll(fd, "live\n") catch {};
+            sys.close(fd);
+        } else if (mode == 3) {
+            sys.unlinkat(dir, name, 0) catch {};
+        }
+    }
+};
+
+fn readGz(gpa: Allocator, dir: fsx.fd_t, name: []const u8) ![]u8 {
+    const f = try fsx.openRegular(dir, name, false);
+    defer sys.close(f.fd);
+    return fsx.readAll(gpa, f.fd, 1 << 20);
+}
+
+test "gzipInPlace does not delete a replaced log or a finished archive" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "logs-race");
+    defer scratch.deinit();
+    defer gzip_ops.* = .{};
+    const dir = scratch.fd;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    try writeLog(dir, "app.log");
+    GzipRace.mode = 1;
+    gzip_ops.before_publish = GzipRace.publish;
+    try std.testing.expectError(error.Exists, gzipInPlace(gpa, io, dir, "app.log"));
+    const kept = try readGz(gpa, dir, "app.log.gz");
+    defer gpa.free(kept);
+    try std.testing.expectEqualStrings("kept", kept);
+    try std.testing.expect((try fsx.statAt(dir, "app.log", false)).isReg());
+    gzip_ops.* = .{};
+
+    sys.unlinkat(dir, "app.log", 0) catch {};
+    sys.unlinkat(dir, "app.log.gz", 0) catch {};
+    try writeLog(dir, "app.log");
+    GzipRace.mode = 2;
+    gzip_ops.before_unlink = GzipRace.unlink;
+    try gzipInPlace(gpa, io, dir, "app.log");
+    const live = try fsx.openRegular(dir, "app.log", false);
+    defer sys.close(live.fd);
+    const live_bytes = try fsx.readAll(gpa, live.fd, 32);
+    defer gpa.free(live_bytes);
+    try std.testing.expectEqualStrings("live\n", live_bytes);
+    const archived = try readGz(gpa, dir, "app.log.gz");
+    defer gpa.free(archived);
+    const plain = try gunzip(gpa, archived, 64);
+    defer gpa.free(plain);
+    try std.testing.expectEqualStrings("a log\n", plain);
+    gzip_ops.* = .{};
+
+    try writeLog(dir, "gone.log");
+    GzipRace.mode = 3;
+    gzip_ops.before_unlink = GzipRace.unlink;
+    try gzipInPlace(gpa, io, dir, "gone.log");
+    try std.testing.expectError(error.NotFound, fsx.statAt(dir, "gone.log", false));
+    const gone = try readGz(gpa, dir, "gone.log.gz");
+    defer gpa.free(gone);
+    const gone_plain = try gunzip(gpa, gone, 64);
+    defer gpa.free(gone_plain);
+    try std.testing.expectEqualStrings("a log\n", gone_plain);
 }

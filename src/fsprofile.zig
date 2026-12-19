@@ -202,12 +202,12 @@ pub const Profile = struct {
         return self.locality == .local_disk;
     }
 
-    /// Recommended `statx(2)` `AT_*` flags for this filesystem: combines
-    /// `AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT` when `!follow` and adds
+    /// Recommended `statx(2)` `AT_*` flags for this filesystem. Always passes
+    /// `AT_NO_AUTOMOUNT`, adds `AT_SYMLINK_NOFOLLOW` when `!follow`, and adds
     /// `AT_STATX_DONT_SYNC` when the profile recommends avoiding MDS/OST
     /// sync round trips.
     pub fn statxFlags(self: Profile, follow: bool) u32 {
-        var flags: u32 = if (follow) 0 else (linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT);
+        var flags: u32 = linux.AT.NO_AUTOMOUNT | (if (follow) @as(u32, 0) else linux.AT.SYMLINK_NOFOLLOW);
         if (self.prefer_dont_sync_statx) flags |= linux.AT.STATX_DONT_SYNC;
         return flags;
     }
@@ -396,6 +396,12 @@ pub fn fromStatFs(sf: fsx.StatFs, mount: ?mountinfo.Entry) Profile {
     // Align streaming buffer to reported filesystem block size within [64 KiB, 4 MiB].
     const clamped_blk: usize = @intCast(@min(@max(p.block_size, 64 * 1024), 4 * 1024 * 1024));
     if (clamped_blk > p.io_chunk_size) p.io_chunk_size = clamped_blk;
+    // Mountinfo is the only way to tell GVFS, CVMFS, and sshfs from a local disk.
+    // No resolved entry must not look like a writable node-local workspace.
+    if (mount == null and (kind == .fuse_other or kind == .unknown)) {
+        p.locality = .virtual_desktop_fuse;
+        p.supports_posix_locks = false;
+    }
     return p;
 }
 
@@ -442,6 +448,8 @@ pub fn probeFdWithMountInfo(fd: fsx.fd_t, list: []const mountinfo.Entry) fsx.Err
 /// a single `fstatfs(2)` syscall and touches no `/proc` files. Only when the
 /// kernel reports `FUSE_SUPER_MAGIC` or an unknown magic does it consult
 /// `/proc/self/mountinfo` to disambiguate CVMFS, GVFS, SSHFS, virtiofs, etc.
+/// If that table cannot be read or has no entry for `fd`, the profile is an
+/// unsafe virtual workspace, not a node-local disk.
 pub fn probeFd(a: Allocator, fd: fsx.fd_t) fsx.Error!Profile {
     const sf = try fsx.fstatfs(fd);
     const magic: u64 = @bitCast(sf.fs_type);
@@ -453,7 +461,11 @@ pub fn probeFd(a: Allocator, fd: fsx.fd_t) fsx.Error!Profile {
     }
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const list = readSelfMountInfo(arena.allocator());
+    const list = readSelfMountInfo(arena.allocator()) orelse {
+        var prof = fromStatFs(sf, null);
+        applyLustreStripeFd(fd, &prof);
+        return prof;
+    };
     return probeFdWithMountInfo(fd, list);
 }
 
@@ -476,26 +488,34 @@ pub fn probePath(a: Allocator, path: []const u8) fsx.Error!Profile {
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const list = readSelfMountInfo(arena.allocator());
     var entry: ?mountinfo.Entry = null;
-    if (fsx.fstat(fd)) |st| {
-        entry = mountinfo.findById(list, st.mnt_id);
-    } else |_| {}
-    if (entry == null) {
-        var rbuf: [sys.path_max]u8 = undefined;
-        const target = fsx.realpathFd(fd, &rbuf) catch path;
-        entry = mountinfo.holdingMount(list, target);
+    if (readSelfMountInfo(arena.allocator())) |list| {
+        if (fsx.fstat(fd)) |st| {
+            entry = mountinfo.findById(list, st.mnt_id);
+        } else |_| {}
+        if (entry == null) {
+            var rbuf: [sys.path_max]u8 = undefined;
+            if (fsx.realpathFd(fd, &rbuf)) |rp| {
+                entry = mountinfo.holdingMount(list, rp);
+            } else |_| if (path.len > 0 and path[0] == '/') {
+                entry = mountinfo.holdingMount(list, path);
+            }
+        }
     }
+    // `entry` stays null when mountinfo could not be read, or the path is
+    // relative and realpath failed. fromStatFs then fails closed.
     var prof = fromStatFs(sf, entry);
     applyLustreStripePath(path, &prof);
     return prof;
 }
 
-fn readSelfMountInfo(a: Allocator) []const mountinfo.Entry {
-    const mfd = sys.openat(fsx.cwd, "/proc/self/mountinfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return &.{};
+/// Parsed mount table, or null if it could not be read. Null is a failure,
+/// not an empty table.
+fn readSelfMountInfo(a: Allocator) ?[]const mountinfo.Entry {
+    const mfd = sys.openat(fsx.cwd, "/proc/self/mountinfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return null;
     defer sys.close(mfd);
-    const data = fsx.readAll(a, mfd, 16 << 20) catch return &.{};
-    return mountinfo.entries(a, data) catch &.{};
+    const data = fsx.readAll(a, mfd, 16 << 20) catch return null;
+    return mountinfo.entries(a, data) catch return null;
 }
 
 // ---- CernVM-FS live virtual xattr telemetry -------------------------------
@@ -723,6 +743,17 @@ test "classifyMagic and fromStatFs profile HPC parallel, local, and FUSE filesys
     try testing.expect(!gvfs.supports_rename_exchange_hint);
     try testing.expectEqual(@as(u16, 0), gvfs.uring_batch_depth);
     try testing.expectEqualStrings("virtual", gvfs.workspaceClass());
+
+    // Unresolved FUSE or unknown magic is not a writable node-local disk.
+    const unresolved = fromStatFs(fakeStatFs(Magic.fuse, 4096, 0, 0), null);
+    try testing.expectEqual(Locality.virtual_desktop_fuse, unresolved.locality);
+    try testing.expect(unresolved.isUnsafeWorkspace());
+    try testing.expect(!unresolved.canWriteExecutable());
+    try testing.expect(!unresolved.supports_posix_locks);
+    try testing.expectEqualStrings("virtual", unresolved.workspaceClass());
+    const unknown = fromStatFs(fakeStatFs(0xdead, 4096, 0, 0), null);
+    try testing.expect(unknown.isUnsafeWorkspace());
+    try testing.expectEqualStrings("virtual", unknown.workspaceClass());
 }
 
 test "probeFd and probePath succeed on live scratch directory" {
@@ -827,6 +858,8 @@ test "Profile and FsKind ergonomic predicates match filesystem semantics" {
     try testing.expect(xfs.isNodeLocalDisk());
     try testing.expect(xfs.canWriteExecutable());
     try testing.expect((xfs.statxFlags(false) & linux.AT.STATX_DONT_SYNC) == 0);
+    try testing.expect((xfs.statxFlags(true) & linux.AT.NO_AUTOMOUNT) != 0);
+    try testing.expect((gpfs.statxFlags(true) & linux.AT.NO_AUTOMOUNT) != 0);
 
     const gvfs = defaultsFor(.gvfs);
     try testing.expect(gvfs.kind.isVirtualFuse());

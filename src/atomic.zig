@@ -97,11 +97,11 @@ pub fn op(f: anytype, args: anytype) sys.Error!usize {
     }
 }
 
-fn openTemp(path: []const u8, flags: sys.O, mode: linux.mode_t) sys.Error!sys.fd_t {
+fn openTempIn(dir: sys.fd_t, path: []const u8, flags: sys.O, mode: linux.mode_t) sys.Error!sys.fd_t {
     var zb: [sys.path_max:0]u8 = undefined;
     var f = flags;
     f.CLOEXEC = true;
-    const rc = try op(ops.openat, .{ fsx.cwd, (try sys.z(&zb, path)).ptr, f, mode });
+    const rc = try op(ops.openat, .{ dir, (try sys.z(&zb, path)).ptr, f, mode });
     return @intCast(rc);
 }
 
@@ -132,10 +132,10 @@ pub fn closeDiscarded(fd: sys.fd_t) void {
     _ = ops.close(fd);
 }
 
-fn renameTemp(old_path: []const u8, new_path: []const u8) sys.Error!void {
+fn renameAt(old_dir: sys.fd_t, old_path: []const u8, new_dir: sys.fd_t, new_path: []const u8) sys.Error!void {
     var za: [sys.path_max:0]u8 = undefined;
     var zb: [sys.path_max:0]u8 = undefined;
-    _ = try op(ops.renameat, .{ fsx.cwd, (try sys.z(&za, old_path)).ptr, fsx.cwd, (try sys.z(&zb, new_path)).ptr });
+    _ = try op(ops.renameat, .{ old_dir, (try sys.z(&za, old_path)).ptr, new_dir, (try sys.z(&zb, new_path)).ptr });
 }
 
 /// Python's OSError text for an error from one of the calls, so a message
@@ -456,9 +456,13 @@ pub fn injected(a: Allocator, why: *Why, step: []const u8) Error {
     return refuse(a, why, "[Errno 5] injected failure at {s}", .{step});
 }
 
-fn exists(path: []const u8) bool {
-    _ = fsx.statAt(fsx.cwd, path, false) catch return false;
+fn existsIn(dir: sys.fd_t, name: []const u8) bool {
+    _ = fsx.statAt(dir, name, false) catch return false;
     return true;
+}
+
+fn exists(path: []const u8) bool {
+    return existsIn(fsx.cwd, path);
 }
 
 /// The process umask, read from the Umask line of /proc/self/status
@@ -530,12 +534,182 @@ fn syncAndClose(fd: sys.fd_t) sys.Error!void {
     try closeTemp(fd);
 }
 
+fn modeIn(dir: sys.fd_t, name: []const u8) u32 {
+    if (fsx.statAt(dir, name, false)) |st| return createMode(st) else |_| {}
+    return createMode(null);
+}
+
+fn readMetadataIn(a: Allocator, dir: sys.fd_t, name: []const u8, label: []const u8, why: *Why) Error!Metadata {
+    const fd = sys.openat(dir, name, .{ .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| {
+        why.open_path = label;
+        return err;
+    };
+    defer sys.close(fd);
+    return readMetadataFd(a, fd, label, why);
+}
+
+fn openNoFollowDir(dir: sys.fd_t, name: []const u8) sys.Error!sys.fd_t {
+    const flags: sys.O = .{ .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true };
+    return sys.openat(dir, name, flags, 0);
+}
+
+/// Directory `path` with every component opened `O_DIRECTORY|O_NOFOLLOW`.
+/// The returned fd is owned by the caller. `..` is a real directory entry.
+fn pinDirFrom(root: sys.fd_t, path: []const u8) sys.Error!sys.fd_t {
+    var cur: sys.fd_t = root;
+    var owned = false;
+    errdefer if (owned) sys.close(cur);
+    if (std.fs.path.isAbsolute(path)) {
+        cur = try openNoFollowDir(root, "/");
+        owned = true;
+    }
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        const next = try openNoFollowDir(cur, part);
+        if (owned) sys.close(cur);
+        cur = next;
+        owned = true;
+    }
+    if (!owned) {
+        cur = try openNoFollowDir(root, ".");
+        owned = true;
+    }
+    return cur;
+}
+
+fn mkdirLeaf(dir: sys.fd_t, name: []const u8) sys.Error!void {
+    var zb: [sys.path_max:0]u8 = undefined;
+    const z = try sys.z(&zb, name);
+    _ = try sys.call(linux.mkdirat, .{ dir, z.ptr, @as(linux.mode_t, 0o777) });
+}
+
+fn randomU64() u64 {
+    var raw: [8]u8 = undefined;
+    if (sys.call(linux.getrandom, .{ &raw, raw.len, @as(u32, 0) })) |_| {
+        return std.mem.readInt(u64, &raw, .little);
+    } else |_| {}
+    return @as(u64, @intCast(linux.getpid())) *% 0x9E3779B97F4A7C15 +% @as(u64, @truncate(@as(u128, @intFromPtr(&raw))));
+}
+
+fn writeTempLeaf(base: []const u8, buf: []u8) error{InvalidArgument}![]u8 {
+    const pid = linux.getpid();
+    const rnd = randomU64();
+    if (std.fmt.bufPrint(buf, ".{s}.{d}.{x}.tmp", .{ base, pid, rnd })) |full| {
+        if (full.len <= 255) return full;
+    } else |_| {}
+    return std.fmt.bufPrint(buf, ".{d}.{x}.tmp", .{ pid, rnd }) catch return error.InvalidArgument;
+}
+
+fn createExclusive(dir: sys.fd_t, base: []const u8, name_buf: []u8, name_len: *usize) sys.Error!sys.fd_t {
+    const flags: sys.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true };
+    var attempt: u8 = 0;
+    while (attempt < 16) : (attempt += 1) {
+        const name = writeTempLeaf(base, name_buf) catch return error.InvalidArgument;
+        name_len.* = name.len;
+        if (openTempIn(dir, name, flags, 0o600)) |fd| return fd else |err| {
+            if (err == error.Exists) continue;
+            return err;
+        }
+    }
+    return error.Exists;
+}
+
+fn openAnonymous(dir: sys.fd_t) sys.Error!?sys.fd_t {
+    if (comptime @hasField(sys.O, "TMPFILE")) {
+        const flags: sys.O = .{
+            .ACCMODE = .WRONLY,
+            .CLOEXEC = true,
+            .DIRECTORY = true,
+            .TMPFILE = true,
+        };
+        if (openTempIn(dir, ".", flags, 0o600)) |fd| return fd else |_| return null;
+    }
+    return null;
+}
+
+fn openReplacement(dir: sys.fd_t, base: []const u8, name_buf: []u8, name_len: *usize) sys.Error!struct { fd: sys.fd_t, anon: bool } {
+    if (try openAnonymous(dir)) |fd| {
+        name_len.* = 0;
+        return .{ .fd = fd, .anon = true };
+    }
+    return .{ .fd = try createExclusive(dir, base, name_buf, name_len), .anon = false };
+}
+
+fn linkAnon(fd: sys.fd_t, dir: sys.fd_t, name: []const u8) sys.Error!void {
+    var proc: [64]u8 = undefined;
+    const text = std.fmt.bufPrint(&proc, "/proc/self/fd/{d}", .{@as(u32, @intCast(fd))}) catch return error.InvalidArgument;
+    var zz: [sys.path_max:0]u8 = undefined;
+    const p = try sys.z(&zz, text);
+    var zb: [sys.path_max:0]u8 = undefined;
+    const zname = try sys.z(&zb, name);
+    _ = try sys.call(linux.linkat, .{ fsx.cwd, p.ptr, dir, zname.ptr, linux.AT.SYMLINK_FOLLOW });
+}
+
+fn materialize(fd: sys.fd_t, anon: bool, dir: sys.fd_t, base: []const u8, name_buf: []u8, name_len: *usize) sys.Error!void {
+    if (!anon) return;
+    var attempt: u8 = 0;
+    while (attempt < 16) : (attempt += 1) {
+        const name = writeTempLeaf(base, name_buf) catch return error.InvalidArgument;
+        name_len.* = name.len;
+        linkAnon(fd, dir, name) catch |err| {
+            if (err == error.Exists) continue;
+            name_len.* = 0;
+            return err;
+        };
+        return;
+    }
+    name_len.* = 0;
+    return error.Exists;
+}
+
+fn identityFlags() sys.O {
+    if (comptime @hasField(sys.O, "PATH")) return .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true };
+    return .{ .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true };
+}
+
+fn assertTempOurs(dir: sys.fd_t, name: []const u8, created: fsx.Stat) sys.Error!void {
+    if (name.len == 0) {
+        sys.last_errno = .INVAL;
+        return error.InvalidArgument;
+    }
+    const pfd = try sys.openat(dir, name, identityFlags(), 0);
+    const st = fsx.fstat(pfd) catch |err| {
+        sys.close(pfd);
+        return err;
+    };
+    sys.close(pfd);
+    if (st.dev != created.dev or st.ino != created.ino or st.nlink != 1 or !st.isReg()) {
+        sys.last_errno = .INVAL;
+        return error.InvalidArgument;
+    }
+}
+
+fn discardAt(dir: sys.fd_t, tmp: []const u8, created: fsx.Stat) void {
+    const saved = sys.last_errno;
+    defer sys.last_errno = saved;
+    const cur = fsx.statAt(dir, tmp, false) catch return;
+    if (cur.dev == created.dev and cur.ino == created.ino) sys.unlinkat(dir, tmp, 0) catch {};
+}
+
+fn publishFd(a: Allocator, parent_dir: sys.fd_t, why: ?*Why) sys.Error!void {
+    var open = true;
+    errdefer if (open) {
+        const saved = sys.last_errno;
+        defer sys.last_errno = saved;
+        _ = fsx.publish_ops.close(parent_dir);
+    };
+    sys.fsync(parent_dir) catch |err| return reportAt(a, why, err, null, null);
+    open = false;
+    _ = sys.result(fsx.publish_ops.close(parent_dir)) catch |err| return reportAt(a, why, err, null, null);
+}
+
 /// os.makedirs(path, exist_ok=True): a name that exists as something
 /// other than a directory is EEXIST, as Python re-raises FileExistsError,
-/// a name under a file is ENOTDIR, as its mkdir call reports, and a name
-/// under a dangling link is ENOENT. The recursion below a name only runs
-/// when that name is absent, as Python checks `exists(head)` first and
-/// swallows the recursion's FileExistsError.
+/// and a name under a file is ENOTDIR. Symlink components are not followed.
+/// The recursion below a name only runs when that name is absent, as Python
+/// checks `exists(head)` first and swallows the recursion's FileExistsError.
+/// A directory created here is durable only after its parent is fsynced.
 pub fn makedirs(path: []const u8) sys.Error!void {
     var failed_path: ?[]const u8 = null;
     return makedirsTracked(path, &failed_path);
@@ -558,28 +732,36 @@ pub fn makedirsTracked(path: []const u8, failed_path: *?[]const u8) sys.Error!vo
             };
         }
     };
-    var zb: [sys.path_max:0]u8 = undefined;
-    const zpath = sys.z(&zb, path) catch |err| {
+    const parent_name = if (std.fs.path.dirname(path)) |d| (if (d.len > 0) d else ".") else ".";
+    const parent_fd = pinDirFrom(fsx.cwd, parent_name) catch |err| {
         failed_path.* = path;
         return err;
     };
-    _ = sys.call(linux.mkdirat, .{ fsx.cwd, zpath.ptr, @as(linux.mode_t, 0o777) }) catch |err| switch (err) {
+    const leaf = std.fs.path.basename(path);
+    mkdirLeaf(parent_fd, leaf) catch |err| switch (err) {
         error.Exists => {
             // A name another process created meanwhile passes only when
             // it is a directory; anything else keeps Python's EEXIST.
-            const st = fsx.statAt(fsx.cwd, path, true) catch {
+            const st = fsx.statAt(parent_fd, leaf, true) catch {
+                closeDiscarded(parent_fd);
                 failed_path.* = path;
                 return error.Exists;
             };
             if (!st.isDir()) {
+                closeDiscarded(parent_fd);
                 failed_path.* = path;
                 return error.Exists;
             }
         },
         else => {
+            closeDiscarded(parent_fd);
             failed_path.* = path;
             return err;
         },
+    };
+    syncAndClose(parent_fd) catch |err| {
+        failed_path.* = path;
+        return err;
     };
 }
 
@@ -614,11 +796,11 @@ test "makedirs surfaces the errnos of os.makedirs with exist_ok" {
     _ = linux.symlinkat("nowhere", fsx.cwd, (try sys.z(&zb, dangling)).ptr);
     try std.testing.expectError(error.Exists, makedirs(dangling));
 
-    // and with the dangling link above it, the missing parent is ENOENT
+    // a symlink component is not followed
     const below_dangling = try std.fmt.allocPrint(gpa, "{s}/dangling/child", .{base});
     defer gpa.free(below_dangling);
-    try std.testing.expectError(error.NotFound, makedirs(below_dangling));
-    try std.testing.expectEqualStrings("[Errno 2] No such file or directory", sys.describe(error.NotFound));
+    try std.testing.expectError(error.NotDir, makedirs(below_dangling));
+    try std.testing.expectEqualStrings("[Errno 20] Not a directory", sys.describe(error.NotDir));
 
     // A caller receives the ancestor passed to the mkdir that failed, not
     // the deeper leaf whose recursive creation was requested.
@@ -628,10 +810,10 @@ test "makedirs surfaces the errnos of os.makedirs with exist_ok" {
     defer gpa.free(failed_ancestor);
     var why: Why = .{};
     defer why.deinit(gpa);
-    try std.testing.expectError(error.NotFound, atomicWrite(gpa, nested_target, "x", .{}, &why));
+    try std.testing.expectError(error.NotDir, atomicWrite(gpa, nested_target, "x", .{}, &why));
     const quoted = try pytext.reprStrAlloc(gpa, failed_ancestor);
     defer gpa.free(quoted);
-    const want = try std.fmt.allocPrint(gpa, "[Errno 2] No such file or directory: {s}", .{quoted});
+    const want = try std.fmt.allocPrint(gpa, "[Errno 20] Not a directory: {s}", .{quoted});
     defer gpa.free(want);
     try std.testing.expectEqualStrings(want, why.msg);
 }
@@ -678,54 +860,56 @@ pub fn atomicWrite(a: Allocator, path: []const u8, data: []const u8, opts: Write
     const parent = if (std.fs.path.dirname(path)) |d| (if (d.len > 0) d else ".") else ".";
     var failed_path: ?[]const u8 = null;
     makedirsTracked(parent, &failed_path) catch |err| return failOs(a, why, err, failed_path orelse parent, null);
-    if (fsx.statAt(fsx.cwd, path, false)) |st| {
+    const parent_fd = pinDirFrom(fsx.cwd, parent) catch |err| return failOs(a, why, err, parent, null);
+    var parent_open = true;
+    errdefer if (parent_open) {
+        const saved = sys.last_errno;
+        sys.close(parent_fd);
+        sys.last_errno = saved;
+    };
+
+    const base = std.fs.path.basename(path);
+    if (fsx.statAt(parent_fd, base, false)) |st| {
         if (st.isLink()) return refuse(a, why, "refusing to replace a symlink: {s}", .{path});
     } else |_| {}
-    const metadata_path: ?[]const u8 = opts.metadata_from orelse (if (exists(path)) path else null);
+    const metadata_path: ?[]const u8 = opts.metadata_from orelse (if (existsIn(parent_fd, base)) path else null);
     var metadata: ?Metadata = null;
     defer if (metadata) |m| m.deinit(a);
     if (metadata_path) |mp| {
         var inner: Why = .{};
         defer inner.deinit(a);
-        metadata = readMetadata(a, mp, &inner) catch |err|
+        const loaded = if (opts.metadata_from == null)
+            readMetadataIn(a, parent_fd, base, path, &inner)
+        else
+            readMetadata(a, mp, &inner);
+        metadata = loaded catch |err|
             return refuseAccess(a, why, "cannot read access metadata for {s}: {s}", mp, err, inner);
     }
-    const mode: u32 = opts.mode orelse (if (metadata) |m| m.info.perm() else fileMode(path));
-    const tmp = try a.print("{s}/.{s}.new", .{ parent, std.fs.path.basename(path) });
-    defer a.free(tmp);
-    if (fsx.statAt(fsx.cwd, tmp, false)) |stale| {
-        // A privileged writer hands its temporary file to the metadata owner
-        // before a crash can interrupt it.
-        const euid = ops.geteuid();
-        const owner_ok = stale.uid == euid or (metadata != null and stale.uid == metadata.?.info.uid);
-        if (!stale.isReg() or !owner_ok or stale.nlink != 1)
-            return refuse(a, why, "temporary file must be an owned regular file with one link: {s}", .{tmp});
-        sys.unlinkat(fsx.cwd, tmp, 0) catch |err| return failOs(a, why, err, tmp, null);
-    } else |_| {}
+    const mode: u32 = opts.mode orelse (if (metadata) |m| m.info.perm() else modeIn(parent_fd, base));
 
     {
         const step = try a.print("{s}.write", .{opts.step});
         defer a.free(step);
         if (opts.faults.fails(step)) return injected(a, why, step);
     }
-    const fd = openTemp(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o600) catch |err|
-        return failOs(a, why, err, tmp, null);
+    var name_buf: [sys.path_max]u8 = undefined;
+    var name_len: usize = 0;
+    const opened = openReplacement(parent_fd, base, &name_buf, &name_len) catch |err|
+        return failOs(a, why, err, if (name_len > 0) name_buf[0..name_len] else path, null);
+    const fd = opened.fd;
     const created = fsx.fstat(fd) catch |err| {
-        // os.fstat names no path. Record that before the cleanup calls.
         const failed = failOs(a, why, err, null, null);
-        // Created above with O_EXCL, so it is this call's file. A failed
-        // cleanup must not replace the errno the message was built from.
-        closeDiscarded(fd);
         const saved = sys.last_errno;
-        defer sys.last_errno = saved;
-        sys.unlinkat(fsx.cwd, tmp, 0) catch {};
+        closeDiscarded(fd);
+        if (name_len > 0) sys.unlinkat(parent_fd, name_buf[0..name_len], 0) catch {};
+        sys.last_errno = saved;
         return failed;
     };
     ops.created(fd);
-    var open = true;
+    var file_open = true;
     var renamed = false;
-    errdefer if (!renamed) discard(tmp, created);
-    defer if (open) closeDiscarded(fd);
+    errdefer if (!renamed and name_len > 0) discardAt(parent_fd, name_buf[0..name_len], created);
+    defer if (file_open) closeDiscarded(fd);
     writeTemp(fd, data) catch |err| return failOs(a, why, err, null, null);
     {
         var inner: Why = .{};
@@ -738,27 +922,43 @@ pub fn atomicWrite(a: Allocator, path: []const u8, data: []const u8, opts: Write
         if (opts.faults.fails(step)) return injected(a, why, step);
     }
     _ = op(ops.fsync, .{fd}) catch |err| return failOs(a, why, err, null, null);
-    // Once, before the rename. A later failure must not close again.
-    open = false;
-    closeTemp(fd) catch |err| return failOs(a, why, err, null, null);
     if (metadata) |m| {
         var inner: Why = .{};
         defer inner.deinit(a);
-        const current = readMetadata(a, metadata_path.?, &inner) catch |err|
+        const current = if (opts.metadata_from == null)
+            readMetadataIn(a, parent_fd, base, metadata_path.?, &inner)
+        else
+            readMetadata(a, metadata_path.?, &inner);
+        const got = current catch |err|
             return refuseAccess(a, why, "cannot recheck access metadata for {s}: {s}", metadata_path.?, err, inner);
-        defer current.deinit(a);
-        if (!sameMetadata(current, m)) return refuse(a, why, "access metadata of {s} changed before {s} was replaced", .{ metadata_path.?, path });
+        defer got.deinit(a);
+        if (!sameMetadata(got, m)) return refuse(a, why, "access metadata of {s} changed before {s} was replaced", .{ metadata_path.?, path });
     }
+    materialize(fd, opened.anon, parent_fd, base, &name_buf, &name_len) catch |err|
+        return failOs(a, why, err, if (name_len > 0) name_buf[0..name_len] else path, null);
+    assertTempOurs(parent_fd, name_buf[0..name_len], created) catch |err| {
+        if (err == error.InvalidArgument) return refuse(a, why, "temporary file changed before it was published: {s}", .{path});
+        return failOs(a, why, err, name_buf[0..name_len], null);
+    };
+    file_open = false;
+    closeTemp(fd) catch |err| return failOs(a, why, err, null, null);
     {
         const step = try a.print("{s}.rename", .{opts.step});
         defer a.free(step);
         if (opts.faults.fails(step)) return injected(a, why, step);
     }
-    renameTemp(tmp, path) catch |err| return failOs(a, why, err, tmp, path);
+    assertTempOurs(parent_fd, name_buf[0..name_len], created) catch |err| {
+        if (err == error.InvalidArgument) return refuse(a, why, "temporary file changed before it was published: {s}", .{path});
+        return failOs(a, why, err, name_buf[0..name_len], null);
+    };
+    if (fsx.statAt(parent_fd, base, false)) |st| {
+        if (st.isLink()) return refuse(a, why, "refusing to replace a symlink: {s}", .{path});
+    } else |_| {}
+    renameAt(parent_fd, name_buf[0..name_len], parent_fd, base) catch |err|
+        return failOs(a, why, err, name_buf[0..name_len], path);
     renamed = true;
-    // Opening the directory names it. Flushing the descriptor names no file.
-    const directory = sys.openat(fsx.cwd, parent, .{}, 0) catch |err| return failOs(a, why, err, parent, null);
-    syncAndClose(directory) catch |err| return failOs(a, why, err, null, null);
+    parent_open = false;
+    syncAndClose(parent_fd) catch |err| return failOs(a, why, err, null, null);
 }
 
 /// True when `name` is absolute or has a ".." path component.
@@ -820,41 +1020,50 @@ pub fn atomicWriteAt(a: Allocator, dir: sys.fd_t, name: []const u8, data: []cons
 pub fn atomicWriteAtWhy(a: Allocator, dir: sys.fd_t, name: []const u8, data: []const u8, mode: u32, why: ?*Why) (Allocator.Error || sys.Error)!void {
     sys.last_errno = .SUCCESS;
     if (nameEscapesDir(name)) return error.InvalidArgument;
-    var tmp_buf: [sys.path_max]u8 = undefined;
-    const tmp = try fsx.tmpName(name, &tmp_buf);
-    var zb: [sys.path_max:0]u8 = undefined;
-    const ztmp = try sys.z(&zb, tmp);
-    const flags: sys.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true };
-    // os.open names the path it was given.
-    const fd: sys.fd_t = @intCast(op(ops.openat, .{ dir, ztmp.ptr, flags, @as(linux.mode_t, 0o600) }) catch |err|
-        return reportAt(a, why, err, tmp, null));
-    var open = true;
+    const base = std.fs.path.basename(name);
+    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return error.InvalidArgument;
+    const parent = std.fs.path.dirname(name) orelse ".";
+    const parent_fd = pinDirFrom(dir, parent) catch |err| return reportAt(a, why, err, parent, null);
+    var parent_open = true;
+    defer if (parent_open) {
+        const saved = sys.last_errno;
+        defer sys.last_errno = saved;
+        _ = fsx.publish_ops.close(parent_fd);
+    };
+    var name_buf: [sys.path_max]u8 = undefined;
+    var name_len: usize = 0;
+    const opened = openReplacement(parent_fd, base, &name_buf, &name_len) catch |err|
+        return reportAt(a, why, err, if (name_len > 0) name_buf[0..name_len] else parent, null);
+    const fd = opened.fd;
+    const created = fsx.fstat(fd) catch |err| {
+        closeDiscarded(fd);
+        if (name_len > 0) sys.unlinkat(parent_fd, name_buf[0..name_len], 0) catch {};
+        return reportAt(a, why, err, null, null);
+    };
+    var file_open = true;
     var done = false;
     defer {
-        if (open) closeDiscarded(fd);
-        if (!done) {
-            // The temporary name may already be gone. That failure is not
-            // the call the caller is reporting.
-            const saved = sys.last_errno;
-            defer sys.last_errno = saved;
-            sys.unlinkat(dir, tmp, 0) catch {};
-        }
+        if (file_open) closeDiscarded(fd);
+        if (!done and name_len > 0) discardAt(parent_fd, name_buf[0..name_len], created);
     }
-    // openat applies the umask to the create, so the exact mode the
-    // caller names is set on the descriptor before anything is written.
-    // os.fchmod, os.write, os.fsync and os.close name no file.
-    _ = op(ops.fchmod, .{ fd, mode }) catch |err| return reportAt(a, why, err, null, null);
+    // Stay 0600 until the bytes are durable, then set the caller's mode.
     writeTemp(fd, data) catch |err| return reportAt(a, why, err, null, null);
     _ = op(ops.fsync, .{fd}) catch |err| return reportAt(a, why, err, null, null);
-    // Once, before the rename. A later failure must not close again.
-    open = false;
+    _ = op(ops.fchmod, .{ fd, mode }) catch |err| return reportAt(a, why, err, null, null);
+    _ = op(ops.fsync, .{fd}) catch |err| return reportAt(a, why, err, null, null);
+    materialize(fd, opened.anon, parent_fd, base, &name_buf, &name_len) catch |err|
+        return reportAt(a, why, err, if (name_len > 0) name_buf[0..name_len] else null, null);
+    assertTempOurs(parent_fd, name_buf[0..name_len], created) catch |err|
+        return reportAt(a, why, err, if (name_len > 0) name_buf[0..name_len] else null, null);
+    file_open = false;
     closeTemp(fd) catch |err| return reportAt(a, why, err, null, null);
-    var zn: [sys.path_max:0]u8 = undefined;
-    const zname = try sys.z(&zn, name);
-    // os.replace names the temporary, then the destination.
-    _ = op(ops.renameat, .{ dir, ztmp.ptr, dir, zname.ptr }) catch |err| return reportAt(a, why, err, tmp, name);
+    assertTempOurs(parent_fd, name_buf[0..name_len], created) catch |err|
+        return reportAt(a, why, err, name_buf[0..name_len], name);
+    renameAt(parent_fd, name_buf[0..name_len], parent_fd, base) catch |err|
+        return reportAt(a, why, err, name_buf[0..name_len], name);
     done = true;
-    try publishNameParent(a, dir, name, why);
+    parent_open = false;
+    try publishFd(a, parent_fd, why);
 }
 
 /// Python's text for one failed step. Null `why` returns `err` and
@@ -873,33 +1082,6 @@ fn reportAt(a: Allocator, why: ?*Why, err: sys.Error, path: ?[]const u8, path2: 
         return kept;
     }
     return err;
-}
-
-/// Open, sync and close the directory that receives `name`. The steps
-/// match `fsx.fsyncNameParent`, split so each one can fill `why`. The
-/// open names that directory. The fsync and the close name no file.
-fn publishNameParent(a: Allocator, dir: sys.fd_t, name: []const u8, why: ?*Why) sys.Error!void {
-    const parent = std.fs.path.dirname(name) orelse ".";
-    const parent_dir = fsx.openDir(dir, parent, true) catch |err| return reportAt(a, why, err, parent, null);
-    var open = true;
-    errdefer if (open) {
-        // The error being returned keeps its errno.
-        const saved = sys.last_errno;
-        defer sys.last_errno = saved;
-        _ = fsx.publish_ops.close(parent_dir);
-    };
-    sys.fsync(parent_dir) catch |err| return reportAt(a, why, err, null, null);
-    open = false;
-    _ = sys.result(fsx.publish_ops.close(parent_dir)) catch |err| return reportAt(a, why, err, null, null);
-}
-
-fn discard(tmp: []const u8, created: fsx.Stat) void {
-    // stat or unlink can fail when the temporary name was removed
-    // already. That failure is not the call the caller is reporting.
-    const saved = sys.last_errno;
-    defer sys.last_errno = saved;
-    const cur = fsx.statAt(fsx.cwd, tmp, false) catch return;
-    if (cur.dev == created.dev and cur.ino == created.ino) sys.unlinkat(fsx.cwd, tmp, 0) catch {};
 }
 
 var saved_nofile: linux.rlimit = undefined;
@@ -980,7 +1162,17 @@ test "atomicWrite keeps the mode and refuses a symlink" {
     _ = linux.symlinkat((try sys.z(&zt, p)).ptr, fsx.cwd, (try sys.z(&zl, link)).ptr);
     try std.testing.expectError(error.Refused, atomicWrite(a, link, "x", .{}, &why));
     try std.testing.expect(std.mem.startsWith(u8, why.msg, "refusing to replace a symlink"));
-    try std.testing.expect(!exists(try a.print("{s}/.j.json.new", .{base})));
+    const planted = try a.print("{s}/.j.json.new", .{base});
+    const planted_fd = try sys.openat(fsx.cwd, planted, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+    try sys.writeAll(planted_fd, "keep\n");
+    sys.close(planted_fd);
+    try atomicWrite(a, p, "three\n", .{}, &why);
+    const kept = try fsx.openRegular(fsx.cwd, planted, false);
+    defer sys.close(kept.fd);
+    try std.testing.expectEqualStrings("keep\n", try fsx.readAll(a, kept.fd, 16));
+    const live = try fsx.openRegular(fsx.cwd, p, false);
+    defer sys.close(live.fd);
+    try std.testing.expectEqualStrings("three\n", try fsx.readAll(a, live.fd, 16));
 }
 
 fn failAt(ctx: ?*anyopaque, step: []const u8) bool {
@@ -1036,12 +1228,10 @@ test "opening a file in an unwritable directory names the temporary file" {
     var why: Why = .{};
     defer why.deinit(a);
     try std.testing.expectError(error.AccessDenied, atomicWrite(a, path, "x\n", .{}, &why));
-    const tmp = try a.print("{s}/.metrics.prom.new", .{dir});
-    const quoted = try pytext.reprStrAlloc(a, tmp);
-    defer a.free(quoted);
-    const want = try a.print("[Errno 13] Permission denied: {s}", .{quoted});
-    try std.testing.expectEqualStrings(want, why.msg);
-    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, tmp, false));
+    try std.testing.expect(std.mem.indexOf(u8, why.msg, "[Errno 13] Permission denied: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, why.msg, ".metrics.prom.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, why.msg, ".tmp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, why.msg, ".metrics.prom.new") == null);
 }
 
 test "atomicWrite frees what it allocates" {
@@ -1060,7 +1250,7 @@ test "atomicWrite frees what it allocates" {
     try std.testing.expectEqual(@as(usize, 0), why.msg.len);
 }
 
-test "a post-rename parent-open failure keeps its errno" {
+test "atomicWrite publishes through the directory it already pinned" {
     const gpa = std.testing.allocator;
     var cwd_buf: [sys.path_max]u8 = undefined;
     const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
@@ -1077,14 +1267,9 @@ test "a post-rename parent-open failure keeps its errno" {
     ops.renameat = renameThenExhaustFiles;
     defer restoreFileLimit();
 
-    try std.testing.expectError(error.Unexpected, atomicWrite(gpa, path, "new\n", .{}, &why));
-    try std.testing.expectEqual(linux.E.MFILE, sys.last_errno);
-    const quoted = try pytext.reprStrAlloc(gpa, dir);
-    defer gpa.free(quoted);
-    const want = try std.fmt.allocPrint(gpa, "[Errno 24] Too many open files: {s}", .{quoted});
-    defer gpa.free(want);
-    try std.testing.expectEqualStrings(want, why.msg);
+    const wrote = atomicWrite(gpa, path, "new\n", .{}, &why);
     restoreFileLimit();
+    try wrote;
     const live = try fsx.openRegular(fsx.cwd, path, false);
     defer sys.close(live.fd);
     const bytes = try fsx.readAll(gpa, live.fd, 16);
@@ -1318,6 +1503,9 @@ test "atomicWriteAt refuses an absolute name or a .. component" {
     try std.testing.expectError(error.NotFound, fsx.statAt(root, "x", false));
     try std.testing.expectError(error.InvalidArgument, atomicWriteAt(gpa, jail, abs, "no\n", 0o644));
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, abs, false));
+    _ = linux.symlinkat("../outside", jail, (try sys.z(&zb, "escape")).ptr);
+    try std.testing.expectError(error.NotDir, atomicWriteAt(gpa, jail, "escape/pwned", "no\n", 0o644));
+    try std.testing.expectError(error.NotFound, fsx.statAt(root, "outside/pwned", false));
 
     // `a..b` and `..x` are file names. `sub/metrics` is published in `sub`.
     const old_umask: u32 = @intCast(linux.syscall1(.umask, 0o077));
@@ -1590,41 +1778,26 @@ test "atomicWriteAtWhy names each failed step the way Python does" {
     Hook.fail_rename = true;
     try std.testing.expectError(error.Unexpected, atomicWriteAtWhy(gpa, dir, "metrics", "x\n", 0o644, &why));
     try std.testing.expectEqual(linux.E.IO, sys.last_errno);
-    try std.testing.expect(Hook.len > 0);
-    try Check.py(gpa, why.msg, "[Errno 5] Input/output error", Hook.saved(), "metrics");
+    try std.testing.expect(std.mem.startsWith(u8, why.msg, "[Errno 5] Input/output error: "));
+    try std.testing.expect(std.mem.endsWith(u8, why.msg, " -> 'metrics'"));
+    try std.testing.expect(std.mem.indexOf(u8, why.msg, ".tmp'") != null);
     try Check.bytes(gpa, dir, "metrics", "old\n");
     why.deinit(gpa);
     Hook.reset();
     try Check.temps(gpa, dir);
 
-    // 1: parent directory renamed away. 2: parent replaced with a /proc link.
-    var restore: u8 = 0;
-    defer {
-        if (restore == 2) _ = linux.unlinkat(dir, "sub", 0);
-        if (restore != 0) _ = linux.renameat(dir, "sub.hidden", dir, "sub");
-    }
-
+    // The parent fd is pinned before the rename, so a later name swap cannot
+    // aim the directory fsync at a different inode. The payload stays published.
     Hook.hide_parent = true;
-    restore = 1;
-    try std.testing.expectError(error.NotFound, atomicWriteAtWhy(gpa, dir, "sub/metrics", "second\n", 0o644, &why));
-    try std.testing.expectEqual(linux.E.NOENT, sys.last_errno);
-    try Check.py(gpa, why.msg, "[Errno 2] No such file or directory", "sub", null);
-    why.deinit(gpa);
+    try atomicWriteAtWhy(gpa, dir, "sub/metrics", "second\n", 0o644, &why);
+    try std.testing.expectEqualStrings("", why.msg);
     Hook.reset();
-    _ = linux.renameat(dir, "sub.hidden", dir, "sub");
-    restore = 0;
     try Check.bytes(gpa, dir, "sub/metrics", "second\n");
 
     Hook.proc_parent = true;
-    restore = 2;
-    try std.testing.expectError(error.InvalidArgument, atomicWriteAtWhy(gpa, dir, "sub/metrics", "sync\n", 0o644, &why));
-    try std.testing.expectEqual(linux.E.INVAL, sys.last_errno);
-    try Check.bare(why.msg, "[Errno 22] Invalid argument");
-    why.deinit(gpa);
+    try atomicWriteAtWhy(gpa, dir, "sub/metrics", "sync\n", 0o644, &why);
+    try std.testing.expectEqualStrings("", why.msg);
     Hook.reset();
-    _ = linux.unlinkat(dir, "sub", 0);
-    _ = linux.renameat(dir, "sub.hidden", dir, "sub");
-    restore = 0;
     try Check.bytes(gpa, dir, "sub/metrics", "sync\n");
     try Check.temps(gpa, dir);
     const sub = try fsx.openDir(dir, "sub", false);

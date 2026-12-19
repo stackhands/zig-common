@@ -166,44 +166,81 @@ pub const ShardInventory = struct {
     }
 
     /// Sort `modules` and `aliases` into canonical order and deduplicate exact
-    /// duplicate records in place.
-    pub fn canonicalize(self: *ShardInventory, gpa: Allocator) void {
+    /// duplicate records in place. Same module, version, and path with unequal
+    /// digests returns `error.ConflictingDigest` and frees nothing.
+    pub fn canonicalize(self: *ShardInventory, gpa: Allocator) Error!void {
         std.mem.sort(ModuleRecord, self.modules, {}, lessModuleRecord);
         if (self.modules.len > 1) {
-            var w: usize = 1;
-            for (self.modules[1..]) |rec| {
-                const prev = self.modules[w - 1];
+            for (self.modules[1..], 0..) |rec, i| {
+                const prev = self.modules[i];
                 if (std.mem.eql(u8, prev.module, rec.module) and
                     std.mem.eql(u8, prev.version, rec.version) and
-                    std.mem.eql(u8, prev.path, rec.path))
+                    std.mem.eql(u8, prev.path, rec.path) and
+                    !std.mem.eql(u8, prev.digest, rec.digest))
                 {
-                    rec.deinit(gpa);
-                    continue;
+                    return error.ConflictingDigest;
                 }
-                self.modules[w] = rec;
-                w += 1;
             }
-            if (w < self.modules.len) {
-                self.modules = gpa.realloc(self.modules, w) catch self.modules[0..w];
+
+            var survivors: usize = 1;
+            for (self.modules[1..], 0..) |rec, i| {
+                const prev = self.modules[i];
+                const same = std.mem.eql(u8, prev.module, rec.module) and
+                    std.mem.eql(u8, prev.version, rec.version) and
+                    std.mem.eql(u8, prev.path, rec.path);
+                if (!same) survivors += 1;
+            }
+            if (survivors < self.modules.len) {
+                const fresh = try gpa.alloc(ModuleRecord, survivors);
+                var w: usize = 0;
+                for (self.modules) |rec| {
+                    if (w > 0) {
+                        const prev = fresh[w - 1];
+                        if (std.mem.eql(u8, prev.module, rec.module) and
+                            std.mem.eql(u8, prev.version, rec.version) and
+                            std.mem.eql(u8, prev.path, rec.path))
+                        {
+                            rec.deinit(gpa);
+                            continue;
+                        }
+                    }
+                    fresh[w] = rec;
+                    w += 1;
+                }
+                const old = self.modules;
+                self.modules = fresh;
+                gpa.free(old);
             }
         }
 
         std.mem.sort(ModuleAlias, self.aliases, {}, lessModuleAlias);
         if (self.aliases.len > 1) {
-            var w: usize = 1;
-            for (self.aliases[1..]) |al| {
-                const prev = self.aliases[w - 1];
-                if (std.mem.eql(u8, prev.alias, al.alias) and
-                    std.mem.eql(u8, prev.full, al.full))
-                {
-                    al.deinit(gpa);
-                    continue;
-                }
-                self.aliases[w] = al;
-                w += 1;
+            var survivors: usize = 1;
+            for (self.aliases[1..], 0..) |al, i| {
+                const prev = self.aliases[i];
+                const same = std.mem.eql(u8, prev.alias, al.alias) and
+                    std.mem.eql(u8, prev.full, al.full);
+                if (!same) survivors += 1;
             }
-            if (w < self.aliases.len) {
-                self.aliases = gpa.realloc(self.aliases, w) catch self.aliases[0..w];
+            if (survivors < self.aliases.len) {
+                const fresh = try gpa.alloc(ModuleAlias, survivors);
+                var w: usize = 0;
+                for (self.aliases) |al| {
+                    if (w > 0) {
+                        const prev = fresh[w - 1];
+                        if (std.mem.eql(u8, prev.alias, al.alias) and
+                            std.mem.eql(u8, prev.full, al.full))
+                        {
+                            al.deinit(gpa);
+                            continue;
+                        }
+                    }
+                    fresh[w] = al;
+                    w += 1;
+                }
+                const old = self.aliases;
+                self.aliases = fresh;
+                gpa.free(old);
             }
         }
     }
@@ -214,7 +251,9 @@ fn lessModuleRecord(_: void, a: ModuleRecord, b: ModuleRecord) bool {
     if (mc != .eq) return mc == .lt;
     const vc = std.mem.order(u8, a.version, b.version);
     if (vc != .eq) return vc == .lt;
-    return std.mem.order(u8, a.path, b.path) == .lt;
+    const pc = std.mem.order(u8, a.path, b.path);
+    if (pc != .eq) return pc == .lt;
+    return std.mem.order(u8, a.digest, b.digest) == .lt;
 }
 
 fn lessModuleAlias(_: void, a: ModuleAlias, b: ModuleAlias) bool {
@@ -250,6 +289,7 @@ pub const Error = error{
     BadSignature,
     PublicKeyMismatch,
     PayloadDigestMismatch,
+    ConflictingDigest,
     OutOfMemory,
 } || sys.Error;
 
@@ -516,7 +556,7 @@ pub fn signingMessage(payload_sha256_hex: *const [64]u8) [signature_domain.len +
 
 /// Sign `inv` in place with `key_pair` under `signature_domain`.
 pub fn signInventory(gpa: Allocator, inv: *ShardInventory, key_pair: Ed25519.KeyPair) Error!void {
-    inv.canonicalize(gpa);
+    try inv.canonicalize(gpa);
     const payload = try canonicalPayloadJson(gpa, inv);
     defer gpa.free(payload);
 
@@ -586,12 +626,11 @@ pub fn verifyInventory(
 /// `"signature"` object, ending with `\n`). Caller owns the returned slice.
 pub fn serializeInventoryJson(gpa: Allocator, inv: *const ShardInventory) Allocator.Error![]u8 {
     const payload = try canonicalPayloadJson(gpa, inv);
-    errdefer gpa.free(payload);
+    defer gpa.free(payload);
     if (inv.signature == null) {
-        var out = try gpa.alloc(u8, payload.len + 1);
+        const out = try gpa.alloc(u8, payload.len + 1);
         @memcpy(out[0..payload.len], payload);
         out[payload.len] = '\n';
-        gpa.free(payload);
         return out;
     }
     const sb = inv.signature.?;
@@ -612,7 +651,6 @@ pub fn serializeInventoryJson(gpa: Allocator, inv: *const ShardInventory) Alloca
     try out.appendSlice(gpa, "\"}");
     try out.appendSlice(gpa, payload[split_at..]);
     try out.append(gpa, '\n');
-    gpa.free(payload);
     return out.toOwnedSlice(gpa);
 }
 
@@ -927,18 +965,48 @@ fn matchesOnlyFilter(filter: *const std.StringHashMapUnmanaged(void), module: []
     return false;
 }
 
+const max_walk_depth: u32 = 64;
+
+const DirIdent = struct {
+    dev: u64,
+    ino: u64,
+};
+
+/// A missing name, a symlink, or a non-regular dirent is skipped. Permission,
+/// I/O, and file-descriptor exhaustion stay errors so a scan cannot publish
+/// a partial tree.
+fn openSkipped(err: sys.Error) bool {
+    return switch (err) {
+        error.NotFound, error.NotDir, error.SymLink, error.IsDir, error.NotRegularFile, error.NameTooLong => true,
+        else => false,
+    };
+}
+
+fn noteDir(seen: *[max_walk_depth]DirIdent, seen_len: *u32, fd: sys.fd_t) Error!bool {
+    if (seen_len.* >= seen.len) return error.InvalidDocument;
+    const st = try fsx.fstat(fd);
+    if (!st.isDir()) return false;
+    const id = DirIdent{ .dev = st.dev, .ino = st.ino };
+    for (seen[0..seen_len.*]) |s| {
+        if (s.dev == id.dev and s.ino == id.ino) return false;
+    }
+    seen[seen_len.*] = id;
+    seen_len.* += 1;
+    return true;
+}
+
 fn isDirEntry(dir_fd: sys.fd_t, e: fsx.Entry, statx_flags: u32) bool {
     if (e.type == linux.DT.DIR) return true;
     if (e.type == linux.DT.REG or e.type == linux.DT.FIFO or e.type == linux.DT.SOCK or
-        e.type == linux.DT.CHR or e.type == linux.DT.BLK)
+        e.type == linux.DT.CHR or e.type == linux.DT.BLK or e.type == linux.DT.LNK)
     {
         return false;
     }
-    // DT.UNKNOWN or DT.LNK: resolve with statx (AT_STATX_DONT_SYNC on HPC FS).
+    // DT.UNKNOWN: stat the dirent itself. Do not follow a symlink.
     var stx: linux.Statx = undefined;
     var zbuf: [sys.path_max:0]u8 = undefined;
     const zname = sys.z(&zbuf, e.name) catch return false;
-    const rc = linux.statx(dir_fd, zname.ptr, statx_flags, .{ .TYPE = true }, &stx);
+    const rc = linux.statx(dir_fd, zname.ptr, statx_flags | linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &stx);
     if (linux.errno(rc) != .SUCCESS) return false;
     return (stx.mode & linux.S.IFMT) == linux.S.IFDIR;
 }
@@ -946,14 +1014,14 @@ fn isDirEntry(dir_fd: sys.fd_t, e: fsx.Entry, statx_flags: u32) bool {
 fn isRegEntry(dir_fd: sys.fd_t, e: fsx.Entry, statx_flags: u32) bool {
     if (e.type == linux.DT.REG) return true;
     if (e.type == linux.DT.DIR or e.type == linux.DT.FIFO or e.type == linux.DT.SOCK or
-        e.type == linux.DT.CHR or e.type == linux.DT.BLK)
+        e.type == linux.DT.CHR or e.type == linux.DT.BLK or e.type == linux.DT.LNK)
     {
         return false;
     }
     var stx: linux.Statx = undefined;
     var zbuf: [sys.path_max:0]u8 = undefined;
     const zname = sys.z(&zbuf, e.name) catch return false;
-    const rc = linux.statx(dir_fd, zname.ptr, statx_flags, .{ .TYPE = true }, &stx);
+    const rc = linux.statx(dir_fd, zname.ptr, statx_flags | linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true }, &stx);
     if (linux.errno(rc) != .SUCCESS) return false;
     return (stx.mode & linux.S.IFMT) == linux.S.IFREG;
 }
@@ -978,6 +1046,27 @@ fn walkModuleDir(
     mods: *std.ArrayList(ModuleRecord),
     als: *std.ArrayList(ModuleAlias),
 ) Error!void {
+    var seen: [max_walk_depth]DirIdent = undefined;
+    var seen_len: u32 = 0;
+    try walkModuleDirArmed(gpa, dir_fd, dir_buf, module_name, sub_prefix, statx_flags, only_filter, mods, als, &seen, &seen_len);
+}
+
+fn walkModuleDirArmed(
+    gpa: Allocator,
+    dir_fd: sys.fd_t,
+    dir_buf: []align(8) u8,
+    module_name: []const u8,
+    sub_prefix: []const u8,
+    statx_flags: u32,
+    only_filter: ?*const std.StringHashMapUnmanaged(void),
+    mods: *std.ArrayList(ModuleRecord),
+    als: *std.ArrayList(ModuleAlias),
+    seen: *[max_walk_depth]DirIdent,
+    seen_len: *u32,
+) Error!void {
+    if (!try noteDir(seen, seen_len, dir_fd)) return;
+    defer seen_len.* -= 1;
+
     var subdirs: std.ArrayList([]u8) = .empty;
     defer {
         for (subdirs.items) |s| gpa.free(s);
@@ -995,13 +1084,16 @@ fn walkModuleDir(
         var it = fsx.DirIter.initBorrowed(dir_fd, dir_buf);
         while (try it.next()) |e| {
             if (std.mem.eql(u8, e.name, ".modulerc.lua")) {
-                if (fsx.openRegularNoAtime(dir_fd, e.name, true)) |rf| {
+                if (fsx.openRegularNoAtime(dir_fd, e.name, false)) |rf| {
                     defer sys.close(rf.fd);
-                    if (fsx.readAll(gpa, rf.fd, 512 * 1024)) |text| {
-                        defer gpa.free(text);
-                        try parseModulercLua(gpa, text, als);
-                    } else |_| {}
-                } else |_| {}
+                    if (e.type == linux.DT.REG and rf.stat.ino != e.ino) continue;
+                    const text = fsx.readAll(gpa, rf.fd, 512 * 1024) catch |err| switch (err) {
+                        error.StreamTooLong => return error.InvalidDocument,
+                        else => |er| return er,
+                    };
+                    defer gpa.free(text);
+                    try parseModulercLua(gpa, text, als);
+                } else |err| if (!openSkipped(err)) return err;
                 continue;
             }
             // Skip hidden dotfiles (.version, .modulerc, .lmod*, etc.) and editor backups.
@@ -1041,13 +1133,23 @@ fn walkModuleDir(
             }
         }
 
-        // Open with O_NOATIME and SHA-256 hash directly via anchored FD.
-        const mf = fsx.openRegularNoAtime(dir_fd, name, true) catch {
+        // O_NOFOLLOW|O_NONBLOCK, then require the inode getdents recorded.
+        const mf = fsx.openRegularNoAtime(dir_fd, name, false) catch |err| {
             gpa.free(version);
-            continue;
+            if (openSkipped(err)) continue;
+            return err;
         };
         defer sys.close(mf.fd);
+        if (cand.ino != 0 and mf.stat.ino != cand.ino) {
+            gpa.free(version);
+            continue;
+        }
         const hex = try fsx.sha256Fd(mf.fd);
+        const after = try fsx.fstat(mf.fd);
+        if (after.ino != mf.stat.ino or after.size != mf.stat.size or !after.isReg()) {
+            gpa.free(version);
+            continue;
+        }
 
         var dig_buf: [7 + 64]u8 = undefined;
         @memcpy(dig_buf[0..7], "sha256:");
@@ -1073,14 +1175,17 @@ fn walkModuleDir(
     }
 
     for (subdirs.items) |sub_name| {
-        const sub_fd = fsx.openDir(dir_fd, sub_name, true) catch continue;
+        const sub_fd = fsx.openDir(dir_fd, sub_name, false) catch |err| {
+            if (openSkipped(err)) continue;
+            return err;
+        };
         defer sys.close(sub_fd);
         const next_prefix = if (sub_prefix.len == 0)
             try gpa.dupe(u8, sub_name)
         else
             try std.fmt.allocPrint(gpa, "{s}/{s}", .{ sub_prefix, sub_name });
         defer gpa.free(next_prefix);
-        try walkModuleDir(gpa, sub_fd, dir_buf, module_name, next_prefix, statx_flags, only_filter, mods, als);
+        try walkModuleDirArmed(gpa, sub_fd, dir_buf, module_name, next_prefix, statx_flags, only_filter, mods, als, seen, seen_len);
     }
 }
 
@@ -1122,19 +1227,25 @@ pub fn scanModulesDirs(gpa: Allocator, modules_dirs: []const []const u8, opts: S
 
         while (try top_it.next()) |e| {
             if (std.mem.eql(u8, e.name, ".modulerc.lua")) {
-                if (fsx.openRegularNoAtime(root_fd, e.name, true)) |rf| {
+                if (fsx.openRegularNoAtime(root_fd, e.name, false)) |rf| {
                     defer sys.close(rf.fd);
-                    if (fsx.readAll(gpa, rf.fd, 512 * 1024)) |text| {
-                        defer gpa.free(text);
-                        try parseModulercLua(gpa, text, &als);
-                    } else |_| {}
-                } else |_| {}
+                    if (e.type == linux.DT.REG and rf.stat.ino != e.ino) continue;
+                    const text = fsx.readAll(gpa, rf.fd, 512 * 1024) catch |err| switch (err) {
+                        error.StreamTooLong => return error.InvalidDocument,
+                        else => |er| return er,
+                    };
+                    defer gpa.free(text);
+                    try parseModulercLua(gpa, text, &als);
+                } else |err| if (!openSkipped(err)) return err;
                 continue;
             }
             if (e.name.len == 0 or e.name[0] == '.') continue;
             if (!isDirEntry(root_fd, e, statx_flags)) continue;
 
-            const mod_fd = fsx.openDir(root_fd, e.name, true) catch continue;
+            const mod_fd = fsx.openDir(root_fd, e.name, false) catch |err| {
+                if (openSkipped(err)) continue;
+                return err;
+            };
             defer sys.close(mod_fd);
             try walkModuleDir(gpa, mod_fd, sub_dir_buf, e.name, "", statx_flags, opts.only_filter, &mods, &als);
         }
@@ -1154,7 +1265,7 @@ pub fn scanModulesDirs(gpa: Allocator, modules_dirs: []const []const u8, opts: S
         .modules = try mods.toOwnedSlice(gpa),
         .aliases = try als.toOwnedSlice(gpa),
     };
-    inv.canonicalize(gpa);
+    try inv.canonicalize(gpa);
     return inv;
 }
 
@@ -1216,20 +1327,21 @@ pub fn writeShardInventory(gpa: Allocator, out_dir: []const u8, inv: *const Shar
         @as(linux.mode_t, 0o644),
     });
     const tmp_fd: sys.fd_t = @intCast(open_rc);
-    errdefer {
-        sys.close(tmp_fd);
+    var published = false;
+    defer sys.close(tmp_fd);
+    errdefer if (!published) {
         _ = linux.unlinkat(target_fd, ztmp.ptr, 0);
-    }
+    };
 
     try sys.writeAll(tmp_fd, bytes);
     // Guarantee world-readable mode even under umask 0027/0077 on build nodes.
     _ = try sys.call(linux.fchmod, .{ tmp_fd, @as(linux.mode_t, 0o644) });
     _ = try sys.call(linux.fsync, .{tmp_fd});
-    sys.close(tmp_fd);
 
     var zfinal_buf: [sys.path_max:0]u8 = undefined;
     const zfinal = try sys.z(&zfinal_buf, final_name);
     _ = try sys.call(linux.renameat, .{ target_fd, ztmp.ptr, target_fd, zfinal.ptr });
+    published = true;
     _ = linux.fsync(target_fd);
 
     const trimmed_out = std.mem.trimEnd(u8, out_dir, "/");
@@ -1333,9 +1445,10 @@ pub fn parseTargetsToml(gpa: Allocator, text: []const u8) Allocator.Error![]Targ
                         try parts.append(gpa, s);
                     }
                 }
+                const next = try parts.toOwnedSlice(gpa);
                 for (out.items[idx].partitions) |p| gpa.free(p);
                 if (out.items[idx].partitions.len > 0) gpa.free(out.items[idx].partitions);
-                out.items[idx].partitions = try parts.toOwnedSlice(gpa);
+                out.items[idx].partitions = next;
             }
         }
     }
@@ -1370,14 +1483,22 @@ fn loadJsonFile(
     full_path: []const u8,
     opts: LoadOptions,
     out: *std.ArrayList(ShardInventory),
+    d_type: u8,
+    d_ino: u64,
 ) Error!void {
-    const f = try fsx.openRegular(dir_fd, name, true);
+    const f = fsx.openRegular(dir_fd, name, false) catch |err| {
+        if (openSkipped(err)) return;
+        return err;
+    };
     defer sys.close(f.fd);
+    if (d_type == linux.DT.REG and f.stat.ino != d_ino) return error.InvalidDocument;
     const bytes = fsx.readAll(gpa, f.fd, 64 * 1024 * 1024) catch |err| switch (err) {
         error.StreamTooLong => return error.InvalidDocument,
         else => |e| return e,
     };
     defer gpa.free(bytes);
+    const after = try fsx.fstat(f.fd);
+    if (after.ino != f.stat.ino or after.size != f.stat.size or !after.isReg()) return error.InvalidDocument;
 
     var inv = try parseInventoryJson(gpa, bytes, full_path);
     errdefer inv.deinit(gpa);
@@ -1415,7 +1536,7 @@ pub fn loadInventoryDir(gpa: Allocator, inventory_dir: []const u8, opts: LoadOpt
     const trimmed_root = std.mem.trimEnd(u8, inventory_dir, "/");
 
     // 1. Check `<inventory_dir>/shards` if present.
-    if (fsx.openDir(root_fd, "shards", true)) |shards_fd| {
+    if (fsx.openDir(root_fd, "shards", false)) |shards_fd| {
         defer sys.close(shards_fd);
         var s_it = try fsx.DirIter.init(gpa, shards_fd);
         defer s_it.deinit(gpa);
@@ -1424,7 +1545,10 @@ pub fn loadInventoryDir(gpa: Allocator, inventory_dir: []const u8, opts: LoadOpt
             if (e.name.len == 0 or e.name[0] == '.') continue;
             if (isDirEntry(shards_fd, e, statx_flags)) {
                 if (!targetWanted(opts.targets_filter, e.name)) continue;
-                const t_fd = fsx.openDir(shards_fd, e.name, true) catch continue;
+                const t_fd = fsx.openDir(shards_fd, e.name, false) catch |err| {
+                    if (openSkipped(err)) continue;
+                    return err;
+                };
                 defer sys.close(t_fd);
                 var t_it = try fsx.DirIter.init(gpa, t_fd);
                 defer t_it.deinit(gpa);
@@ -1433,15 +1557,15 @@ pub fn loadInventoryDir(gpa: Allocator, inventory_dir: []const u8, opts: LoadOpt
                     if (!isRegEntry(t_fd, te, statx_flags)) continue;
                     const fp = try std.fmt.allocPrint(gpa, "{s}/shards/{s}/{s}", .{ trimmed_root, e.name, te.name });
                     defer gpa.free(fp);
-                    try loadJsonFile(gpa, t_fd, te.name, fp, opts, &out);
+                    try loadJsonFile(gpa, t_fd, te.name, fp, opts, &out, te.type, te.ino);
                 }
             } else if (std.mem.endsWith(u8, e.name, ".json") and isRegEntry(shards_fd, e, statx_flags)) {
                 const fp = try std.fmt.allocPrint(gpa, "{s}/shards/{s}", .{ trimmed_root, e.name });
                 defer gpa.free(fp);
-                try loadJsonFile(gpa, shards_fd, e.name, fp, opts, &out);
+                try loadJsonFile(gpa, shards_fd, e.name, fp, opts, &out, e.type, e.ino);
             }
         }
-    } else |_| {}
+    } else |err| if (!openSkipped(err)) return err;
 
     // 2. Also pick up any top-level `*.json` shard inventories.
     var r_it = try fsx.DirIter.init(gpa, root_fd);
@@ -1451,7 +1575,7 @@ pub fn loadInventoryDir(gpa: Allocator, inventory_dir: []const u8, opts: LoadOpt
         if (!isRegEntry(root_fd, e, statx_flags)) continue;
         const fp = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ trimmed_root, e.name });
         defer gpa.free(fp);
-        try loadJsonFile(gpa, root_fd, e.name, fp, opts, &out);
+        try loadJsonFile(gpa, root_fd, e.name, fp, opts, &out, e.type, e.ino);
     }
 
     return out.toOwnedSlice(gpa);
@@ -1606,10 +1730,43 @@ fn matchesQuery(
     return strEq(module, query, cs);
 }
 
+fn rfc3339Frac(ts: []const u8) u32 {
+    if (ts.len < 21 or ts[19] != '.') return 0;
+    var n: u32 = 0;
+    var scale: u32 = 100_000_000;
+    var i: usize = 20;
+    while (i + 1 < ts.len and scale > 0) : (i += 1) {
+        const c = ts[i];
+        if (!std.ascii.isDigit(c)) break;
+        n += @as(u32, c - '0') * scale;
+        scale /= 10;
+    }
+    return n;
+}
+
+fn preferWhereHit(hit: TargetHit, existing: TargetHit) bool {
+    const hit_ts = parseRfc3339Utc(hit.generated_at);
+    const old_ts = parseRfc3339Utc(existing.generated_at);
+    if (hit_ts) |hs| {
+        if (old_ts) |os| {
+            if (hs != os) return hs > os;
+            const hf = rfc3339Frac(hit.generated_at);
+            const of = rfc3339Frac(existing.generated_at);
+            if (hf != of) return hf > of;
+        } else return true;
+    } else if (old_ts != null) return false;
+    const shard_ord = std.mem.order(u8, hit.shard, existing.shard);
+    if (shard_ord != .eq) return shard_ord == .gt;
+    const path_ord = std.mem.order(u8, hit.path, existing.path);
+    if (path_ord != .eq) return path_ord == .gt;
+    return std.mem.order(u8, hit.digest, existing.digest) == .gt;
+}
+
 /// Answer `where <query>` over a set of loaded `shards` and optional `target_map`.
 ///
-/// Multiple shards for the same target are merged with newest `generated_at`
-/// winning per `(target, module, version)`. Modules in `noarch` shards are
+/// Multiple shards for the same target are merged with the newest parsed
+/// RFC3339 `generated_at` winning per `(target, module, version)`, then the
+/// fractional second, then the shard name. Modules in `noarch` shards are
 /// marked `is_noarch = true` (available on every target, `missing_targets = &.{}`).
 pub fn queryWhere(
     gpa: Allocator,
@@ -1706,9 +1863,7 @@ pub fn queryWhere(
             var replaced = false;
             for (gop.value_ptr.hits.items) |*existing| {
                 if (std.mem.eql(u8, existing.target, hit.target)) {
-                    if (std.mem.order(u8, hit.generated_at, existing.generated_at) != .lt) {
-                        existing.* = hit;
-                    }
+                    if (preferWhereHit(hit, existing.*)) existing.* = hit;
                     replaced = true;
                     break;
                 }
@@ -2041,4 +2196,143 @@ test "parseTargetsToml reads labels, trees, and partitions" {
     try std.testing.expectEqualStrings("AMD Zen 2", infos[0].label);
     try std.testing.expectEqual(@as(usize, 2), infos[0].partitions.len);
     try std.testing.expectEqualStrings("gpu_h", infos[1].partitions[1]);
+}
+
+test "canonicalize rejects conflicting digests and collapses exact duplicates" {
+    const gpa = std.testing.allocator;
+    var same_buf: [71]u8 = undefined;
+    @memcpy(same_buf[0..7], "sha256:");
+    @memset(same_buf[7..], 'a');
+    const same = &same_buf;
+    var other_buf: [71]u8 = undefined;
+    @memcpy(other_buf[0..7], "sha256:");
+    @memset(other_buf[7..], 'b');
+    const other = &other_buf;
+
+    var dup = try gpa.alloc(ModuleRecord, 2);
+    dup[0] = try (ModuleRecord{ .module = "m", .version = "1", .path = "m/1.lua", .digest = same }).clone(gpa);
+    dup[1] = try (ModuleRecord{ .module = "m", .version = "1", .path = "m/1.lua", .digest = same }).clone(gpa);
+    var inv = ShardInventory{
+        .schema = schema_version,
+        .target = "t",
+        .shard = "s",
+        .scope = .arch,
+        .tree = "tree",
+        .generated_at = "2026-12-15T10:00:00Z",
+        .producer = "p",
+        .modules = dup,
+        .aliases = try gpa.alloc(ModuleAlias, 0),
+    };
+    defer {
+        for (inv.modules) |m| m.deinit(gpa);
+        gpa.free(inv.modules);
+        gpa.free(inv.aliases);
+    }
+    try inv.canonicalize(gpa);
+    try std.testing.expectEqual(@as(usize, 1), inv.modules.len);
+
+    var clash = try gpa.alloc(ModuleRecord, 2);
+    clash[0] = try (ModuleRecord{ .module = "m", .version = "1", .path = "m/1.lua", .digest = same }).clone(gpa);
+    clash[1] = try (ModuleRecord{ .module = "m", .version = "1", .path = "m/1.lua", .digest = other }).clone(gpa);
+    var bad = inv;
+    bad.modules = clash;
+    defer {
+        for (bad.modules) |m| m.deinit(gpa);
+        gpa.free(bad.modules);
+    }
+    try std.testing.expectError(error.ConflictingDigest, bad.canonicalize(gpa));
+}
+
+test "queryWhere orders generated_at by parsed time, not raw bytes" {
+    const gpa = std.testing.allocator;
+    var dig_buf: [71]u8 = undefined;
+    @memcpy(dig_buf[0..7], "sha256:");
+    @memset(dig_buf[7..], 'a');
+    const dig = &dig_buf;
+    var early = [_]ModuleRecord{.{ .module = "foo", .version = "1", .path = "foo/1.lua", .digest = dig }};
+    var late = [_]ModuleRecord{.{ .module = "foo", .version = "1", .path = "foo/1.lua", .digest = dig }};
+    const shards = [_]ShardInventory{
+        .{
+            .schema = schema_version,
+            .target = "zen",
+            .shard = "lexicographically-later",
+            .scope = .arch,
+            .tree = "/tree",
+            .generated_at = "2026-12-15T10:00:00Z",
+            .producer = "p",
+            .modules = &early,
+            .aliases = &.{},
+        },
+        .{
+            .schema = schema_version,
+            .target = "zen",
+            .shard = "fraction",
+            .scope = .arch,
+            .tree = "/tree",
+            .generated_at = "2026-12-15T10:00:00.5Z",
+            .producer = "p",
+            .modules = &late,
+            .aliases = &.{},
+        },
+    };
+    var qr = try queryWhere(gpa, &shards, &.{}, "foo", .{});
+    defer qr.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), qr.entries.len);
+    try std.testing.expectEqualStrings("fraction", qr.entries[0].hits[0].shard);
+}
+
+test "a repeated partitions key replaces the previous list" {
+    const gpa = std.testing.allocator;
+    const text =
+        \\[targets.zen]
+        \\partitions = ["cpu", "fat"]
+        \\partitions = ["gpu"]
+    ;
+    const infos = try parseTargetsToml(gpa, text);
+    defer {
+        for (infos) |ti| ti.deinit(gpa);
+        gpa.free(infos);
+    }
+    try std.testing.expectEqual(@as(usize, 1), infos[0].partitions.len);
+    try std.testing.expectEqualStrings("gpu", infos[0].partitions[0]);
+}
+
+test "scanModulesDirs does not follow a module symlink or a directory cycle" {
+    const gpa = std.testing.allocator;
+    const scratch = try @import("test_support.zig").ScratchDir.init(gpa, "inv-nofollow");
+    defer scratch.deinit();
+    const all = try std.fmt.allocPrint(gpa, "{s}/modules/all", .{scratch.path});
+    defer gpa.free(all);
+    const root = try std.fmt.allocPrint(gpa, "{s}/demo", .{all});
+    defer gpa.free(root);
+    try atomic.makedirs(root);
+    const dir = try fsx.openDir(fsx.cwd, root, false);
+    defer sys.close(dir);
+    {
+        var zbuf: [sys.path_max:0]u8 = undefined;
+        const zname = try sys.z(&zbuf, "1.0.lua");
+        const fd = try sys.openat(dir, zname, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+        defer sys.close(fd);
+        try sys.writeAll(fd, "help([[real]])\n");
+    }
+    {
+        var zlink: [sys.path_max:0]u8 = undefined;
+        const link = try sys.z(&zlink, "evil.lua");
+        var ztgt: [sys.path_max:0]u8 = undefined;
+        const tgt = try sys.z(&ztgt, "1.0.lua");
+        _ = try sys.call(linux.symlinkat, .{ tgt.ptr, dir, link.ptr });
+        var zloop: [sys.path_max:0]u8 = undefined;
+        const loop = try sys.z(&zloop, "loop");
+        var zdot: [sys.path_max:0]u8 = undefined;
+        const dot = try sys.z(&zdot, ".");
+        _ = try sys.call(linux.symlinkat, .{ dot.ptr, dir, loop.ptr });
+    }
+    var inv = try scanModulesDirs(gpa, &.{all}, .{
+        .target = "zen",
+        .shard = "s",
+        .generated_at = "2026-12-15T10:00:00Z",
+    });
+    defer inv.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), inv.modules.len);
+    try std.testing.expectEqualStrings("1.0", inv.modules[0].version);
 }

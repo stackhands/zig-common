@@ -2,6 +2,15 @@
 
 <!-- towncrier release notes start -->
 
+## 0.22.3 (2026-12-19)
+
+### Security
+
+- Harden kernel and filesystem primitives across `uring`, `landlock`, `userns`, `mount`, `mountinfo`, `fsprofile`, `sys`, `cli`, `anchor`, `proc`, and `fsx` (`openat2` symlink/magiclink containment, `AT_NO_AUTOMOUNT`, fail-closed `no_xdev`, tree-copy cycle/mount/depth caps, inode-pinned `chmod`/`anchor`, and `SIGPIPE`/`EAGAIN` safety).
+- Harden atomic state and archival primitives across `dirseal` (version 2 dev/ino journals and full ACL round-trip checks), `swap` (nonce-backed `.swap-intent` idempotent retries and parent pinning), `atomic` (`O_TMPFILE`/random temp publish and `O_DIRECTORY|O_NOFOLLOW` component walks), `state` (`O_NOFOLLOW` lock walks, `03770` group roots, `F_OFD_SETLK`), `syslog` (RFC 5424 and journald field validation), and `logs` (`RENAME_NOREPLACE` + inode-verified source unlink).
+- Harden parsers and relocation helpers across `toml` (arena-owned strings and nesting caps), `elf`/`elfinfo` (overlapping `PT_LOAD` and `PT_DYNAMIC` offset verification, truncated section/dynsym checks), `inventory` (`O_NOFOLLOW|O_NONBLOCK`, cycle/depth caps, RFC 3339 ordering), `relocate` (safe `.dynstr` bounds and inode-verified publish), and `argparse` (single-owner option tails and parent-policy enforcement).
+
+
 ## 0.22.2 (2026-12-17)
 
 ### Documentation

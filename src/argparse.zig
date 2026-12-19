@@ -878,6 +878,41 @@ const ClusterItem = struct {
     explicit: ?[]const u8 = null,
 };
 
+fn fixedPositionals(spec: *const CommandSpec) usize {
+    var n: usize = 0;
+    for (spec.positionals) |p| {
+        switch (p.arity) {
+            .required_one, .optional_one => n += 1,
+            else => {},
+        }
+    }
+    return n;
+}
+
+fn enforceRemainderChoices(
+    gpa: Allocator,
+    spec: *const CommandSpec,
+    tokens: []const []const u8,
+) Allocator.Error!?ParseOutcome {
+    var rem: ?PositionalSpec = null;
+    for (spec.positionals) |p| {
+        if (p.arity == .remainder) rem = p;
+    }
+    const allowed = (rem orelse return null).choices orelse return null;
+    for (tokens) |tok| {
+        var ok = false;
+        for (allowed) |c| if (std.mem.eql(u8, c, tok)) {
+            ok = true;
+        };
+        if (ok) continue;
+        const detail = try types.formatChoicesDetail(gpa, tok, allowed);
+        defer gpa.free(detail);
+        const name = (rem orelse return null).name;
+        return try makeError(gpa, spec, .{ .invalid_value = .{ .name = name, .value = tok } }, "argument {s}: {s}", .{ name, detail });
+    }
+    return null;
+}
+
 fn hasRemainder(spec: *const CommandSpec) bool {
     for (spec.positionals) |p| if (p.arity == .remainder) return true;
     return false;
@@ -1227,12 +1262,29 @@ fn parseCommand(
                 sub_index = i + 1;
                 break;
             }
-            if (is_remainder) {
+            if (is_remainder and pos.items.len >= fixedPositionals(spec)) {
+                if (try enforceRemainderChoices(gpa, spec, argv[i..])) |err_out| {
+                    gpa.free(opt_seen);
+                    gpa.free(opt_values);
+                    own_state = false;
+                    return err_out;
+                }
                 remainder = argv[i..];
                 break;
             }
             try leftovers.append(gpa, .{ .token = "--", .is_positional = false, .is_separator = true, .argv_index = i });
             for (argv[i + 1 ..], 0..) |p, pi| {
+                if (is_remainder and pos.items.len >= fixedPositionals(spec)) {
+                    const rest = argv[i + 1 + pi ..];
+                    if (try enforceRemainderChoices(gpa, spec, rest)) |err_out| {
+                        gpa.free(opt_seen);
+                        gpa.free(opt_values);
+                        own_state = false;
+                        return err_out;
+                    }
+                    remainder = rest;
+                    break;
+                }
                 if (p.len == 0 and ignoresEmptyAt(spec, pos.items.len)) continue;
                 if (spec.policy.fail_fast and spec.policy.unknown != .ignore) {
                     if (max_fixed_pos) |max_p| if (pos.items.len >= max_p) {
@@ -1260,7 +1312,10 @@ fn parseCommand(
                 var items: std.ArrayList(ClusterItem) = .empty;
                 defer items.deinit(gpa);
                 var unknown_tail: ?[]u8 = null;
-                errdefer if (unknown_tail) |t| gpa.free(t);
+                errdefer if (unknown_tail) |t| {
+                    unknown_tail = null;
+                    gpa.free(t);
+                };
 
                 var cur_slice: []const u8 = arg;
                 var cluster_err: ?ParseOutcome = null;
@@ -1313,7 +1368,10 @@ fn parseCommand(
                     cur_slice = cur_slice[1..];
                 }
                 if (cluster_err) |err_out| {
-                    if (unknown_tail) |t| gpa.free(t);
+                    if (unknown_tail) |t| {
+                        unknown_tail = null;
+                        gpa.free(t);
+                    }
                     gpa.free(opt_seen);
                     gpa.free(opt_values);
                     own_state = false;
@@ -1324,7 +1382,10 @@ fn parseCommand(
                         switch (it.target) {
                             .help => {
                                 if (spec.policy.special_action == .immediate_exit) {
-                                    if (unknown_tail) |t| gpa.free(t);
+                                    if (unknown_tail) |t| {
+                                        unknown_tail = null;
+                                        gpa.free(t);
+                                    }
                                     gpa.free(opt_seen);
                                     gpa.free(opt_values);
                                     own_state = false;
@@ -1336,7 +1397,10 @@ fn parseCommand(
                                 const o = spec.options[k];
                                 if (o.kind == .flag) {
                                     if (findMutexConflict(spec, opt_seen, k)) |conflict_idx| {
-                                        if (unknown_tail) |t| gpa.free(t);
+                                        if (unknown_tail) |t| {
+                                            unknown_tail = null;
+                                            gpa.free(t);
+                                        }
                                         gpa.free(opt_seen);
                                         gpa.free(opt_values);
                                         own_state = false;
@@ -1356,7 +1420,10 @@ fn parseCommand(
                                     val = "";
                                     supplied_val = false;
                                 } else {
-                                    if (unknown_tail) |t| gpa.free(t);
+                                    if (unknown_tail) |t| {
+                                        unknown_tail = null;
+                                        gpa.free(t);
+                                    }
                                     const disp = try formatOptionDisplay(gpa, o);
                                     defer gpa.free(disp);
                                     gpa.free(opt_seen);
@@ -1366,7 +1433,10 @@ fn parseCommand(
                                 }
                                 if (supplied_val) {
                                     if (try checkOptionValueAllowed(gpa, spec, o, val)) |err_out| {
-                                        if (unknown_tail) |t| gpa.free(t);
+                                        if (unknown_tail) |t| {
+                                            unknown_tail = null;
+                                            gpa.free(t);
+                                        }
                                         gpa.free(opt_seen);
                                         gpa.free(opt_values);
                                         own_state = false;
@@ -1374,14 +1444,20 @@ fn parseCommand(
                                     }
                                 }
                                 if (try validateOptionValue(gpa, spec, o, val)) |err_out| {
-                                    if (unknown_tail) |t| gpa.free(t);
+                                    if (unknown_tail) |t| {
+                                        unknown_tail = null;
+                                        gpa.free(t);
+                                    }
                                     gpa.free(opt_seen);
                                     gpa.free(opt_values);
                                     own_state = false;
                                     return err_out;
                                 }
                                 if (findMutexConflict(spec, opt_seen, k)) |conflict_idx| {
-                                    if (unknown_tail) |t| gpa.free(t);
+                                    if (unknown_tail) |t| {
+                                        unknown_tail = null;
+                                        gpa.free(t);
+                                    }
                                     gpa.free(opt_seen);
                                     gpa.free(opt_values);
                                     own_state = false;
@@ -1398,6 +1474,7 @@ fn parseCommand(
                     }
                     if (unknown_tail) |t| {
                         if (spec.policy.fail_fast and spec.policy.unknown == .collect) {
+                            unknown_tail = null;
                             defer gpa.free(t);
                             gpa.free(opt_seen);
                             gpa.free(opt_values);
@@ -1405,6 +1482,7 @@ fn parseCommand(
                             return try makeUnrecognizedError(gpa, top_spec, t, t.len, false);
                         }
                         try scratch.append(gpa, t);
+                        unknown_tail = null;
                         try leftovers.append(gpa, .{ .token = t, .is_positional = false, .argv_index = i });
                     }
                     continue;
@@ -1630,7 +1708,13 @@ fn parseCommand(
                 sub_index = i;
                 break;
             }
-            if (is_remainder) {
+            if (is_remainder and pos.items.len >= fixedPositionals(spec)) {
+                if (try enforceRemainderChoices(gpa, spec, argv[i..])) |err_out| {
+                    gpa.free(opt_seen);
+                    gpa.free(opt_values);
+                    own_state = false;
+                    return err_out;
+                }
                 remainder = argv[i..];
                 break;
             }
@@ -1733,12 +1817,68 @@ fn parseCommand(
         switch (sub_outcome) {
             .ok => |sub_parsed| {
                 const sub_ptr = try gpa.create(Parsed);
-                errdefer {
-                    var tmp = sub_parsed;
+                var child_live = false;
+                errdefer if (child_live) {
+                    var tmp = sub_ptr.*;
                     tmp.deinit(gpa);
                     gpa.destroy(sub_ptr);
-                }
+                };
                 sub_ptr.* = sub_parsed;
+                child_live = true;
+                var missing_names: std.ArrayList([]u8) = .empty;
+                defer {
+                    for (missing_names.items) |m| gpa.free(m);
+                    missing_names.deinit(gpa);
+                }
+                var first_missing: ?[]const u8 = null;
+                for (spec.options, 0..) |o, oi| {
+                    if (o.required and !o.has_default and !opt_seen[oi]) {
+                        if (first_missing == null) first_missing = o.name;
+                        try missing_names.append(gpa, try formatOptionDisplay(gpa, o));
+                    }
+                }
+                var req_pos_count: usize = 0;
+                for (spec.positionals) |p| {
+                    if (p.arity == .required_one or p.arity == .one_or_more) {
+                        if (pos.items.len <= req_pos_count) {
+                            if (first_missing == null) first_missing = p.name;
+                            try missing_names.append(gpa, try gpa.dupe(u8, p.name));
+                        }
+                        req_pos_count += 1;
+                    }
+                }
+                if (missing_names.items.len > 0) {
+                    var joined: std.ArrayList(u8) = .empty;
+                    defer joined.deinit(gpa);
+                    for (missing_names.items, 0..) |m, mi| {
+                        if (mi > 0) try joined.appendSlice(gpa, ", ");
+                        try joined.appendSlice(gpa, m);
+                    }
+                    child_live = false;
+                    var dropped = sub_ptr.*;
+                    dropped.deinit(gpa);
+                    gpa.destroy(sub_ptr);
+                    gpa.free(opt_seen);
+                    gpa.free(opt_values);
+                    own_state = false;
+                    return try makeError(gpa, spec, .{ .missing_required = first_missing.? }, "the following arguments are required: {s}", .{joined.items});
+                }
+                if (spec.policy.unknown != .ignore) {
+                    const variadic = hasVariadicPositional(spec);
+                    const pos_slots = nonRemainderPositionals(spec);
+                    const consumed_pos = if (variadic) pos.items.len else @min(pos.items.len, pos_slots);
+                    const keep_sep = !variadic and pos_slots == 0 and !is_remainder;
+                    if (try checkUnrecognized(gpa, top_spec, top_extra, leftovers.items, consumed_pos, keep_sep, variadic)) |err_out| {
+                        child_live = false;
+                        var dropped = sub_ptr.*;
+                        dropped.deinit(gpa);
+                        gpa.destroy(sub_ptr);
+                        gpa.free(opt_seen);
+                        gpa.free(opt_values);
+                        own_state = false;
+                        return err_out;
+                    }
+                }
                 var parsed = try buildParsedState(gpa, spec, opt_seen, opt_values, opt_lists, &pos, remainder, help_requested, version_requested);
                 own_state = false;
                 parsed.subcommand_name = sub.name;

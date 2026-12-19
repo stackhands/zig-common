@@ -86,6 +86,57 @@ pub fn mountSetattr(dir: fsx.fd_t, path: [:0]const u8, at_flags: u32, attr: *con
     }
 }
 
+fn openNoFollowDir(dir: fsx.fd_t, path: [:0]const u8) sys.Error!fsx.fd_t {
+    const flags: linux.O = .{
+        .PATH = true,
+        .CLOEXEC = true,
+        .DIRECTORY = true,
+        .NOFOLLOW = true,
+    };
+    const fd_arg: linux.syscall_arg_t = @as(u32, @bitCast(dir));
+    while (true) {
+        const rc = linux.syscall4(
+            .openat,
+            fd_arg,
+            @intFromPtr(path.ptr),
+            @as(u32, @bitCast(flags)),
+            0,
+        );
+        switch (linux.errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            else => {
+                _ = try sys.result(rc);
+                return error.Unexpected;
+            },
+        }
+    }
+}
+
+fn moveMountFdToFd(from_fd: fsx.fd_t, to_fd: fsx.fd_t) sys.Error!void {
+    const from_arg: linux.syscall_arg_t = @as(u32, @bitCast(from_fd));
+    const to_arg: linux.syscall_arg_t = @as(u32, @bitCast(to_fd));
+    const empty: [*:0]const u8 = "";
+    while (true) {
+        const rc = linux.syscall5(
+            .move_mount,
+            from_arg,
+            @intFromPtr(empty),
+            to_arg,
+            @intFromPtr(empty),
+            MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
+        );
+        switch (linux.errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => {
+                _ = try sys.result(rc);
+                return error.Unexpected;
+            },
+        }
+    }
+}
+
 /// Attach a detached mount descriptor `from_fd` onto `to_dir/to_path`.
 pub fn moveMountFromFd(from_fd: fsx.fd_t, to_dir: fsx.fd_t, to_path: [:0]const u8) sys.Error!void {
     const from_arg: linux.syscall_arg_t = @as(u32, @bitCast(from_fd));
@@ -122,9 +173,14 @@ pub fn moveMountFromFd(from_fd: fsx.fd_t, to_dir: fsx.fd_t, to_path: [:0]const u
 pub fn bindReadonlyDetached(src: [:0]const u8, dst: [:0]const u8) sys.Error!void {
     const mfd = try openTreeClone(fsx.cwd, src, true);
     defer sys.close(mfd);
-    const attr: MountAttr = .{ .attr_set = MOUNT_ATTR_RDONLY };
+    const attr: MountAttr = .{
+        .attr_set = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV,
+        .propagation = linux.MS.PRIVATE,
+    };
     try mountSetattr(mfd, "", linux.AT.EMPTY_PATH | linux.AT.RECURSIVE, &attr);
-    try moveMountFromFd(mfd, fsx.cwd, dst);
+    const dst_fd = try openNoFollowDir(fsx.cwd, dst);
+    defer sys.close(dst_fd);
+    try moveMountFdToFd(mfd, dst_fd);
 }
 
 test "mount API ABI constants and unprivileged error mapping" {
@@ -136,5 +192,20 @@ test "mount API ABI constants and unprivileged error mapping" {
         sys.close(fd);
     } else |err| {
         try std.testing.expect(err == error.AccessDenied or err == error.Unsupported or err == error.InvalidArgument);
+    }
+}
+
+test "a symlink is not a bind destination" {
+    const gpa = std.testing.allocator;
+    const scratch = try @import("test_support.zig").ScratchDir.init(gpa, "mount-nofollow");
+    defer scratch.deinit();
+    _ = try sys.call(linux.mkdirat, .{ scratch.fd, "real", @as(linux.mode_t, 0o755) });
+    _ = try sys.call(linux.symlinkat, .{ "real", scratch.fd, "link" });
+    const opened = openNoFollowDir(scratch.fd, "link");
+    if (opened) |fd| {
+        sys.close(fd);
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expect(err == error.SymLink or err == error.NotDir);
     }
 }

@@ -45,7 +45,7 @@ pub const Slot = union(enum) {
 };
 
 /// `Changed` means a name moved before the call finished. `Torn` means
-/// an exchange returned and the inodes were not the ones recorded.
+/// a rename returned and the inodes were not the ones recorded.
 /// Other errors are `atomic.Error`.
 pub const Error = error{ Changed, Torn } || atomic.Error;
 
@@ -79,6 +79,7 @@ threadlocal var before_commit_hook: if (replaceable) ?NameHook else void = if (r
 threadlocal var planted_buf: [255]u8 = undefined;
 threadlocal var planted_len: usize = 0;
 threadlocal var after_exchange_hook: if (replaceable) ?NameHook else void = if (replaceable) null else {};
+threadlocal var after_noreplace_hook: if (replaceable) ?NameHook else void = if (replaceable) null else {};
 
 const FstatHook = *const fn (fd_t) sys.Error!void;
 threadlocal var fstat_hook: if (replaceable) ?FstatHook else void = if (replaceable) null else {};
@@ -101,6 +102,13 @@ pub fn setBeforeCommit(hook: ?NameHook) void {
 pub fn setAfterExchange(hook: ?NameHook) void {
     if (comptime !replaceable) return;
     after_exchange_hook = hook;
+}
+
+/// A test runs this after `RENAME_NOREPLACE` returns and before the inode
+/// check, in `commitRename` and in noreplace undo. A release build has no hook.
+pub fn setAfterNoreplace(hook: ?NameHook) void {
+    if (comptime !replaceable) return;
+    after_noreplace_hook = hook;
 }
 
 /// A test runs this instead of `fstat` on a directory `open` has just
@@ -587,7 +595,9 @@ pub const Log = struct {
     }
 
     /// Put landed renames back, last first. A name whose inode is not the
-    /// recorded one is left in place and this returns `Changed`.
+    /// recorded one is left in place and this returns `Changed`. A noreplace
+    /// or exchange whose syscall landed a different inode returns `Torn`
+    /// and is left on the log.
     pub fn undo(self: *Log) Error!void {
         while (self.items.items.len > 0) {
             const item = self.items.items[self.items.items.len - 1];
@@ -613,7 +623,19 @@ fn undoOne(item: Landed) Error!void {
     const at_src = try slotAt(item.src_dir, item.src_name);
     if (!at_src.eql(item.src_after)) return error.Changed;
     switch (item.how) {
-        .noreplace => try renameFlag(item.dst_dir, item.dst_name, item.src_dir, item.src_name, .{ .NOREPLACE = true }),
+        .noreplace => {
+            try renameFlag(item.dst_dir, item.dst_name, item.src_dir, item.src_name, .{ .NOREPLACE = true });
+            if (comptime replaceable) if (after_noreplace_hook) |hook| hook(item.src_dir, item.src_name);
+            // Success only means `src` was absent. The inode that moved has
+            // to be the one recorded, or a retry would have nothing to undo.
+            const back = try slotAt(item.src_dir, item.src_name);
+            switch (back) {
+                .present => |id| if (!id.eql(item.moved)) return error.Torn,
+                .absent => return error.Torn,
+            }
+            const restored = try slotAt(item.dst_dir, item.dst_name);
+            if (!restored.eql(item.src_after)) return error.Torn;
+        },
         .exchange => {
             try renameFlag(item.dst_dir, item.dst_name, item.src_dir, item.src_name, .{ .EXCHANGE = true });
             if (comptime replaceable) if (after_exchange_hook) |hook| hook(item.dst_dir, item.dst_name);
@@ -731,6 +753,15 @@ pub fn commitRename(
                 },
                 else => return err,
             };
+            if (comptime replaceable) if (after_noreplace_hook) |hook| hook(dst_dir, dst_name);
+            // `RENAME_NOREPLACE` does not name an inode. A directory entry
+            // swapped onto the destination still returns 0; do not record
+            // that as `src_id` landing.
+            const landed_dst = try slotAt(dst_dir, dst_name);
+            switch (landed_dst) {
+                .present => |id| if (!id.eql(src_id)) return error.Torn,
+                .absent => return error.Torn,
+            }
             if (hold) |held| {
                 landRename(log.?, held, src_id, .absent, .noreplace);
                 hold = null;
@@ -940,6 +971,11 @@ pub fn writeAt(
     atomic.ops.created(fd);
     var open_fd = true;
     var renamed = false;
+    // Closed after `discardTemp` (defers run last-in, first-out) so this
+    // inode cannot be reused while the temp name is cleaned up, and held
+    // through `commitRename`'s noreplace check.
+    var pinned: ?fd_t = null;
+    defer if (pinned) |p| sys.close(p);
     errdefer if (!renamed) discardTemp(dir, tmp, created);
     defer if (open_fd) atomic.closeDiscarded(fd);
     atomic.writeTemp(fd, data) catch |err| return atomic.failOs(a, why, err, null, null);
@@ -957,6 +993,19 @@ pub fn writeAt(
         if (opts.faults.fails(step)) return atomic.injected(a, why, step);
     }
     _ = atomic.op(atomic.ops.fsync, .{fd}) catch |err| return atomic.failOs(a, why, err, null, null);
+    const pin = sys.openat(dir, tmp, .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, 0) catch |err| switch (err) {
+        error.NotFound, error.SymLink => return changed(a, why, label),
+        else => return atomic.failOs(a, why, err, null, null),
+    };
+    const pin_st = fsx.fstat(pin) catch |err| {
+        sys.close(pin);
+        return atomic.failOs(a, why, err, null, null);
+    };
+    if (pin_st.isLink() or !idOf(pin_st).eql(created)) {
+        sys.close(pin);
+        return changed(a, why, label);
+    }
+    pinned = pin;
     open_fd = false;
     atomic.closeTemp(fd) catch |err| return atomic.failOs(a, why, err, null, null);
     if (metadata) |m| {
@@ -994,7 +1043,7 @@ pub fn writeAt(
     if (try nonRegular(dir, name, before)) return changed(a, why, label);
     const how: How = if (dest == .absent) .noreplace else .exchange;
     commitRename(a, dir, tmp, created, dir, name, dest, how, null) catch |err| switch (err) {
-        // `Torn` is the post-exchange mismatch. When the destination inode
+        // `Torn` is a post-rename mismatch. When the destination inode
         // is already the file this call created, the write landed: return
         // success and leave a name planted on the temporary. Any other
         // `Torn` is `Changed`. Do not rename again.
@@ -1469,6 +1518,63 @@ test "a mismatched exchange is Torn and writeAt does not rename again" {
     const moved = try readFileAt(gpa, box.root.fd, "dst");
     defer gpa.free(moved);
     try std.testing.expectEqualStrings("SRC\n", moved);
+}
+
+test "a mismatched noreplace is Torn" {
+    if (comptime !replaceable) return;
+    const gpa = std.testing.allocator;
+    var box = try scratch(gpa, "torn-nr");
+    defer gpa.free(box.base);
+    defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
+    defer box.root.deinit();
+    try needRenameFlags(box.root.fd);
+    const src = try sys.openat(box.root.fd, "src", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(src, "SRC\n");
+    sys.close(src);
+    const src_id = idOf(try statAt(box.root.fd, "src"));
+    setAfterNoreplace(struct {
+        fn plant(dir: fd_t, name: []const u8) void {
+            const fd = sys.openat(dir, "planted-nr", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o644) catch return;
+            sys.writeAll(fd, "PLANTED\n") catch {};
+            sys.close(fd);
+            sys.renameat(dir, "planted-nr", dir, name) catch {};
+        }
+    }.plant);
+    defer setAfterNoreplace(null);
+    try std.testing.expectError(error.Torn, commitRename(gpa, box.root.fd, "src", src_id, box.root.fd, "dst", .absent, .noreplace, null));
+    const planted = try readFileAt(gpa, box.root.fd, "dst");
+    defer gpa.free(planted);
+    try std.testing.expectEqualStrings("PLANTED\n", planted);
+}
+
+test "undo of a noreplace is Torn when the restored inode was swapped" {
+    if (comptime !replaceable) return;
+    const gpa = std.testing.allocator;
+    var box = try scratch(gpa, "undo-nr");
+    defer gpa.free(box.base);
+    defer fsx.deleteTree(gpa, fsx.cwd, box.base) catch {};
+    defer box.root.deinit();
+    try needRenameFlags(box.root.fd);
+    const src = try sys.openat(box.root.fd, "src", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(src, "SRC\n");
+    sys.close(src);
+    const src_id = idOf(try statAt(box.root.fd, "src"));
+    var log = Log.init(gpa);
+    defer log.deinit();
+    try commitRename(gpa, box.root.fd, "src", src_id, box.root.fd, "dst", .absent, .noreplace, &log);
+    try std.testing.expectEqual(@as(usize, 1), log.items.items.len);
+    setAfterNoreplace(struct {
+        fn swap(dir: fd_t, name: []const u8) void {
+            const fd = sys.openat(dir, "planted-undo-nr", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true }, 0o644) catch return;
+            sys.writeAll(fd, "SWAPPED\n") catch {};
+            sys.close(fd);
+            sys.renameat(dir, "planted-undo-nr", dir, name) catch {};
+        }
+    }.swap);
+    defer setAfterNoreplace(null);
+    try std.testing.expectError(error.Torn, log.undo());
+    try std.testing.expectEqual(@as(usize, 1), log.items.items.len);
+    try std.testing.expectEqualStrings("src", log.items.items[0].src_name);
 }
 
 test "a mismatched exchange leaves a planted temporary name in place" {
