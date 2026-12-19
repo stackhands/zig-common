@@ -180,6 +180,21 @@ test "namespaceRefused is only a failed unshare" {
     try std.testing.expect(!other.namespaceRefused());
 }
 
+fn apparmorRestrictsUnconfinedUserns() bool {
+    var val_buf: [8]u8 = undefined;
+    const sfd = sys.openat(linux.AT.FDCWD, "/proc/sys/kernel/apparmor_restrict_unprivileged_userns", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return false;
+    defer sys.close(sfd);
+    const sn = linux.read(sfd, &val_buf, val_buf.len);
+    if (linux.errno(sn) != .SUCCESS or sn == 0 or val_buf[0] != '1') return false;
+
+    var cur_buf: [64]u8 = undefined;
+    const afd = sys.openat(linux.AT.FDCWD, "/proc/self/attr/apparmor/current", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0) catch return true;
+    defer sys.close(afd);
+    const an = linux.read(afd, &cur_buf, cur_buf.len);
+    if (linux.errno(an) != .SUCCESS) return true;
+    return std.mem.startsWith(u8, cur_buf[0..an], "unconfined");
+}
+
 test "userns.enter succeeds in forked child and maps uid/gid" {
     const pid_rc = try sys.call(linux.fork, .{});
     if (pid_rc == 0) {
@@ -198,7 +213,7 @@ test "userns.enter succeeds in forked child and maps uid/gid" {
         break;
     }
     const code = (@as(u32, @bitCast(status)) >> 8) & 0xff;
-    if (code == 77) return error.SkipZigTest;
+    if (code == 77 or (code == 1 and apparmorRestrictsUnconfinedUserns())) return error.SkipZigTest;
     try std.testing.expectEqual(@as(u32, 0), code);
 }
 
@@ -244,7 +259,7 @@ test "userns.bindMount replaces a target file inside an isolated mount namespace
         break;
     }
     const code = (@as(u32, @bitCast(status)) >> 8) & 0xff;
-    if (code == 77) return error.SkipZigTest;
+    if (code == 77 or (code == 1 and apparmorRestrictsUnconfinedUserns())) return error.SkipZigTest;
     try std.testing.expectEqual(@as(u32, 0), code);
 
     // Outside the namespace, dst.txt is completely untouched!

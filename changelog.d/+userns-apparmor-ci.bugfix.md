@@ -1,0 +1,1 @@
+Skip the `userns` integration tests cleanly on Ubuntu hosts where `kernel.apparmor_restrict_unprivileged_userns=1` blocks unconfined post-`unshare` setup, and lift the sysctl in CI so the namespace tests execute there.
