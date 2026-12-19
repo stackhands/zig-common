@@ -500,8 +500,11 @@ pub const Image = struct {
 
     /// The file offset of the `len` bytes at virtual address `vaddr`, which
     /// must lie inside the file-backed part of one `PT_LOAD` segment.
+    /// Two file-backed segments that cover that range are malformed: a later
+    /// `PT_LOAD` is mapped with `MAP_FIXED` and replaces the earlier bytes.
     pub fn vaddrToOffset(self: Image, vaddr: u64, len: u64) Error!u64 {
         var it = self.programHeaders();
+        var found: ?u64 = null;
         while (try it.next()) |ph| {
             if (ph.kind != pt.load or vaddr < ph.vaddr) continue;
             const rel = vaddr - ph.vaddr;
@@ -509,10 +512,35 @@ pub const Image = struct {
             if (rel_end > ph.filesz) continue;
             const off = std.math.add(u64, ph.offset, rel) catch return error.Malformed;
             const end = std.math.add(u64, off, len) catch return error.Malformed;
+            if (found != null) return error.Malformed;
             if (end > self.bytes.len) return error.Truncated;
-            return off;
+            found = off;
         }
-        return error.Unmapped;
+        const off = found orelse return error.Unmapped;
+        try self.rejectLoadIntersection(vaddr, len);
+        return off;
+    }
+
+    /// `error.Malformed` when another file-backed `PT_LOAD` intersects
+    /// `[vaddr, vaddr + len)`. A later load is mapped with `MAP_FIXED` and
+    /// supplies the bytes in that intersection. A segment that contains the
+    /// whole range is skipped; the caller requires that container to be unique.
+    fn rejectLoadIntersection(self: Image, vaddr: u64, len: u64) Error!void {
+        if (len == 0) return;
+        const qry_end = std.math.add(u64, vaddr, len) catch return error.Malformed;
+        var it = self.programHeaders();
+        while (try it.next()) |ph| {
+            if (ph.kind != pt.load or ph.filesz == 0) continue;
+            if (ph.vaddr >= qry_end) continue;
+            if (vaddr >= ph.vaddr) {
+                const rel = vaddr - ph.vaddr;
+                if (rel >= ph.filesz) continue;
+                const rel_end = std.math.add(u64, rel, len) catch return error.Malformed;
+                if (rel_end <= ph.filesz) continue;
+                return error.Malformed;
+            }
+            return error.Malformed;
+        }
     }
 
     /// The `len` bytes at virtual address `vaddr`.
@@ -525,6 +553,9 @@ pub const Image = struct {
     /// section does not give (the hash tables, `DT_VERSYM`, `DT_VERDEF`).
     pub fn rangeFrom(self: Image, vaddr: u64) Error![]const u8 {
         var it = self.programHeaders();
+        var found_off: ?u64 = null;
+        var found_len: u64 = 0;
+        var found_avail: u64 = 0;
         while (try it.next()) |ph| {
             if (ph.kind != pt.load or vaddr < ph.vaddr) continue;
             const rel = vaddr - ph.vaddr;
@@ -532,9 +563,14 @@ pub const Image = struct {
             const off = std.math.add(u64, ph.offset, rel) catch return error.Malformed;
             if (off > self.bytes.len) return error.Truncated;
             const avail = @min(ph.filesz - rel, self.bytes.len - off);
-            return sliceOf(self.bytes, off, avail);
+            if (found_off != null) return error.Malformed;
+            found_off = off;
+            found_len = ph.filesz - rel;
+            found_avail = avail;
         }
-        return error.Unmapped;
+        const off = found_off orelse return error.Unmapped;
+        try self.rejectLoadIntersection(vaddr, found_len);
+        return sliceOf(self.bytes, off, found_avail);
     }
 
     // ---- section headers ----------------------------------------------
@@ -587,7 +623,11 @@ pub const Image = struct {
     /// The dynamic section found through `PT_DYNAMIC`, or null without one.
     pub fn dynamic(self: Image) Error!?Dynamic {
         const ph = (try self.findProgramHeader(pt.dynamic)) orelse return null;
-        const table = try sliceOf(self.bytes, ph.offset, ph.filesz);
+        // ld.so walks the dynamic tags at the `PT_LOAD` mapping of `p_vaddr`.
+        // A `p_offset` that is not that file offset is a different table.
+        const off = try self.vaddrToOffset(ph.vaddr, ph.filesz);
+        if (off != ph.offset) return error.Malformed;
+        const table = try sliceOf(self.bytes, off, ph.filesz);
         const ws = self.wordSize();
         const total = table.len / (ws * 2);
         var d: Dynamic = .{ .image = self, .table = table, .count = 0, .strtab = error.Malformed };
@@ -667,8 +707,8 @@ pub const Image = struct {
                 } else if (try self.dynsymSection()) |sec| {
                     return self.tableFromSection(sec, d);
                 } else if (d.gnu_hash != null) {
-                    // An empty GNU hash table and no section headers: the
-                    // linker places .dynstr right after .dynsym.
+                    // An empty GNU hash and no section headers: the linker
+                    // places .dynstr right after .dynsym.
                     const strtab_va = d.strtab_addr orelse return error.Malformed;
                     if (strtab_va <= va) return error.Malformed;
                     const n = (strtab_va - va) / ent;
@@ -1097,9 +1137,9 @@ pub const Dynamic = struct {
     /// The number of dynamic symbols from `DT_GNU_HASH`: one more than the
     /// highest symbol index reachable from a bucket, found by walking the
     /// chain of the last bucket to its end marker. Null without that table,
-    /// and null when no bucket holds a symbol (an executable that exports
-    /// nothing): the table then says nothing about the undefined symbols
-    /// below `symoffset`, whose number the linker does not record there.
+    /// and null when no bucket holds a symbol. An object that exports nothing
+    /// still has its undefined symbols; the caller sizes those from the
+    /// `.dynsym` section or the `DT_SYMTAB` to `DT_STRTAB` gap.
     pub fn gnuHashCount(self: Dynamic) Error!?u32 {
         const va = self.gnu_hash orelse return null;
         const img = self.image;
@@ -2238,4 +2278,131 @@ pub fn mapFileWith(gpa: Allocator, fd: sys.fd_t, limit: usize, method: MapMethod
         done += n;
     }
     return .{ .bytes = buf[0..done], .how = .{ .owned = .{ .gpa = gpa, .len = len } } };
+}
+
+fn testPut(buf: []u8, off: usize, comptime T: type, v: T) void {
+    std.mem.writeInt(T, buf[off..][0..@sizeOf(T)], v, .little);
+}
+
+const TestFill = struct { at: usize, bytes: []const u8 };
+
+fn testElf64(phdrs: []const [56]u8, fill: []const TestFill) ![]u8 {
+    const gpa = std.testing.allocator;
+    var len: usize = 64 + phdrs.len * 56;
+    for (fill) |part| len = @max(len, part.at + part.bytes.len);
+    const buf = try gpa.alloc(u8, len);
+    @memset(buf, 0);
+    @memcpy(buf[0..4], "\x7fELF");
+    buf[4] = 2;
+    buf[5] = 1;
+    buf[6] = 1;
+    testPut(buf, 16, u16, 3);
+    testPut(buf, 18, u16, 62);
+    testPut(buf, 20, u32, 1);
+    testPut(buf, 32, u64, 64);
+    testPut(buf, 52, u16, 64);
+    testPut(buf, 54, u16, 56);
+    testPut(buf, 56, u16, @intCast(phdrs.len));
+    for (phdrs, 0..) |ph, i| @memcpy(buf[64 + i * 56 ..][0..56], &ph);
+    for (fill) |part| @memcpy(buf[part.at..][0..part.bytes.len], part.bytes);
+    return buf;
+}
+
+fn testPhdr(kind: u32, off: u64, vaddr: u64, filesz: u64) [56]u8 {
+    var ph: [56]u8 = @splat(0);
+    testPut(&ph, 0, u32, kind);
+    testPut(&ph, 4, u32, 5);
+    testPut(&ph, 8, u64, off);
+    testPut(&ph, 16, u64, vaddr);
+    testPut(&ph, 24, u64, vaddr);
+    testPut(&ph, 32, u64, filesz);
+    testPut(&ph, 40, u64, filesz);
+    testPut(&ph, 48, u64, 0x1000);
+    return ph;
+}
+
+test "overlapping file-backed PT_LOAD ranges are malformed" {
+    const gpa = std.testing.allocator;
+    const pad = [_]TestFill{.{ .at = 0x2a0, .bytes = "" }};
+    const both = try testElf64(&.{
+        testPhdr(pt.load, 0x200, 0x400000, 32),
+        testPhdr(pt.load, 0x280, 0x400000, 32),
+    }, &pad);
+    defer gpa.free(both);
+    const overlap = try Image.parse(both);
+    try std.testing.expectError(error.Malformed, overlap.vaddrToOffset(0x400000, 8));
+    try std.testing.expectError(error.Malformed, overlap.rangeFrom(0x400000));
+
+    const one = try testElf64(&.{
+        testPhdr(pt.load, 0x200, 0x400000, 32),
+    }, &pad);
+    defer gpa.free(one);
+    const img = try Image.parse(one);
+    try std.testing.expectEqual(@as(u64, 0x200), try img.vaddrToOffset(0x400000, 8));
+
+    const partial = try testElf64(&.{
+        testPhdr(pt.load, 0x200, 0x400000, 32),
+        testPhdr(pt.load, 0x280, 0x400010, 16),
+    }, &pad);
+    defer gpa.free(partial);
+    const cut = try Image.parse(partial);
+    try std.testing.expectError(error.Malformed, cut.vaddrToOffset(0x400000, 24));
+}
+
+test "PT_DYNAMIC is the PT_LOAD mapping of its virtual address" {
+    const gpa = std.testing.allocator;
+    var mapped: [32]u8 = @splat(0);
+    testPut(&mapped, 0, u64, dt.needed);
+    testPut(&mapped, 8, u64, 7);
+    var benign: [32]u8 = @splat(0);
+    testPut(&benign, 0, u64, dt.needed);
+    testPut(&benign, 8, u64, 1);
+
+    const mismatch = try testElf64(&.{
+        testPhdr(pt.load, 0x200, 0x400000, 32),
+        testPhdr(pt.dynamic, 0x180, 0x400000, 32),
+    }, &.{
+        .{ .at = 0x180, .bytes = &benign },
+        .{ .at = 0x200, .bytes = &mapped },
+    });
+    defer gpa.free(mismatch);
+    const bad = try Image.parse(mismatch);
+    try std.testing.expectError(error.Malformed, bad.dynamic());
+
+    const match = try testElf64(&.{
+        testPhdr(pt.load, 0x200, 0x400000, 32),
+        testPhdr(pt.dynamic, 0x200, 0x400000, 32),
+    }, &.{
+        .{ .at = 0x200, .bytes = &mapped },
+    });
+    defer gpa.free(match);
+    const ok = try Image.parse(match);
+    const dyn = (try ok.dynamic()).?;
+    try std.testing.expectEqual(@as(u64, dt.needed), try ok.read(dyn.table, 0, u64));
+    try std.testing.expectEqual(@as(u64, 7), try ok.read(dyn.table, 8, u64));
+}
+
+test "a GNU hash chain end is one past the last marked symbol" {
+    const gpa = std.testing.allocator;
+    var chain: [32]u8 = @splat(0);
+    testPut(&chain, 0, u32, 1); // nbuckets
+    testPut(&chain, 4, u32, 1); // symoffset
+    testPut(&chain, 8, u32, 1); // bloom_size
+    testPut(&chain, 24, u32, 1); // bucket -> symbol 1
+    testPut(&chain, 28, u32, 1); // chain word, low bit set
+    const chained = try testElf64(&.{
+        testPhdr(pt.load, 0x100, 0x1000, 32),
+    }, &.{
+        .{ .at = 0x100, .bytes = &chain },
+    });
+    defer gpa.free(chained);
+    const img = try Image.parse(chained);
+    const d = Dynamic{
+        .image = img,
+        .table = &.{},
+        .count = 0,
+        .strtab = error.Malformed,
+        .gnu_hash = 0x1000,
+    };
+    try std.testing.expectEqual(@as(?u32, 2), try d.gnuHashCount());
 }

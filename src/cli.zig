@@ -7,9 +7,9 @@ const sys = @import("sys.zig");
 /// Exit code for a refused invocation.
 pub const usage_exit: u8 = 2;
 
-/// Write `bytes` to `fd`. The broken-pipe signal is ignored for the call
-/// and then restored, so a closed pipe returns an error instead of killing
-/// the process. Python ignores that signal from startup.
+/// Write `bytes` to `fd`. SIGPIPE is blocked on this thread for the call
+/// and the previous mask is restored. A closed pipe returns an error instead
+/// of killing the process. The process-wide disposition is left alone.
 fn writeIgnoringPipe(fd: sys.fd_t, bytes: []const u8) sys.Error!void {
     const saved = sys.ignorePipeSignal();
     defer saved.restore();
@@ -17,9 +17,9 @@ fn writeIgnoringPipe(fd: sys.fd_t, bytes: []const u8) sys.Error!void {
 }
 
 /// Write to a descriptor, ignoring errors: a closed stdout or stderr does
-/// not change what the tool did. The broken-pipe signal is ignored for the
-/// write and then restored, so a closed pipe is an error the write drops
-/// rather than the end of the process.
+/// not change what the tool did. SIGPIPE is blocked on this thread for the
+/// write and the previous mask is restored, so a closed pipe is an error the
+/// write drops rather than the end of the process.
 pub fn put(fd: sys.fd_t, bytes: []const u8) void {
     writeIgnoringPipe(fd, bytes) catch {};
 }
@@ -59,7 +59,7 @@ pub const Stdout = struct {
     /// Write `bytes` to `fd`. On the first failure, sets `failed`, writes
     /// `"TOOL: cannot write output (ERRNO)\n"` to `err_fd`, and returns
     /// `false`; later calls return `false` without repeating the message.
-    /// The broken-pipe signal is ignored for the write and then restored,
+    /// SIGPIPE is blocked on this thread for the write and the mask is restored,
     /// so a closed pipe is a failed write rather than the end of the process.
     pub fn write(self: *Stdout, bytes: []const u8) bool {
         if (self.failed) return false;

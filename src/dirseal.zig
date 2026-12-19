@@ -5,13 +5,15 @@
 //! added, and the directory is flushed only after both are restored.
 //!
 //! The journal of directory `NAME` is `.NAME.ebsr-seal` in its parent,
-//! created with mode 0600. A journal is read back only when it is a regular
-//! file, not reached through a symlink, owned by the effective user, with
-//! one hard link and no write bit for group or others, and only the
-//! permission bits (07777) of its mode are restored. Any other file of
-//! that name is neither applied nor removed: the call that met it returns
-//! `error.Refused` and names it, because a user with write access to the
-//! parent could otherwise grant themselves access to the directory.
+//! created with mode 0600. It records that directory's device and inode.
+//! A journal is read back only when it is a regular file, not reached
+//! through a symlink, owned by the effective user, with one hard link and
+//! no write bit for group or others, and only the permission bits (07777)
+//! of its mode are restored, and only onto the inode it recorded. Any other
+//! file of that name, or the right file aimed at a different directory, is
+//! neither applied nor removed: the call returns `error.Refused` and names
+//! it, because a user with write access to the parent could otherwise grant
+//! themselves access to the directory.
 const std = @import("std");
 const linux = std.os.linux;
 const sys = @import("sys.zig");
@@ -97,7 +99,7 @@ pub fn armWith(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, p
         why.* = "a sealed directory is not a directory";
         return error.Refused;
     }
-    if (try load(a, parent, name, path, why)) |loaded| {
+    if (try load(a, parent, name, path, fd, why)) |loaded| {
         var got = loaded;
         got.flush = flush;
         if (info.perm() & 0o200 == 0) {
@@ -121,8 +123,9 @@ pub fn armWith(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, p
         return got;
     }
     if (info.perm() & 0o200 != 0) return null;
+    try requireNamedInode(a, parent, name, path, info, why);
     const acls = readDirectory(a, fd, path, why) catch |err| return err;
-    const body = formatSeal(a, info.perm(), acls) catch |err| {
+    const body = formatSeal(a, info.perm(), info.dev, info.ino, acls) catch |err| {
         acls.deinit(a);
         return err;
     };
@@ -314,7 +317,7 @@ pub fn writeHeld(a: Allocator, dir: sys.fd_t, path: []const u8, data: []const u8
 /// Apply the journal `parent` holds for `name` onto `fd`, and flush `fd`.
 /// The journal stays. False when there is no journal.
 pub fn restoreNamed(a: Allocator, fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path: []const u8, why: *[]const u8) Error!bool {
-    var ticket = (try load(a, parent, name, path, why)) orelse return false;
+    var ticket = (try load(a, parent, name, path, fd, why)) orelse return false;
     defer ticket.deinit();
     const st = fsx.fstat(fd) catch |err| return osFail(a, err, path, why);
     if (st.perm() & 0o200 == 0) try chmodAt(a, fd, st.perm() | 0o300, path, why);
@@ -336,7 +339,7 @@ pub fn flushRestored(a: Allocator, fd: sys.fd_t, path: []const u8, why: *[]const
     const up = parentOf(path) orelse return fsyncAt(a, fd, path, why);
     const parent = openNoFollow(up.dir) catch |err| return osFail(a, err, up.dir, why);
     defer sys.close(parent);
-    if (try load(a, parent, up.name, path, why)) |got| {
+    if (try load(a, parent, up.name, path, fd, why)) |got| {
         var ticket = got;
         const st = fsx.fstat(fd) catch |err| {
             ticket.deinit();
@@ -374,10 +377,33 @@ pub fn finishTree(a: Allocator, root: []const u8, why: *[]const u8) Error!void {
     }
     const dir_buf = a.alignedAlloc(u8, .@"8", 64 * 1024) catch return error.OutOfMemory;
     defer a.free(dir_buf);
-    try collect(a, fd, dir_buf, root, &found, why);
+    var first_err: ?Error = null;
+    try collect(a, fd, dir_buf, root, &found, &first_err, why);
+    var first_why: []const u8 = if (first_err != null) why.* else "";
     std.mem.sort([]const u8, found.items, {}, deeper);
-    for (found.items) |p| try finishPath(a, p, why);
-    try finishPath(a, root, why);
+    for (found.items) |p| {
+        var one: []const u8 = "";
+        finishPath(a, p, &one) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (first_err == null) {
+                first_err = err;
+                first_why = one;
+            }
+            continue;
+        };
+    }
+    var root_why: []const u8 = "";
+    finishPath(a, root, &root_why) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (first_err == null) {
+            first_err = err;
+            first_why = root_why;
+        }
+    };
+    if (first_err) |err| {
+        why.* = first_why;
+        return err;
+    }
 }
 
 /// Restore the journal of `path` when one is present, and flush `path`.
@@ -391,8 +417,8 @@ pub fn finishPath(a: Allocator, path: []const u8, why: *[]const u8) Error!void {
     defer sys.close(fd);
     const parent = openNoFollow(up.dir) catch |err| return osFail(a, err, up.dir, why);
     defer sys.close(parent);
-    _ = try restoreNamed(a, fd, parent, up.name, path, why);
-    try dropNamed(a, parent, up.name, up.dir, why);
+    const applied = try restoreNamed(a, fd, parent, up.name, path, why);
+    if (applied) try dropNamed(a, parent, up.name, up.dir, why);
 }
 
 fn deeper(_: void, left: []const u8, right: []const u8) bool {
@@ -400,7 +426,7 @@ fn deeper(_: void, left: []const u8, right: []const u8) bool {
     return std.mem.order(u8, left, right) == .lt;
 }
 
-fn collect(a: Allocator, fd: sys.fd_t, dir_buf: []align(8) u8, dir_path: []const u8, found: *std.ArrayList([]const u8), why: *[]const u8) Error!void {
+fn collect(a: Allocator, fd: sys.fd_t, dir_buf: []align(8) u8, dir_path: []const u8, found: *std.ArrayList([]const u8), first_err: *?Error, why: *[]const u8) Error!void {
     var subs: std.ArrayList([]const u8) = .empty;
     defer {
         for (subs.items) |p| a.free(p);
@@ -414,9 +440,25 @@ fn collect(a: Allocator, fd: sys.fd_t, dir_buf: []align(8) u8, dir_path: []const
             if (item.name.len == 0 or std.mem.eql(u8, item.name, ".") or std.mem.eql(u8, item.name, "..")) continue;
             if (sealedBase(item.name)) |base| {
                 if (escapes(base)) {
-                    why.* = "a seal name escapes its directory";
-                    return error.Refused;
+                    if (first_err.* == null) {
+                        why.* = "a seal name escapes its directory";
+                        first_err.* = error.Refused;
+                    }
+                    continue;
                 }
+                const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC;
+                const st = fsx.statAtFlags(fd, base, flags, fsx.type_statx_mask) catch |err| {
+                    if (err == error.NotFound) continue;
+                    if (first_err.* == null) {
+                        const child = std.fs.path.join(a, &.{ dir_path, base }) catch return error.OutOfMemory;
+                        defer a.free(child);
+                        const ferr = osFail(a, err, child, why);
+                        if (ferr == error.OutOfMemory) return error.OutOfMemory;
+                        first_err.* = ferr;
+                    }
+                    continue;
+                };
+                if (st.isLink() or !st.isDir()) continue;
                 const child = std.fs.path.join(a, &.{ dir_path, base }) catch return error.OutOfMemory;
                 found.append(a, child) catch return error.OutOfMemory;
                 continue;
@@ -445,7 +487,7 @@ fn collect(a: Allocator, fd: sys.fd_t, dir_buf: []align(8) u8, dir_path: []const
     for (subs.items) |child| {
         const sub = openAt(fd, child) catch |err| return osFail(a, err, child, why);
         defer sys.close(sub);
-        try collect(a, sub, dir_buf, child, found, why);
+        try collect(a, sub, dir_buf, child, found, first_err, why);
     }
 }
 
@@ -500,7 +542,30 @@ fn prepareParent(a: Allocator, parent_fd: sys.fd_t, child_path: []const u8, why:
     };
 }
 
-fn load(a: Allocator, parent: sys.fd_t, name: []const u8, path: []const u8, why: *[]const u8) Error!?Ticket {
+fn refuseUnbound(why: *[]const u8) Error {
+    why.* = "a seal journal does not name this directory";
+    return error.Refused;
+}
+
+/// `parent`/`name` must still be the directory inode `expect` came from.
+fn requireNamedInode(a: Allocator, parent: sys.fd_t, name: []const u8, path: []const u8, expect: fsx.Stat, why: *[]const u8) Error!void {
+    if (escapes(name)) {
+        why.* = "a seal name escapes its directory";
+        return error.Refused;
+    }
+    const opened = sys.openat(parent, name, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return osFail(a, err, path, why);
+    defer sys.close(opened);
+    const named = fsx.fstat(opened) catch |err| return osFail(a, err, path, why);
+    if (named.isLink() or !named.isDir() or named.dev != expect.dev or named.ino != expect.ino) return refuseUnbound(why);
+}
+
+fn requireBound(a: Allocator, dir_fd: sys.fd_t, parent: sys.fd_t, name: []const u8, path: []const u8, dev: u64, ino: u64, why: *[]const u8) Error!void {
+    const st = fsx.fstat(dir_fd) catch |err| return osFail(a, err, path, why);
+    if (st.isLink() or !st.isDir() or st.dev != dev or st.ino != ino) return refuseUnbound(why);
+    try requireNamedInode(a, parent, name, path, st, why);
+}
+
+fn load(a: Allocator, parent: sys.fd_t, name: []const u8, path: []const u8, dir_fd: sys.fd_t, why: *[]const u8) Error!?Ticket {
     const journal = try sealFileName(a, name);
     // NONBLOCK: a FIFO of that name does not hold the open.
     const fd = sys.openat(parent, journal, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0) catch |err| switch (err) {
@@ -532,6 +597,11 @@ fn load(a: Allocator, parent: sys.fd_t, name: []const u8, path: []const u8, why:
         a.free(journal);
         return err;
     };
+    requireBound(a, dir_fd, parent, name, path, parsed.dev, parsed.ino, why) catch |err| {
+        parsed.acls.deinit(a);
+        a.free(journal);
+        return err;
+    };
     return .{ .mode = parsed.mode, .acls = parsed.acls, .name = journal, .a = a };
 }
 
@@ -549,10 +619,10 @@ fn journalRefusal(st: fsx.Stat, euid: linux.uid_t) ?[]const u8 {
     return null;
 }
 
-fn formatSeal(a: Allocator, mode: u32, acls: atomic.Acls) Error![]u8 {
+fn formatSeal(a: Allocator, mode: u32, dev: u64, ino: u64, acls: atomic.Acls) Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    try out.print(a, "ebsr-seal 1\nmode {d}\n", .{mode});
+    try out.print(a, "ebsr-seal 2\nmode {d}\ndev {d}\nino {d}\n", .{ mode, dev, ino });
     const hexdigits = "0123456789abcdef";
     for (acls.present, 0..) |present, i| {
         if (present) |value| {
@@ -567,17 +637,29 @@ fn formatSeal(a: Allocator, mode: u32, acls: atomic.Acls) Error![]u8 {
     return out.toOwnedSlice(a) catch return error.OutOfMemory;
 }
 
-fn parseSeal(a: Allocator, text: []const u8, why: *[]const u8) Error!struct { mode: u32, acls: atomic.Acls } {
+fn parseSeal(a: Allocator, text: []const u8, why: *[]const u8) Error!struct { mode: u32, dev: u64, ino: u64, acls: atomic.Acls } {
     var acls: atomic.Acls = .{};
     errdefer acls.deinit(a);
     var lines = std.mem.splitScalar(u8, text, '\n');
-    if (!std.mem.eql(u8, lines.next() orelse "", "ebsr-seal 1")) {
+    if (!std.mem.eql(u8, lines.next() orelse "", "ebsr-seal 2")) {
         why.* = "a sealed directory journal is unreadable";
         return error.Refused;
     }
     const mode_line = lines.next() orelse "";
     const mode_text = if (std.mem.startsWith(u8, mode_line, "mode ")) mode_line["mode ".len..] else "";
     const mode = std.fmt.parseInt(u32, std.mem.trim(u8, mode_text, " \r"), 10) catch {
+        why.* = "a sealed directory journal is unreadable";
+        return error.Refused;
+    };
+    const dev_line = lines.next() orelse "";
+    const dev_text = if (std.mem.startsWith(u8, dev_line, "dev ")) dev_line["dev ".len..] else "";
+    const dev = std.fmt.parseInt(u64, std.mem.trim(u8, dev_text, " \r"), 10) catch {
+        why.* = "a sealed directory journal is unreadable";
+        return error.Refused;
+    };
+    const ino_line = lines.next() orelse "";
+    const ino_text = if (std.mem.startsWith(u8, ino_line, "ino ")) ino_line["ino ".len..] else "";
+    const ino = std.fmt.parseInt(u64, std.mem.trim(u8, ino_text, " \r"), 10) catch {
         why.* = "a sealed directory journal is unreadable";
         return error.Refused;
     };
@@ -619,7 +701,7 @@ fn parseSeal(a: Allocator, text: []const u8, why: *[]const u8) Error!struct { mo
         return error.Refused;
     };
     // Permission bits only: a journal never carries file type bits to chmod.
-    return .{ .mode = mode & 0o7777, .acls = acls };
+    return .{ .mode = mode & 0o7777, .dev = dev, .ino = ino, .acls = acls };
 }
 
 fn writeJournal(a: Allocator, dir: sys.fd_t, name: []const u8, body: []const u8, sync_dir: bool, flush: Flush, path: []const u8, why: *[]const u8) Error!void {
@@ -656,7 +738,7 @@ pub fn restoreOwnJournal(a: Allocator, parent: sys.fd_t, parent_path: []const u8
         else => |e| return osFail(a, e, up.dir, why),
     };
     defer sys.close(gfd);
-    var ticket = (try load(a, gfd, up.name, parent_path, why)) orelse return false;
+    var ticket = (try load(a, gfd, up.name, parent_path, parent, why)) orelse return false;
     defer ticket.deinit();
     const st = fsx.fstat(parent) catch |err| return osFail(a, err, parent_path, why);
     const mode = st.perm();
@@ -760,7 +842,6 @@ fn writeLists(a: Allocator, fd: sys.fd_t, want: atomic.Acls, path: []const u8, w
         for (want.present, 0..) |present, i| if (present) |value| {
             const failed = xattrSet(fd, atomic.acl_attributes[i], value);
             if (failed != .SUCCESS) return osErrno(a, failed, path, why);
-            break;
         };
     }
     for (0..atomic.acl_attributes.len) |_| {
@@ -822,10 +903,20 @@ fn restoreFile(a: Allocator, fd: sys.fd_t, meta: atomic.Metadata, path: []const 
                 }
                 break;
             }
-            break;
         };
     }
     try dropExtraAcls(a, fd, meta, false, why);
+    var check: atomic.Why = .{};
+    const after = atomic.readAcls(a, fd, &check) catch {
+        why.* = if (check.msg.len > 0) check.msg else "cannot preserve access control of a rewritten file";
+        return error.Refused;
+    };
+    defer after.deinit(a);
+    check.deinit(a);
+    if (!after.eql(meta.acls)) {
+        why.* = "cannot preserve access control of a rewritten file";
+        return error.Refused;
+    }
 }
 
 /// Remove each ACL form the file has that the source lacks; with
@@ -1339,9 +1430,11 @@ test "journalRefusal honours only a private single-link file of the effective us
 test "parseSeal keeps only the permission bits of a journal's mode" {
     var why: []const u8 = "";
     // 0o140777: file type bits above the permission bits.
-    const parsed = try parseSeal(std.testing.allocator, "ebsr-seal 1\nmode 49663\n0 -\n1 -\n2 -\n", &why);
+    const parsed = try parseSeal(std.testing.allocator, "ebsr-seal 2\nmode 49663\ndev 7\nino 9\n0 -\n1 -\n2 -\n", &why);
     defer parsed.acls.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 0o777), parsed.mode);
+    try std.testing.expectEqual(@as(u64, 7), parsed.dev);
+    try std.testing.expectEqual(@as(u64, 9), parsed.ino);
 }
 
 const PlantedJournal = enum { group_writable, hard_linked, symlink };
@@ -1398,11 +1491,13 @@ test "a private journal of this user is applied and dropped" {
     const sub = try std.fmt.allocPrint(a, "{s}/sealed", .{root});
     try atomic.makedirs(sub);
     const journal = try std.fmt.allocPrint(a, "{s}/.sealed.ebsr-seal", .{root});
+    const dir_st = try fsx.statAt(fsx.cwd, sub, false);
+    // 0o750, bound to this directory's inode.
+    const body = try std.fmt.allocPrint(a, "ebsr-seal 2\nmode 488\ndev {d}\nino {d}\n0 -\n1 -\n2 -\n", .{ dir_st.dev, dir_st.ino });
     {
         const fd = try sys.openat(fsx.cwd, journal, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
         defer sys.close(fd);
-        // 0o750.
-        try sys.writeAll(fd, "ebsr-seal 1\nmode 488\n0 -\n1 -\n2 -\n");
+        try sys.writeAll(fd, body);
     }
     var why: []const u8 = "";
     finishPath(a, sub, &why) catch |err| {
@@ -1411,4 +1506,41 @@ test "a private journal of this user is applied and dropped" {
     };
     try std.testing.expectEqual(@as(u32, 0o750), (try fsx.statAt(fsx.cwd, sub, false)).perm());
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, journal, false));
+}
+
+fn writeSeal(dir: []const u8, name: []const u8, body: []const u8) !void {
+    const path = try std.fmt.allocPrint(std.testing.allocator, "{s}/{s}", .{ dir, name });
+    defer std.testing.allocator.free(path);
+    const fd = try sys.openat(fsx.cwd, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+    defer sys.close(fd);
+    try sys.writeAll(fd, body);
+}
+
+test "a journal for another inode is refused and a missing sibling does not block the rest" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-dirseal-bind-{d}", .{ cwd, linux.getpid() });
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    const good = try std.fmt.allocPrint(a, "{s}/good", .{root});
+    const bad = try std.fmt.allocPrint(a, "{s}/bad", .{root});
+    try atomic.makedirs(good);
+    try atomic.makedirs(bad);
+    var zb: [sys.path_max:0]u8 = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, good)).ptr, 0o700)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(fsx.cwd, (try sys.z(&zb, bad)).ptr, 0o700)));
+    const good_st = try fsx.statAt(fsx.cwd, good, false);
+    const good_body = try std.fmt.allocPrint(a, "ebsr-seal 2\nmode 488\ndev {d}\nino {d}\n0 -\n1 -\n2 -\n", .{ good_st.dev, good_st.ino });
+    try writeSeal(root, ".good.ebsr-seal", good_body);
+    try writeSeal(root, ".bad.ebsr-seal", "ebsr-seal 2\nmode 511\ndev 0\nino 0\n0 -\n1 -\n2 -\n");
+    try writeSeal(root, ".gone.ebsr-seal", "ebsr-seal 2\nmode 511\ndev 0\nino 0\n0 -\n1 -\n2 -\n");
+    var why: []const u8 = "";
+    try std.testing.expectError(error.Refused, finishTree(a, root, &why));
+    try std.testing.expectEqual(@as(u32, 0o750), (try fsx.statAt(fsx.cwd, good, false)).perm());
+    try std.testing.expectEqual(@as(u32, 0o700), (try fsx.statAt(fsx.cwd, bad, false)).perm());
+    try std.testing.expect((try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/.bad.ebsr-seal", .{root}), false)).isReg());
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/.good.ebsr-seal", .{root}), false));
 }

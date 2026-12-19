@@ -123,6 +123,108 @@ pub fn preflightRoot(root: []const u8) Error!void {
     if (fsx.statAt(fsx.cwd, root, false)) |_| return error.NotDir else |_| {}
 }
 
+fn notDir() Error {
+    sys.last_errno = .NOTDIR;
+    return error.NotDir;
+}
+
+fn openNoFollowDir(parent: fsx.fd_t, name: []const u8) Error!fsx.fd_t {
+    return sys.openat(parent, name, .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+    }, 0);
+}
+
+fn componentRejected(name: []const u8) bool {
+    return name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or std.mem.indexOfScalar(u8, name, 0) != null;
+}
+
+/// Open `name` under `parent`, creating it as `mode` when it is absent.
+/// `.`, `..`, NUL, and a symlink are `error.NotDir`.
+fn openOrMake(parent: fsx.fd_t, name: []const u8, mode: u32, gid: ?linux.gid_t) Error!fsx.fd_t {
+    if (componentRejected(name)) return notDir();
+    if (openNoFollowDir(parent, name)) |fd| return fd else |err| switch (err) {
+        error.NotFound => {},
+        error.SymLink => return notDir(),
+        else => |e| return e,
+    }
+    var zb: [sys.path_max:0]u8 = undefined;
+    const zname = try sys.z(&zb, name);
+    var made = false;
+    while (true) {
+        const rc = linux.mkdirat(parent, zname.ptr, mode);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                made = true;
+                break;
+            },
+            .EXIST => break,
+            .INTR => continue,
+            else => return mapped(rc),
+        }
+    }
+    const fd = openNoFollowDir(parent, name) catch |err| switch (err) {
+        error.SymLink => return notDir(),
+        else => |e| return e,
+    };
+    errdefer sys.close(fd);
+    if (made) {
+        const st = try fsx.fstat(fd);
+        if (!st.isDir() or st.uid != linux.geteuid()) return notDir();
+        if (gid) |g| if (st.gid != g) {
+            try sys.fchown(fd, @bitCast(@as(i32, -1)), g);
+        };
+        try sys.fchmod(fd, mode);
+    }
+    return fd;
+}
+
+/// Walk `root` from `/` or the current directory. Each component is opened
+/// `O_NOFOLLOW|O_DIRECTORY`. Intermediate symlinks are not followed, and
+/// `.` / `..` are rejected.
+fn openStateRoot(root: []const u8, mode: u32, gid: ?linux.gid_t) Error!fsx.fd_t {
+    const path = RootLock.withoutTrailingSlashes(root);
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return notDir();
+    const absolute = path[0] == '/';
+    var current = try openNoFollowDir(fsx.cwd, if (absolute) "/" else ".");
+    var rest: []const u8 = if (absolute) std.mem.trimStart(u8, path, "/") else path;
+    if (rest.len == 0) return current;
+    errdefer sys.close(current);
+    while (rest.len > 0) {
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        const comp = rest[0..slash];
+        rest = if (slash == rest.len) "" else rest[slash + 1 ..];
+        if (comp.len == 0) continue;
+        const next = try openOrMake(current, comp, mode, gid);
+        sys.close(current);
+        current = next;
+    }
+    return current;
+}
+
+fn rootDirOk(st: fsx.Stat) bool {
+    if (!st.isDir() or st.uid != linux.geteuid()) return false;
+    const group_or_world = (st.mode & 0o022) != 0;
+    const sticky = (st.mode & 0o1000) != 0;
+    return !group_or_world or sticky;
+}
+
+fn ensurePrivateDir(dir: fsx.fd_t, root: []const u8) RootLock.AcquireError!void {
+    var st = fsx.fstat(dir) catch |err| return noted(err, root);
+    if (!st.isDir() or st.uid != linux.geteuid()) return error.NotPrivateDir;
+    // A directory this user owns is tightened before any lock file is created.
+    // Sticky world-writable directories (a caller's own /tmp) stay as they are.
+    if ((st.mode & 0o022) != 0 and (st.mode & 0o1000) == 0) {
+        const mode = (st.mode & 0o7777) & ~@as(u32, 0o022);
+        sys.fchmod(dir, mode) catch |err| return noted(err, root);
+        st = fsx.fstat(dir) catch |err| return noted(err, root);
+    }
+    if (!rootDirOk(st)) return error.NotPrivateDir;
+}
+
 /// `error.TimedOut` when another holder kept the lock past the timeout.
 pub const LockError = Error || error{TimedOut};
 
@@ -250,7 +352,9 @@ pub fn writePrivate(gpa: Allocator, dir: fsx.fd_t, name: []const u8, bytes: []co
     open = false;
     _ = try sys.result(write_ops.close(fd));
     try sys.renameat(dir, tmp, dir, name);
+    // The new name is visible. A failed directory fsync must not unlink it.
     done = true;
+    _ = try lockCall(write_ops.dir_fsync, .{dir});
 }
 
 /// Raw results of the calls `writePrivate` makes on its temporary file
@@ -259,6 +363,7 @@ pub fn writePrivate(gpa: Allocator, dir: fsx.fd_t, name: []const u8, bytes: []co
 /// constant real calls in any other build.
 pub const WriteOps = struct {
     fsync: *const fn (fd: fsx.fd_t) usize = realFsync,
+    dir_fsync: *const fn (fd: fsx.fd_t) usize = realFsync,
     close: *const fn (fd: fsx.fd_t) usize = realClose,
 };
 
@@ -508,11 +613,11 @@ test "lockExclusive takes the timeout flock -w seconds give" {
 
 // ---- the state-root lock: a flock gate and a POSIX record lock -------------
 
-/// A state root's lock. The flock gate excludes processes on one kernel; the
-/// POSIX record lock on a separate sidecar excludes nodes where the
-/// filesystem keeps record locks coherent. The sidecar is opened only while
-/// the gate is held, because closing any descriptor for it drops this
-/// process's record locks; it is released before the gate. Neither file is
+/// A state root's lock. The flock gate excludes processes on one kernel; an
+/// open-file-description lock (`F_OFD_*`) on a separate sidecar excludes
+/// nodes where the filesystem keeps byte-range locks coherent. The OFD lock
+/// is tied to `posix`, so closing some other descriptor for the same inode
+/// does not drop it. It is released on `posix` before the gate. Neither file is
 /// ever unlinked.
 ///
 /// Others may be able to write the state root. The root is opened without
@@ -542,6 +647,9 @@ pub const RootLock = struct {
         NotPrivate,
         /// STATE_ROOT/.lock is not a regular file of this user with one link.
         GateNotPrivate,
+        /// STATE_ROOT is not a directory owned by this user, or group/other
+        /// can write it and the sticky bit is clear.
+        NotPrivateDir,
         OutOfMemory,
     };
 
@@ -569,7 +677,7 @@ pub const RootLock = struct {
         var fl: linux.Flock = std.mem.zeroes(linux.Flock);
         fl.type = linux.F.WRLCK;
         fl.whence = 0; // SEEK_SET, offset 0, length 0: the whole file
-        const cmd: i32 = if (deadline_ms == null) linux.F.SETLKW else linux.F.SETLK;
+        const cmd: i32 = if (deadline_ms == null) linux.F.OFD_SETLKW else linux.F.OFD_SETLK;
         while (true) {
             const rc = lock_ops.fcntl(fd, cmd, @intFromPtr(&fl));
             switch (linux.errno(rc)) {
@@ -600,8 +708,10 @@ pub const RootLock = struct {
     /// Lock STATE_ROOT/.lock and STATE_ROOT/.lock.posix, waiting up to
     /// `timeout_ms` (null: no limit). The gate then records this pid.
     ///
-    /// STATE_ROOT is created when absent and opened O_DIRECTORY|O_NOFOLLOW;
-    /// a symbolic link there is NotDir. Each lock file is opened relative to
+    /// STATE_ROOT is created when absent. Every component is opened
+    /// O_DIRECTORY|O_NOFOLLOW; `.`, `..`, and any symlink are NotDir.
+    /// The directory must be owned by this user and must not be group- or
+    /// world-writable unless it is sticky. Each lock file is opened relative to
     /// that descriptor with O_NOFOLLOW, created mode 0600, only when its name
     /// is absent or a regular file of this user with one link, and its
     /// descriptor must be that file. An accepted descriptor is tightened to
@@ -610,19 +720,11 @@ pub const RootLock = struct {
     /// compatibility.
     pub fn acquire(gpa: Allocator, state_root: []const u8, timeout_ms: ?u32) AcquireError!RootLock {
         _ = gpa;
-        const atomic = @import("atomic.zig");
         const root = withoutTrailingSlashes(state_root);
         sys.last_errno = .SUCCESS;
-        // The Python tool pre-checks the root before makedirs; a
-        // non-directory root is ENOTDIR here whatever makedirs alone
-        // would say. A root that is a directory once links are followed
-        // passes this and is refused below only when the root itself is
-        // a link, as the root is opened without following it.
         clearOsFailure();
         preflightRoot(root) catch |err| return noted(err, root);
-        var failed_path: ?[]const u8 = null;
-        atomic.makedirsTracked(root, &failed_path) catch |err| return noted(err, failed_path orelse root);
-        const dir = fsx.openDir(fsx.cwd, root, false) catch |err| return noted(err, root);
+        const dir = openStateRoot(root, 0o700, null) catch |err| return noted(err, root);
         defer sys.close(dir);
         return acquireFd(dir, root, timeout_ms);
     }
@@ -631,6 +733,7 @@ pub const RootLock = struct {
     /// the returned lock holds the two file descriptors, not `dir`. `root`
     /// is the path named in an error.
     pub fn acquireFd(dir: fsx.fd_t, root: []const u8, timeout_ms: ?u32) AcquireError!RootLock {
+        try ensurePrivateDir(dir, root);
         const deadline: ?i64 = if (timeout_ms) |t| nowMs() + t else null;
         const gate = (try openLockFile(dir, root, gate_name, realOpenLock)) orelse return error.GateNotPrivate;
         errdefer sys.close(gate);
@@ -703,7 +806,7 @@ pub const RootLock = struct {
         if (linux.getpid() == l.owner) {
             var fl: linux.Flock = std.mem.zeroes(linux.Flock);
             fl.type = linux.F.UNLCK;
-            _ = lockCall(lock_ops.fcntl, .{ l.posix, linux.F.SETLK, @intFromPtr(&fl) }) catch |err| {
+            _ = lockCall(lock_ops.fcntl, .{ l.posix, linux.F.OFD_SETLK, @intFromPtr(&fl) }) catch |err| {
                 first = err;
                 first_errno = sys.last_errno;
             };
@@ -857,15 +960,19 @@ test "RootLock refuses a non-directory state root with NotDir" {
     try std.testing.expectEqualStrings(dangling_root, failure.path);
     try std.testing.expectEqualStrings("[Errno 20] Not a directory", failure.text);
 
-    // Recursive creation names the ancestor at which mkdir failed.
+    // A path through a symlink is refused without creating children under it.
     const nested_root = try std.fmt.allocPrint(gpa, "{s}/child/grandchild", .{dangling_root});
     defer gpa.free(nested_root);
-    const failed_ancestor = try std.fmt.allocPrint(gpa, "{s}/child", .{dangling_root});
-    defer gpa.free(failed_ancestor);
-    try std.testing.expectError(error.NotFound, RootLock.acquire(gpa, nested_root, 0));
+    try std.testing.expectError(error.NotDir, RootLock.acquire(gpa, nested_root, 0));
     failure = osFailure() orelse unreachable;
-    try std.testing.expectEqualStrings(failed_ancestor, failure.path);
-    try std.testing.expectEqualStrings("[Errno 2] No such file or directory", failure.text);
+    try std.testing.expectEqualStrings(nested_root, failure.path);
+    try std.testing.expectEqualStrings("[Errno 20] Not a directory", failure.text);
+    const dot = try std.fmt.allocPrint(gpa, "{s}/.", .{base});
+    defer gpa.free(dot);
+    const dotdot = try std.fmt.allocPrint(gpa, "{s}/..", .{base});
+    defer gpa.free(dotdot);
+    try std.testing.expectError(error.NotDir, RootLock.acquire(gpa, dot, 0));
+    try std.testing.expectError(error.NotDir, RootLock.acquire(gpa, dotdot, 0));
 
     // a symbolic-link loop as the root
     const loop_root = try std.fmt.allocPrint(gpa, "{s}/loop-root", .{base});
@@ -889,6 +996,65 @@ test "RootLock refuses a non-directory state root with NotDir" {
     failure = osFailure() orelse unreachable;
     try std.testing.expectEqualStrings(link_root, failure.path);
     try std.testing.expectEqualStrings("[Errno 20] Not a directory", failure.text);
+}
+
+test "writePrivate keeps a renamed file when the directory sync fails" {
+    const gpa = std.testing.allocator;
+    var pb: [sys.path_max]u8 = undefined;
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const base = try std.mem.print(&pb, "{s}/.zig-cache/zig-common-dirsync-{d}", .{ cwd, linux.getpid() });
+    defer fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+    var zb: [sys.path_max:0]u8 = undefined;
+    _ = linux.mkdirat(fsx.cwd, (try sys.z(&zb, base)).ptr, 0o700);
+    const d = try fsx.openDir(fsx.cwd, base, false);
+    defer sys.close(d);
+    const FailDir = struct {
+        fn fsync(fd: fsx.fd_t) usize {
+            const st = fsx.fstat(fd) catch return linux.fsync(fd);
+            if (st.isDir()) return @bitCast(-@as(isize, @backingInt(linux.E.IO)));
+            return linux.fsync(fd);
+        }
+    };
+    const saved = write_ops.*;
+    defer write_ops.* = saved;
+    write_ops.dir_fsync = FailDir.fsync;
+    try std.testing.expectError(error.Unexpected, writePrivate(gpa, d, "c.json", "new\n"));
+    const f = try fsx.openRegular(d, "c.json", false);
+    defer sys.close(f.fd);
+    const got = try fsx.readAll(gpa, f.fd, 16);
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings("new\n", got);
+}
+
+test "closing another descriptor does not drop the OFD sidecar lock" {
+    const gpa = std.testing.allocator;
+    var pb: [sys.path_max]u8 = undefined;
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const base = try std.mem.print(&pb, "{s}/.zig-cache/zig-common-ofd-{d}", .{ cwd, linux.getpid() });
+    defer fsx.deleteTree(gpa, fsx.cwd, base) catch {};
+    const held = try RootLock.acquire(gpa, base, 0);
+    defer held.release() catch {};
+    const dir = try fsx.openDir(fsx.cwd, base, false);
+    defer sys.close(dir);
+    const extra = try sys.openat(dir, ".lock.posix", .{ .ACCMODE = .RDWR, .NOFOLLOW = true }, 0);
+    sys.close(extra);
+    const Child = struct {
+        var path: []const u8 = "";
+        fn run() u8 {
+            const fd = sys.openat(fsx.cwd, path, .{ .ACCMODE = .RDWR, .NOFOLLOW = true }, 0) catch return 2;
+            defer sys.close(fd);
+            var fl: linux.Flock = std.mem.zeroes(linux.Flock);
+            fl.type = linux.F.WRLCK;
+            const rc = linux.fcntl(fd, linux.F.OFD_SETLK, @intFromPtr(&fl));
+            return if (linux.errno(rc) == .AGAIN) 0 else 1;
+        }
+    };
+    const sidecar = try std.fmt.allocPrint(gpa, "{s}/.lock.posix", .{base});
+    defer gpa.free(sidecar);
+    Child.path = sidecar;
+    try expectChildExit(Child.run);
 }
 
 test "RootLock refuses a second holder and is free after release" {
@@ -1024,14 +1190,15 @@ pub fn groupOk(st: fsx.Stat, gid: linux.gid_t) bool {
 }
 
 /// A shared project state root's lock.
-/// Like `RootLock`, it pairs an `flock` gate (`.lock`) with a POSIX
-/// record-lock sidecar (`.lock.posix`), but allows any member of `gid` to
-/// serialize writers without sharing a uid.
+/// Like `RootLock`, it pairs an `flock` gate (`.lock`) with an OFD
+/// lock sidecar (`.lock.posix`). The directory must be owned by the caller
+/// and group `gid`. A group-writable directory must have the sticky bit, so a
+/// peer cannot rename or unlink the caller's names.
 ///
 /// Lock files are born atomically via a sibling temporary file
-/// (`fchown(-1, gid)`, `fchmod(0o660)`, `linkat`, `unlinkat`), so a
-/// restrictive `umask 0077` never leaves a `0600` lock file visible to
-/// colleagues.
+/// (`fchown(-1, gid)`, `fchmod(0o660)`, `renameat2(RENAME_NOREPLACE)`), so a
+/// restrictive `umask 0077` never leaves a `0600` lock file visible and a
+/// crash cannot leave `nlink == 2`.
 /// An existing lock is opened only when `perm()` is 0660.
 /// `perm()` is `mode & 0o7777`, so the set-id and sticky bits count.
 /// The repair runs only when the caller owns the opened file and the low
@@ -1089,7 +1256,7 @@ pub const GroupLock = struct {
         var fl: linux.Flock = std.mem.zeroes(linux.Flock);
         fl.type = linux.F.WRLCK;
         fl.whence = 0;
-        const cmd: i32 = if (deadline_ms == null) linux.F.SETLKW else linux.F.SETLK;
+        const cmd: i32 = if (deadline_ms == null) linux.F.OFD_SETLKW else linux.F.OFD_SETLK;
         while (true) {
             const rc = lock_ops.fcntl(fd, cmd, @intFromPtr(&fl));
             switch (linux.errno(rc)) {
@@ -1111,41 +1278,41 @@ pub const GroupLock = struct {
         return false;
     }
 
+    fn ensureGroupDir(dir: fsx.fd_t, root: []const u8, gid: linux.gid_t) AcquireError!void {
+        var st = fsx.fstat(dir) catch |err| return noted(err, root);
+        if (!st.isDir() or st.uid != linux.geteuid() or st.gid != gid) return error.NotGroupDir;
+        if ((st.mode & 0o002) != 0) return error.NotGroupDir;
+        if ((st.mode & 0o020) != 0 and (st.mode & 0o1000) == 0) {
+            const mode = (st.mode & 0o7777) | 0o3100;
+            sys.fchmod(dir, mode) catch |err| return noted(err, root);
+            st = fsx.fstat(dir) catch |err| return noted(err, root);
+        }
+        const world = (st.mode & 0o002) != 0;
+        const group_write_unsticky = (st.mode & 0o020) != 0 and (st.mode & 0o1000) == 0;
+        if (!st.isDir() or st.uid != linux.geteuid() or st.gid != gid or world or group_write_unsticky) {
+            return error.NotGroupDir;
+        }
+    }
+
     /// Lock `state_root/.lock` and `state_root/.lock.posix` for group `gid`.
-    /// Creates `state_root` if missing with mode `02770` and group `gid`.
+    /// Creates `state_root` if missing with mode `03770` and group `gid`.
+    /// Each path component is opened `O_NOFOLLOW`; `.`, `..`, and symlinks
+    /// are refused.
     pub fn acquire(gpa: Allocator, state_root: []const u8, gid: linux.gid_t, timeout_ms: ?u32) AcquireError!GroupLock {
         if (!callerInGroup(gid)) return error.NotGroupMember;
-        const atomic = @import("atomic.zig");
         const root = RootLock.withoutTrailingSlashes(state_root);
         sys.last_errno = .SUCCESS;
         clearOsFailure();
         preflightRoot(root) catch |err| return noted(err, root);
-        const existed = blk: {
-            if (fsx.statAt(fsx.cwd, root, false)) |_| break :blk true else |_| break :blk false;
-        };
-        var failed_path: ?[]const u8 = null;
-        atomic.makedirsTracked(root, &failed_path) catch |err| return noted(err, failed_path orelse root);
-        const dir = fsx.openDir(fsx.cwd, root, false) catch |err| return noted(err, root);
+        const dir = openStateRoot(root, 0o3770, gid) catch |err| return noted(err, root);
         defer sys.close(dir);
-        if (!existed) {
-            const created_st = fsx.fstat(dir) catch |err| return noted(err, root);
-            if (created_st.gid != gid) {
-                sys.fchown(dir, @bitCast(@as(i32, -1)), gid) catch |err| return noted(err, root);
-            }
-            if (created_st.uid == linux.geteuid()) {
-                sys.fchmod(dir, 0o2770) catch |err| return noted(err, root);
-            }
-        }
-        const st = fsx.fstat(dir) catch |err| return noted(err, root);
-        if (!st.isDir() or st.gid != gid or (st.mode & 0o002) != 0) return error.NotGroupDir;
         return acquireFd(gpa, dir, root, gid, timeout_ms);
     }
 
     /// Lock `.lock` and `.lock.posix` inside an already-open group directory.
     pub fn acquireFd(gpa: Allocator, dir: fsx.fd_t, root: []const u8, gid: linux.gid_t, timeout_ms: ?u32) AcquireError!GroupLock {
         if (!callerInGroup(gid)) return error.NotGroupMember;
-        const dir_st = fsx.fstat(dir) catch |err| return noted(err, root);
-        if (!dir_st.isDir() or dir_st.gid != gid or (dir_st.mode & 0o002) != 0) return error.NotGroupDir;
+        try ensureGroupDir(dir, root, gid);
         const deadline: ?i64 = if (timeout_ms) |t| nowMs() + t else null;
         const gate = (try openGroupLockFile(gpa, dir, root, gate_name, gid)) orelse return error.GateNotGroupLock;
         errdefer sys.close(gate);
@@ -1165,8 +1332,14 @@ pub const GroupLock = struct {
 
     fn openGroupLockFile(gpa: Allocator, dir: fsx.fd_t, root: []const u8, name: [:0]const u8, gid: linux.gid_t) (Error || Allocator.Error)!?fsx.fd_t {
         var attempt: u8 = 0;
+        var repaired = false;
         while (attempt < 4) : (attempt += 1) {
             if (fsx.statAt(dir, name, false)) |st| {
+                if (!repaired and st.isReg() and st.gid == gid and st.perm() == 0o660 and st.nlink > 1) {
+                    unlinkLockTemps(gpa, dir, name, st);
+                    repaired = true;
+                    continue;
+                }
                 if (!st.isReg() or st.nlink != 1 or st.gid != gid or st.perm() != 0o660) return null;
                 const fd = sys.openat(dir, name, .{
                     .ACCMODE = .RDWR,
@@ -1179,6 +1352,10 @@ pub const GroupLock = struct {
                 };
                 errdefer sys.close(fd);
                 const fst = fsx.fstat(fd) catch |err| return noted(err, null);
+                if (fst.dev != st.dev or fst.ino != st.ino or !fst.isReg() or fst.nlink != 1 or fst.gid != gid) {
+                    sys.close(fd);
+                    return null;
+                }
                 if (fst.uid == linux.geteuid() and (fst.mode & 0o777) != 0o660) {
                     sys.fchmod(fd, 0o660) catch |err| return noted(err, null);
                 }
@@ -1223,22 +1400,33 @@ pub const GroupLock = struct {
             var zn: [sys.path_max:0]u8 = undefined;
             const ztmp = try sys.z(&zt, tmp);
             const zname = try sys.z(&zn, name);
-            const link_rc = while (true) {
-                const rc = linux.linkat(dir, ztmp.ptr, dir, zname.ptr, 0);
+            var failed_rc = while (true) {
+                const rc = linux.renameat2(dir, ztmp.ptr, dir, zname.ptr, .{ .NOREPLACE = true });
                 if (linux.errno(rc) == .INTR) continue;
                 break rc;
             };
-            const link_e = linux.errno(link_rc);
-            if (link_e == .EXIST) {
-                // Another group member won the birth race; discard tmp and open winner.
+            var ren_e = linux.errno(failed_rc);
+            if (ren_e == .INVAL or ren_e == .NOSYS or ren_e == .OPNOTSUPP) {
+                if (fsx.statAt(dir, name, false)) |_| {
+                    sys.close(fd);
+                    continue;
+                } else |stat_err| switch (stat_err) {
+                    error.NotFound => {},
+                    else => |e| return notedUnder(e, root, name),
+                }
+                failed_rc = while (true) {
+                    const rc = linux.renameat(dir, ztmp.ptr, dir, zname.ptr);
+                    if (linux.errno(rc) == .INTR) continue;
+                    break rc;
+                };
+                ren_e = linux.errno(failed_rc);
+            }
+            if (ren_e == .EXIST) {
+                // Another caller won the birth race; discard tmp and open the winner.
                 sys.close(fd);
                 continue;
             }
-            if (link_e != .SUCCESS) {
-                const mapped_err = mapped(link_rc);
-                return notedUnder(mapped_err, root, name);
-            }
-            sys.unlinkat(dir, tmp, 0) catch |err| return notedUnder(err, root, tmp);
+            if (ren_e != .SUCCESS) return notedUnder(mapped(failed_rc), root, name);
             cleanup_tmp = false;
             if (try isSoleGroupLink(dir, root, name, fd, gid)) return fd;
             sys.close(fd);
@@ -1265,6 +1453,34 @@ pub const GroupLock = struct {
     }
 };
 
+fn isLockTemp(ent: []const u8, name: []const u8) bool {
+    if (ent.len <= name.len + 6 or ent[0] != '.') return false;
+    if (!std.mem.startsWith(u8, ent[1..], name)) return false;
+    const tail = ent[1 + name.len ..];
+    if (tail.len < 6 or tail[0] != '.') return false;
+    return std.mem.endsWith(u8, tail, ".tmp");
+}
+
+/// Drop same-inode `.{name}.*.tmp` names left by a crash between the old
+/// linkat and unlinkat. Other names stay.
+fn unlinkLockTemps(gpa: Allocator, dir: fsx.fd_t, name: []const u8, lock_st: fsx.Stat) void {
+    var it = fsx.DirIter.init(gpa, dir) catch return;
+    defer it.deinit(gpa);
+    var saved: [4][160]u8 = undefined;
+    var slen: [4]usize = undefined;
+    var sn: usize = 0;
+    while (it.next() catch return) |ent| {
+        if (sn >= saved.len or !isLockTemp(ent.name, name) or ent.name.len >= saved[0].len) continue;
+        const st = fsx.statAt(dir, ent.name, false) catch continue;
+        if (st.dev != lock_st.dev or st.ino != lock_st.ino) continue;
+        @memcpy(saved[sn][0..ent.name.len], ent.name);
+        slen[sn] = ent.name.len;
+        sn += 1;
+    }
+    var i: usize = 0;
+    while (i < sn) : (i += 1) sys.unlinkat(dir, saved[i][0..slen[i]], 0) catch {};
+}
+
 test "GroupLock births 0660 locks under umask 0077 and enforces group safety" {
     const gpa = std.testing.allocator;
     var pb: [sys.path_max]u8 = undefined;
@@ -1281,6 +1497,9 @@ test "GroupLock births 0660 locks under umask 0077 and enforces group safety" {
     defer _ = linux.syscall1(.umask, old_umask);
 
     const first = try GroupLock.acquire(gpa, base, my_gid, 0);
+    const root_st = try fsx.statAt(fsx.cwd, base, false);
+    try std.testing.expect((root_st.mode & 0o1000) != 0);
+    try std.testing.expect((root_st.mode & 0o2000) != 0);
     const gate_st = try fsx.fstat(first.gate);
     const posix_st = try fsx.fstat(first.posix);
     try std.testing.expectEqual(@as(u32, 0o660), gate_st.perm());

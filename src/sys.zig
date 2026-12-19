@@ -208,7 +208,8 @@ pub fn errnoText(e: linux.E) ?[]const u8 {
 /// errno of the last failed call when that errno maps to `err`; otherwise
 /// the usual errno for `err`.
 pub fn describe(err: Error) []const u8 {
-    const recorded = last_errno != .SUCCESS and last_errno != .INTR and errorFor(last_errno) == err;
+    // EINTR is a real result of close: the descriptor is already gone.
+    const recorded = last_errno != .SUCCESS and errorFor(last_errno) == err;
     if (err == error.NotRegularFile) return "not a regular file";
     const e: linux.E = if (recorded) last_errno else switch (err) {
         error.NotFound => .NOENT,
@@ -353,20 +354,36 @@ pub fn openat(dir: fd_t, path: []const u8, flags: O, mode: linux.mode_t) Error!f
     return @intCast(rc);
 }
 
-/// close(2). The result is ignored: Linux frees the descriptor even when
-/// close fails, so there is nothing to retry.
+/// close(2). Linux releases `fd` even when this fails, including on EINTR,
+/// so the caller must not close that number again. A deferred writeback
+/// error (NFS, Lustre, GPFS: EIO, ENOSPC, EDQUOT) is stored in `last_errno`
+/// and returned by `closeReport`. This function stays void so existing
+/// callers keep compiling. It is not retried.
 pub fn close(fd: fd_t) void {
-    _ = linux.close(fd);
+    closeReport(fd) catch {};
+}
+
+/// close(2) that reports a writeback error. The descriptor is already released.
+pub fn closeReport(fd: fd_t) Error!void {
+    const e = linux.errno(linux.close(fd));
+    if (e == .SUCCESS) return;
+    last_errno = e;
+    return errorFor(e);
 }
 
 /// Move an open descriptor out of the standard-stream slots 0, 1 and 2.
 /// A descriptor already at 3 or above is returned unchanged; one in 0..2
 /// is duplicated to 3 or above with `FD_CLOEXEC` set and closed at its
-/// original slot. On error the original descriptor is left open.
+/// original slot. If the duplicate fails, the original is left open. If
+/// closing the original reports a writeback error, the duplicate is closed
+/// too and that error is returned: the low number is already released.
 pub fn keepAboveStdio(fd: fd_t) Error!fd_t {
     if (fd >= 3) return fd;
     const moved = try call(linux.fcntl, .{ fd, linux.F.DUPFD_CLOEXEC, @as(usize, 3) });
-    close(fd);
+    closeReport(fd) catch |err| {
+        _ = linux.close(@intCast(moved));
+        return err;
+    };
     return @intCast(moved);
 }
 
@@ -375,40 +392,82 @@ pub fn read(fd: fd_t, buf: []u8) Error!usize {
     return call(linux.read, .{ fd, buf.ptr, buf.len });
 }
 
-/// The broken-pipe signal action saved around a write. The write ignores
-/// that signal and then puts the previous action back, so a closed pipe
-/// returns an error instead of killing the process.
+/// Thread signal mask saved around a write. SIGPIPE is blocked on this
+/// thread so a closed pipe returns EPIPE instead of killing the process.
+/// The process-wide disposition is not changed.
 pub const PipeSignal = struct {
-    /// The action in force before the signal was ignored.
-    old: linux.Sigaction,
-    /// True when the signal was set to ignore and `restore` must undo that.
+    /// Mask to put back. Meaningful when `ignored` is true.
+    old: linux.sigset_t,
+    /// True when this thread blocked SIGPIPE and `restore` must undo that.
     ignored: bool,
 
-    /// Put the saved action back when this value changed it.
+    /// Restore this thread's mask. A SIGPIPE queued while it was blocked,
+    /// and not already blocked before, is consumed first. Unblocking would
+    /// deliver it under the process disposition.
     pub fn restore(self: PipeSignal) void {
-        if (self.ignored) {
-            _ = linux.sigaction(.PIPE, &self.old, null);
-        }
+        if (!self.ignored) return;
+        var old = self.old;
+        if (!linux.sigismember(&old, .PIPE)) dropPendingPipe();
+        _ = linux.sigprocmask(linux.SIG.SETMASK, &old, null);
     }
 };
 
-/// Ignore the broken-pipe signal and return the previous action. When the
+fn dropPendingPipe() void {
+    var one = linux.sigemptyset();
+    linux.sigaddset(&one, .PIPE);
+    var zero = std.mem.zeroes(linux.timespec);
+    while (true) {
+        const rc = linux.syscall4(
+            .rt_sigtimedwait,
+            @intFromPtr(&one),
+            0,
+            @intFromPtr(&zero),
+            linux.NSIG / 8,
+        );
+        if (linux.errno(rc) == .INTR) continue;
+        return;
+    }
+}
+
+/// Block SIGPIPE on this thread and return the previous mask. When the
 /// call fails, `ignored` is false and `restore` changes nothing.
 pub fn ignorePipeSignal() PipeSignal {
-    var old: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
-    const ignore: linux.Sigaction = .{ .handler = .{ .handler = linux.SIG.IGN }, .mask = linux.sigemptyset(), .flags = 0 };
-    const ignored = linux.errno(linux.sigaction(.PIPE, &ignore, &old)) == .SUCCESS;
+    var block = linux.sigemptyset();
+    linux.sigaddset(&block, .PIPE);
+    var old = linux.sigemptyset();
+    const ignored = linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &block, &old)) == .SUCCESS;
     return .{ .old = old, .ignored = ignored };
 }
 
 /// write(2) until all of `bytes` is written, going on after a short write.
-/// A write that returns 0 is `error.NoSpace`.
+/// EINTR is retried. EAGAIN waits until the descriptor is writable, so a
+/// nonblocking pipe cannot stop after a short write. A closed pipe still
+/// returns EPIPE. A write that returns 0 is `error.NoSpace`.
 pub fn writeAll(fd: fd_t, bytes: []const u8) Error!void {
     var off: usize = 0;
     while (off < bytes.len) {
-        const n = try call(linux.write, .{ fd, bytes[off..].ptr, bytes.len - off });
+        const rc = linux.write(fd, bytes[off..].ptr, bytes.len - off);
+        if (linux.errno(rc) == .AGAIN) {
+            try waitWritable(fd);
+            continue;
+        }
+        const n = try map(rc) orelse continue;
         if (n == 0) return error.NoSpace;
         off += n;
+    }
+}
+
+fn waitWritable(fd: fd_t) Error!void {
+    var pfds = [1]linux.pollfd{.{
+        .fd = fd,
+        .events = linux.POLL.OUT,
+        .revents = 0,
+    }};
+    while (true) {
+        const rc = linux.poll(&pfds, 1, -1);
+        if (linux.errno(rc) == .INTR) continue;
+        _ = try map(rc);
+        return;
     }
 }
 
@@ -469,13 +528,17 @@ pub fn getegid() linux.gid_t {
 /// Returns the slice written into `out`, or `error.InvalidArgument` if `out`
 /// is too small for the process's supplementary groups.
 pub fn getgroups(out: []linux.gid_t) Error![]linux.gid_t {
-    const rc = try call(linux.getgroups, .{ out.len, out.ptr });
+    // size 0 asks for the count and does not write. Never form out[0..rc]
+    // when that count is larger than out.
+    const list: ?[*]linux.gid_t = if (out.len == 0) null else out.ptr;
+    const rc = try call(linux.getgroups, .{ out.len, list });
+    if (rc > out.len) return failErrno(.INVAL);
     return out[0..rc];
 }
 
 /// The number of supplementary groups of this process, getgroups(0, NULL).
 pub fn getgroupsCount() Error!usize {
-    return call(linux.getgroups, .{ @as(usize, 0), @as([*]linux.gid_t, undefined) });
+    return call(linux.getgroups, .{ @as(usize, 0), @as(?[*]linux.gid_t, null) });
 }
 
 test "describe prints the errno the kernel gave, as Python's OSError does" {
@@ -648,4 +711,67 @@ test "keepAboveStdio reports duplication failure when the descriptor table is fu
 
     const test_support = @import("test_support.zig");
     try test_support.expectChildPasses(Child.run);
+}
+
+test "getgroups does not slice past an empty buffer" {
+    var none: [0]linux.gid_t = .{};
+    const n = try getgroupsCount();
+    if (n == 0) {
+        const got = try getgroups(&none);
+        try std.testing.expectEqual(@as(usize, 0), got.len);
+        return;
+    }
+    try std.testing.expectError(error.InvalidArgument, getgroups(&none));
+    var buf: [64]linux.gid_t = undefined;
+    if (n > buf.len) return;
+    const got = try getgroups(buf[0..n]);
+    try std.testing.expectEqual(n, got.len);
+    if (n > 1) try std.testing.expectError(error.InvalidArgument, getgroups(buf[0 .. n - 1]));
+}
+
+test "closeReport returns the errno and does not retry a bad descriptor" {
+    try std.testing.expectError(error.InvalidArgument, closeReport(-1));
+    try std.testing.expectEqual(linux.E.BADF, last_errno);
+    close(-1);
+    try std.testing.expectEqual(linux.E.BADF, last_errno);
+}
+
+test "ignorePipeSignal blocks SIGPIPE on this thread only" {
+    var before: linux.Sigaction = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sigaction(.PIPE, null, &before)));
+    const saved = ignorePipeSignal();
+    var during: linux.Sigaction = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sigaction(.PIPE, null, &during)));
+    saved.restore();
+    var after: linux.Sigaction = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sigaction(.PIPE, null, &after)));
+    try std.testing.expectEqual(before.handler.handler, during.handler.handler);
+    try std.testing.expectEqual(before.handler.handler, after.handler.handler);
+}
+
+test "writeAll finishes after EAGAIN on a nonblocking pipe" {
+    var p: [2]fd_t = undefined;
+    _ = try call(linux.pipe2, .{ &p, linux.O{ .CLOEXEC = true, .NONBLOCK = true } });
+    defer close(p[0]);
+    defer close(p[1]);
+    var chunk: [4096]u8 = undefined;
+    @memset(&chunk, 'a');
+    while (true) {
+        const rc = linux.write(p[1], &chunk, chunk.len);
+        if (linux.errno(rc) == .AGAIN) break;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    }
+    const thr = try std.Thread.spawn(.{}, struct {
+        fn drain(fd: fd_t) void {
+            const ts: linux.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = linux.read(fd, &buf, buf.len);
+                if (linux.errno(n) != .SUCCESS or n == 0) break;
+            }
+        }
+    }.drain, .{p[0]});
+    try writeAll(p[1], "hello-after-eagain");
+    thr.join();
 }

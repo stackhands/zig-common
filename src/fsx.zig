@@ -60,12 +60,16 @@ pub const Stat = struct {
     blksize: u32 = 4096,
     /// Allocated 512-byte blocks, from `stx_blocks` (0 if omitted or sparse).
     blocks: u64 = 0,
-    /// Mount identifier from `STATX_MNT_ID` (Linux 5.8+; 0 when unavailable).
-    /// Differs across same-device bind mounts where `dev` is identical.
+    /// Mount identifier from `STATX_MNT_ID` (Linux 5.8+). Meaningful when
+    /// `mnt_id_valid` is set, including when the identifier is 0.
     mnt_id: u64 = 0,
+    /// True when `mnt_id` was reported by `STATX_MNT_ID`.
+    mnt_id_valid: bool = false,
     /// True when the kernel marks the path as a mount root
     /// (`STATX_ATTR_MOUNT_ROOT`), catching same-device bind mounts.
     mount_root: bool = false,
+    /// True when the kernel reported whether this path is a mount root.
+    mount_root_known: bool = false,
 
     /// True for a regular file.
     pub fn isReg(s: Stat) bool {
@@ -89,8 +93,14 @@ pub const Stat = struct {
     /// Catches same-device bind mounts that `dev` alone misses.
     pub fn sameMount(s: Stat, other: Stat) bool {
         if (s.dev != other.dev) return false;
-        if (s.mnt_id != 0 and other.mnt_id != 0 and s.mnt_id != other.mnt_id) return false;
+        if (s.mnt_id_valid and other.mnt_id_valid and s.mnt_id != other.mnt_id) return false;
         return true;
+    }
+
+    /// True when `no_xdev` can tell a same-device bind mount from this file.
+    /// Both `STATX_MNT_ID` and `STATX_ATTR_MOUNT_ROOT` have to be present.
+    pub fn xdevCheckable(s: Stat) bool {
+        return s.mnt_id_valid and s.mount_root_known;
     }
 };
 
@@ -160,7 +170,9 @@ fn fromStatx(x: linux.Statx) Stat {
         .blksize = if (x.blksize > 0) x.blksize else 4096,
         .blocks = if (x.mask.BLOCKS) x.blocks else 0,
         .mnt_id = if (x.mask.MNT_ID) x.mnt_id else 0,
+        .mnt_id_valid = x.mask.MNT_ID,
         .mount_root = x.attributes_mask.MOUNT_ROOT and x.attributes.MOUNT_ROOT,
+        .mount_root_known = x.attributes_mask.MOUNT_ROOT,
     };
 }
 
@@ -172,10 +184,12 @@ pub fn fstat(fd: fd_t) Error!Stat {
 }
 
 /// stat of `path` relative to `dir`; `follow` decides whether a final
-/// symbolic link is followed. Non-following calls pass `AT_NO_AUTOMOUNT`
-/// so directory walks do not trigger autofs/CVMFS traps, matching lstat(2).
+/// symbolic link is followed. Every call passes `AT_NO_AUTOMOUNT` so a
+/// directory walk does not trigger autofs/CVMFS traps. `follow` adds
+/// `AT_SYMLINK_NOFOLLOW` only when it is false.
 pub fn statAt(dir: fd_t, path: []const u8, follow: bool) Error!Stat {
-    return statAtFlags(dir, path, if (follow) 0 else (linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT), statx_mask);
+    const symlink: u32 = if (follow) 0 else linux.AT.SYMLINK_NOFOLLOW;
+    return statAtFlags(dir, path, linux.AT.NO_AUTOMOUNT | symlink, statx_mask);
 }
 
 /// Fast cached `statx(2)` passing `AT_STATX_DONT_SYNC` (`0x4000`). On Lustre,
@@ -183,8 +197,8 @@ pub fn statAt(dir: fd_t, path: []const u8, follow: bool) Error!Stat {
 /// when the caller only needs cached inode metadata (file type, dev, ino,
 /// mode, mnt_id).
 pub fn statAtCached(dir: fd_t, path: []const u8, follow: bool) Error!Stat {
-    const base: u32 = if (follow) 0 else (linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT);
-    return statAtFlags(dir, path, base | linux.AT.STATX_DONT_SYNC, statx_mask);
+    const symlink: u32 = if (follow) 0 else linux.AT.SYMLINK_NOFOLLOW;
+    return statAtFlags(dir, path, linux.AT.NO_AUTOMOUNT | symlink | linux.AT.STATX_DONT_SYNC, statx_mask);
 }
 
 /// `statx(2)` with caller-specified `AT_*` flags and `STATX` mask.
@@ -208,7 +222,24 @@ pub fn fgetxattr(fd: fd_t, name: [:0]const u8, buf: []u8) Error![]u8 {
         );
         if (linux.errno(rc) == .INTR) continue;
         const n = (try sys.result(rc)) orelse continue;
+        if (n > buf.len) return error.Range;
         return buf[0..n];
+    }
+}
+
+/// Byte length of extended attribute `name`, from `fgetxattr(2)` with a
+/// zero-sized buffer. The kernel returns the length and does not write.
+pub fn fgetxattrLen(fd: fd_t, name: [:0]const u8) Error!usize {
+    while (true) {
+        const rc = linux.syscall4(
+            .fgetxattr,
+            @as(usize, @bitCast(@as(isize, fd))),
+            @intFromPtr(name.ptr),
+            0,
+            0,
+        );
+        if (linux.errno(rc) == .INTR) continue;
+        return (try sys.result(rc)) orelse continue;
     }
 }
 
@@ -699,9 +730,11 @@ var test_force_no_openat2: bool = false;
 /// escapes, intermediate or trailing symlinks, magic links, and (when
 /// `no_xdev`) mount crossings.
 ///
-/// Falls back on `ENOSYS`/`EOPNOTSUPP`/`EINVAL`/`EPERM` (Linux < 5.6 or
-/// restricted seccomp) to a component-by-component `O_DIRECTORY|O_NOFOLLOW`
-/// walk verifying `sameMount` when `no_xdev` is set.
+/// Falls back on `ENOSYS`/`EOPNOTSUPP`/`EPERM` (Linux < 5.6 or restricted
+/// seccomp) to a component-by-component `O_DIRECTORY|O_NOFOLLOW` walk.
+/// Each opened directory is checked to still sit under `dir`. `EINVAL`
+/// does not fall back. When `no_xdev` is set, a stat that lacks mount id
+/// or mount-root is `error.Unsupported`.
 pub fn openBeneath(dir: fd_t, rel: []const u8, flags: linux.O, mode: linux.mode_t, no_xdev: bool) Error!fd_t {
     if (rel.len == 0 or rel[0] == '/') return error.InvalidArgument;
     var zb: [sys.path_max:0]u8 = undefined;
@@ -721,7 +754,7 @@ pub fn openBeneath(dir: fd_t, rel: []const u8, flags: linux.O, mode: linux.mode_
             switch (linux.errno(rc)) {
                 .SUCCESS => return @intCast(rc),
                 .INTR => continue,
-                .NOSYS, .OPNOTSUPP, .INVAL, .PERM => break,
+                .NOSYS, .OPNOTSUPP, .PERM => break,
                 .LOOP => {
                     sys.last_errno = .LOOP;
                     return error.SymLink;
@@ -735,6 +768,7 @@ pub fn openBeneath(dir: fd_t, rel: []const u8, flags: linux.O, mode: linux.mode_
     }
     // Fallback walk for Linux < 5.6 / seccomp blocking openat2.
     const root_st: ?Stat = if (no_xdev) try fstat(dir) else null;
+    if (root_st) |rs| if (!rs.mnt_id_valid) return error.Unsupported;
     var cur: fd_t = dir;
     var owned = false;
     errdefer if (owned) sys.close(cur);
@@ -746,11 +780,23 @@ pub fn openBeneath(dir: fd_t, rel: []const u8, flags: linux.O, mode: linux.mode_
         if (std.mem.eql(u8, comp, "..")) return error.CrossDevice;
         if (prev) |mid| {
             const next = try sys.openat(cur, mid, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+            const beneath = descriptorBeneath(dir, next) catch |err| {
+                sys.close(next);
+                return err;
+            };
+            if (!beneath) {
+                sys.close(next);
+                return error.CrossDevice;
+            }
             if (root_st) |rs| {
                 const nst = fstat(next) catch |err| {
                     sys.close(next);
                     return err;
                 };
+                if (!nst.mnt_id_valid) {
+                    sys.close(next);
+                    return error.Unsupported;
+                }
                 if (!nst.sameMount(rs) or nst.mount_root) {
                     sys.close(next);
                     return error.CrossDevice;
@@ -765,19 +811,65 @@ pub fn openBeneath(dir: fd_t, rel: []const u8, flags: linux.O, mode: linux.mode_
     const leaf = prev orelse return error.InvalidArgument;
     var leaf_flags = open_flags;
     leaf_flags.NOFOLLOW = true;
+    if (rel[rel.len - 1] == '/') leaf_flags.DIRECTORY = true;
+    const created = leaf_flags.CREAT and leaf_flags.EXCL;
+    const parent_ok = descriptorBeneath(dir, cur) catch |err| return err;
+    if (!parent_ok) return error.CrossDevice;
     const fd = try sys.openat(cur, leaf, leaf_flags, mode);
-    if (owned) sys.close(cur);
+    const still = descriptorBeneath(dir, cur) catch |err| {
+        sys.close(fd);
+        if (created) sys.unlinkat(cur, leaf, 0) catch {};
+        return err;
+    };
+    if (!still) {
+        sys.close(fd);
+        if (created) sys.unlinkat(cur, leaf, 0) catch {};
+        return error.CrossDevice;
+    }
     if (root_st) |rs| {
         const lst = fstat(fd) catch |err| {
             sys.close(fd);
+            if (created) sys.unlinkat(cur, leaf, 0) catch {};
             return err;
         };
+        if (!lst.mnt_id_valid) {
+            sys.close(fd);
+            if (created) sys.unlinkat(cur, leaf, 0) catch {};
+            return error.Unsupported;
+        }
         if (!lst.sameMount(rs) or lst.mount_root) {
             sys.close(fd);
+            if (created) sys.unlinkat(cur, leaf, 0) catch {};
             return error.CrossDevice;
         }
     }
+    if (owned) sys.close(cur);
+    owned = false;
     return fd;
+}
+
+fn descriptorBeneath(root: fd_t, start: fd_t) Error!bool {
+    const root_st = try fstat(root);
+    var cur_st = try fstat(start);
+    if (cur_st.dev == root_st.dev and cur_st.ino == root_st.ino) return true;
+    var walk = start;
+    var walk_owned = false;
+    defer if (walk_owned) sys.close(walk);
+    var guard: usize = 0;
+    while (guard < 64) : (guard += 1) {
+        const parent = sys.openat(walk, "..", .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch return false;
+        const pst = fstat(parent) catch |err| {
+            sys.close(parent);
+            return err;
+        };
+        if (walk_owned) sys.close(walk);
+        walk = parent;
+        walk_owned = true;
+        if (pst.dev == cur_st.dev and pst.ino == cur_st.ino) return false;
+        if (pst.dev == root_st.dev and pst.ino == root_st.ino) return true;
+        cur_st = pst;
+    }
+    return false;
 }
 
 var test_force_no_tmpfile: bool = false;
@@ -829,7 +921,7 @@ pub fn writeNewAtomic(dir: fd_t, name: []const u8, data: []const u8, mode: linux
         if (linkAnonymous(fd, dir, name)) |_| {
             open = false;
             sys.close(fd);
-            try sys.fsync(dir);
+            try fsyncNameParent(dir, name);
             return;
         } else |err| switch (err) {
             error.NotFound, error.Unsupported, error.AccessDenied => {
@@ -868,7 +960,7 @@ pub fn writeNewAtomic(dir: fd_t, name: []const u8, data: []const u8, mode: linux
             _ = try sys.call(linux.linkat, .{ dir, from_z.ptr, dir, to_z.ptr, 0 });
             done = true;
             sys.unlinkat(dir, tmp, 0) catch {};
-            try sys.fsync(dir);
+            try fsyncNameParent(dir, name);
             return;
         },
         else => {
@@ -877,7 +969,7 @@ pub fn writeNewAtomic(dir: fd_t, name: []const u8, data: []const u8, mode: linux
         },
     }
     done = true;
-    try sys.fsync(dir);
+    try fsyncNameParent(dir, name);
 }
 
 /// Open the directory `dir/path` for reading with `O_DIRECTORY`. `follow`
@@ -1162,7 +1254,7 @@ fn copyAclsWithPolicy(comptime X: type, from: fd_t, to: fd_t, policy: MoveAcross
             else => return err,
         };
         _ = sys.call(X.set, .{ to, name, buf[0..n] }) catch |err| switch (err) {
-            error.Unsupported, error.InvalidArgument => if (policy == .portable) return else return err,
+            error.Unsupported, error.InvalidArgument => if (policy == .portable) continue else return err,
             else => return err,
         };
         return;
@@ -1379,7 +1471,25 @@ fn copyLinkAt(src_dir: fd_t, src_name: []const u8, dst_dir: fd_t, dst_name: []co
     _ = try sys.call(linux.symlinkat, .{ (&out).ptr, dst_dir, (try sys.z(&in, dst_name)).ptr });
 }
 
+const TreeNode = struct { dev: u64, ino: u64 };
+const max_tree_depth: usize = 64;
+
 fn copyTreeContents(gpa: Allocator, src_fd: fd_t, dst_fd: fd_t, policy: MoveAcrossPolicy) (Error || Allocator.Error)!void {
+    var seen: std.ArrayList(TreeNode) = .empty;
+    defer seen.deinit(gpa);
+    const root = try fstat(src_fd);
+    try seen.append(gpa, .{ .dev = root.dev, .ino = root.ino });
+    try copyTreeWalk(gpa, src_fd, dst_fd, policy, &seen, root);
+}
+
+fn copyTreeWalk(
+    gpa: Allocator,
+    src_fd: fd_t,
+    dst_fd: fd_t,
+    policy: MoveAcrossPolicy,
+    seen: *std.ArrayList(TreeNode),
+    root: Stat,
+) (Error || Allocator.Error)!void {
     var it = try DirIter.init(gpa, src_fd);
     defer it.deinit(gpa);
     while (try it.next()) |e| {
@@ -1391,10 +1501,18 @@ fn copyTreeContents(gpa: Allocator, src_fd: fd_t, dst_fd: fd_t, policy: MoveAcro
                 try copyRegularInto(opened.fd, opened.stat, dst_fd, e.name, policy);
             },
             DT.DIR => {
-                var zbuf: [sys.path_max:0]u8 = undefined;
-                _ = try sys.call(linux.mkdirat, .{ dst_fd, (try sys.z(&zbuf, e.name)).ptr, @as(linux.mode_t, 0o700) });
                 const sdir = try openDir(src_fd, e.name, false);
                 defer sys.close(sdir);
+                const st = try fstat(sdir);
+                if (st.mount_root or !st.sameMount(root)) return error.CrossDevice;
+                for (seen.items) |prev| {
+                    if (prev.dev == st.dev and prev.ino == st.ino) return error.CrossDevice;
+                }
+                if (seen.items.len >= max_tree_depth) return error.CrossDevice;
+                try seen.append(gpa, .{ .dev = st.dev, .ino = st.ino });
+                defer _ = seen.pop();
+                var zbuf: [sys.path_max:0]u8 = undefined;
+                _ = try sys.call(linux.mkdirat, .{ dst_fd, (try sys.z(&zbuf, e.name)).ptr, @as(linux.mode_t, 0o700) });
                 const ddir = try openDir(dst_fd, e.name, false);
                 var dopen = true;
                 errdefer if (dopen) {
@@ -1403,8 +1521,7 @@ fn copyTreeContents(gpa: Allocator, src_fd: fd_t, dst_fd: fd_t, policy: MoveAcro
                     defer sys.last_errno = saved;
                     _ = publish_ops.close(ddir);
                 };
-                try copyTreeContents(gpa, sdir, ddir, policy);
-                const st = try fstat(sdir);
+                try copyTreeWalk(gpa, sdir, ddir, policy, seen, root);
                 try setModeOwnerAndAcl(sdir, st, ddir, policy);
                 try sys.fsync(ddir);
                 dopen = false;
@@ -1523,8 +1640,9 @@ pub fn moveAcross(gpa: Allocator, src_dir: fd_t, src_name: []const u8, dst_dir: 
 pub fn replaceContents(gpa: Allocator, dir: fd_t, name: []const u8, bytes: []const u8) (Error || Allocator.Error)!void {
     const old = try openRegular(dir, name, false);
     defer sys.close(old.fd);
-    const tmp = try gpa.print("{s}.tmp.{d}", .{ name, linux.getpid() });
-    defer gpa.free(tmp);
+    _ = gpa;
+    var tmp_buf: [sys.path_max]u8 = undefined;
+    const tmp = try tmpName(name, &tmp_buf);
     const fd = try sys.openat(dir, tmp, .{
         .ACCMODE = .WRONLY,
         .CREAT = true,
@@ -2232,6 +2350,11 @@ pub fn direntAt(buf: []const u8, off: usize, n: usize) Error!Dirent {
     };
 }
 
+fn direntNameOk(name: []const u8) bool {
+    if (name.len == 0 or name.len > 255) return false;
+    return std.mem.indexOfScalar(u8, name, '/') == null;
+}
+
 /// Directory entries, without "." and "..", in the order the file system
 /// returns them.
 pub const DirIter = struct {
@@ -2282,6 +2405,7 @@ pub const DirIter = struct {
             }
             const rec = try direntAt(it.buf, it.pos, it.end);
             it.pos = rec.next;
+            if (!direntNameOk(rec.name)) return error.Unexpected;
             if (std.mem.eql(u8, rec.name, ".") or std.mem.eql(u8, rec.name, "..")) continue;
             return .{ .name = rec.name, .type = rec.type, .ino = rec.ino };
         }
@@ -2396,26 +2520,61 @@ pub fn chmodNoFollow(dir: fd_t, name: []const u8, mode: linux.mode_t) Error!void
         sys.last_errno = .OPNOTSUPP;
         return error.SymLink;
     }
-    var proc_buf: [32:0]u8 = undefined;
-    const proc_path = std.fmt.bufPrintSentinel(&proc_buf, "/proc/self/fd/{d}", .{pfd}, 0) catch unreachable;
+    chmodVerified(pfd, st, mode) catch |err| switch (err) {
+        error.NotFound => {
+            // Minimal container without /proc mounted: open without
+            // following symlinks, verify same inode as the O_PATH pin,
+            // and fchmod(2) the descriptor directly.
+            const rfd = try sys.openat(dir, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true }, 0);
+            defer sys.close(rfd);
+            const rst = try fstat(rfd);
+            if (rst.dev != st.dev or rst.ino != st.ino or rst.isLink()) {
+                sys.last_errno = .LOOP;
+                return error.SymLink;
+            }
+            return sys.fchmod(rfd, mode);
+        },
+        else => return err,
+    };
+}
+
+fn chmodVerified(pfd: fd_t, pin: Stat, mode: linux.mode_t) Error!void {
+    var proc_buf: [64:0]u8 = undefined;
+    const proc_path = std.fmt.bufPrintSentinel(&proc_buf, "/proc/self/fd/{d}", .{pfd}, 0) catch return error.NameTooLong;
+    openMatchFchmod(proc_path, pin, mode) catch |err| switch (err) {
+        error.AccessDenied => return chmodPathMatch(proc_path, pin, mode),
+        else => return err,
+    };
+}
+
+fn openMatchFchmod(path: [:0]const u8, pin: Stat, mode: linux.mode_t) Error!void {
+    const rfd = try sys.openat(linux.AT.FDCWD, path, .{
+        .ACCMODE = .RDONLY,
+        .NONBLOCK = true,
+        .NOCTTY = true,
+    }, 0);
+    defer sys.close(rfd);
+    const rst = try fstat(rfd);
+    if (rst.dev != pin.dev or rst.ino != pin.ino or rst.isLink()) {
+        sys.last_errno = .LOOP;
+        return error.SymLink;
+    }
+    return sys.fchmod(rfd, mode);
+}
+
+fn chmodPathMatch(path: [:0]const u8, pin: Stat, mode: linux.mode_t) Error!void {
+    const pfd = try sys.openat(linux.AT.FDCWD, path, .{ .PATH = true }, 0);
+    defer sys.close(pfd);
+    const st = try fstat(pfd);
+    if (st.dev != pin.dev or st.ino != pin.ino or st.isLink()) {
+        sys.last_errno = .LOOP;
+        return error.SymLink;
+    }
     while (true) {
-        const prc = linux.fchmodat(linux.AT.FDCWD, proc_path.ptr, mode);
+        const prc = linux.fchmodat(linux.AT.FDCWD, path.ptr, mode);
         switch (linux.errno(prc)) {
             .SUCCESS => return,
             .INTR => continue,
-            .NOENT => {
-                // Minimal container without /proc mounted: open without
-                // following symlinks, verify same inode as the O_PATH pin,
-                // and fchmod(2) the descriptor directly.
-                const rfd = try sys.openat(dir, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true }, 0);
-                defer sys.close(rfd);
-                const rst = try fstat(rfd);
-                if (rst.dev != st.dev or rst.ino != st.ino) {
-                    sys.last_errno = .LOOP;
-                    return error.SymLink;
-                }
-                return sys.fchmod(rfd, mode);
-            },
             else => {
                 _ = try sys.result(prc);
                 return error.Unexpected;
@@ -2428,30 +2587,20 @@ pub fn chmodNoFollow(dir: fd_t, name: []const u8, mode: linux.mode_t) Error!void
 /// symbolic link. A failure is ignored. The removal that needed the mode
 /// reports its own error if the directory is still unreachable.
 fn chmodOwned(dir: fd_t, name: []const u8) void {
-    var zb: [sys.path_max:0]u8 = undefined;
-    const z = sys.z(&zb, name) catch return;
-    const rc = linux.fchmodat2(dir, z.ptr, 0o700, linux.AT.SYMLINK_NOFOLLOW);
-    switch (linux.errno(rc)) {
-        .SUCCESS => return,
-        .NOSYS => {},
-        else => return,
-    }
-    chmodOwnedPinned(dir, name);
-}
-
-/// `chmodOwned` for a kernel with no `fchmodat2` (before Linux 6.6). The
-/// name is opened once, `O_PATH|O_NOFOLLOW|O_DIRECTORY`, which needs no
-/// permission on the directory itself and never opens a symbolic link. The
-/// mode is then set on that descriptor's inode through `/proc/self/fd`,
-/// so a symbolic link put at `name` after the open changes nothing.
-fn chmodOwnedPinned(dir: fd_t, name: []const u8) void {
-    const fd = sys.openat(dir, name, .{ .PATH = true, .NOFOLLOW = true, .DIRECTORY = true }, 0) catch return;
-    defer sys.close(fd);
-    const st = fstat(fd) catch return;
+    const pfd = sys.openat(dir, name, .{ .PATH = true, .NOFOLLOW = true, .DIRECTORY = true }, 0) catch return;
+    defer sys.close(pfd);
+    const st = fstat(pfd) catch return;
     if (!st.isDir()) return;
-    var link_buf: [64]u8 = undefined;
-    const link = std.mem.printSentinel(&link_buf, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable;
-    _ = linux.fchmodat(linux.AT.FDCWD, link.ptr, 0o700);
+    chmodVerified(pfd, st, 0o700) catch |err| switch (err) {
+        error.NotFound => {
+            const rfd = sys.openat(dir, name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .DIRECTORY = true, .NONBLOCK = true, .NOCTTY = true }, 0) catch return;
+            defer sys.close(rfd);
+            const rst = fstat(rfd) catch return;
+            if (rst.dev != st.dev or rst.ino != st.ino or !rst.isDir()) return;
+            sys.fchmod(rfd, 0o700) catch {};
+        },
+        else => {},
+    };
 }
 
 /// Set the mode of the directory `dir/name` with `fchmodat`, which every
@@ -2534,20 +2683,20 @@ test "chmodOwnedPinned opens a mode-000 directory and does not follow a symlink"
     }
     try mkdirAt(scratch.fd, "locked");
     try setDirMode(scratch.fd, "locked", 0);
-    chmodOwnedPinned(scratch.fd, "locked");
+    chmodOwned(scratch.fd, "locked");
     try std.testing.expectEqual(@as(u32, 0o700), (try statAt(scratch.fd, "locked", false)).perm());
 
     // A symbolic link at the name: its target keeps its mode.
     try mkdirAt(scratch.fd, "target");
     try setDirMode(scratch.fd, "target", 0o500);
     _ = try sys.call(linux.symlinkat, .{ "target", scratch.fd, "link" });
-    chmodOwnedPinned(scratch.fd, "link");
+    chmodOwned(scratch.fd, "link");
     try std.testing.expectEqual(@as(u32, 0o500), (try statAt(scratch.fd, "target", false)).perm());
 
     // A regular file is not a directory to widen.
     try putBytes(scratch.fd, "file", "x\n");
     const before = (try statAt(scratch.fd, "file", false)).perm();
-    chmodOwnedPinned(scratch.fd, "file");
+    chmodOwned(scratch.fd, "file");
     try std.testing.expectEqual(before, (try statAt(scratch.fd, "file", false)).perm());
 }
 
@@ -2946,6 +3095,20 @@ test "copyAcls portable mode allows an unsupported destination ACL form" {
     };
     try copyAclsWithPolicy(Portable, 0, 1, .portable);
     try std.testing.expectError(error.Unsupported, copyAclsWithPolicy(Portable, 0, 1, .strict));
+
+    const Mixed = struct {
+        fn get(fd: fd_t, name: [:0]const u8, buf: []u8) usize {
+            return F.get(fd, name, buf);
+        }
+        fn set(_: fd_t, name: [:0]const u8, value: []const u8) usize {
+            if (std.mem.eql(u8, name, "system.posix_acl_access")) return F.set(0, name, value);
+            return @bitCast(-@as(isize, @backingInt(linux.E.OPNOTSUPP)));
+        }
+    };
+    F.reset(.{ .{ .bytes = "nfs4" }, .{ .bytes = "nfs4" }, .{ .bytes = "posix" } });
+    try copyAclsWithPolicy(Mixed, 0, 1, .portable);
+    try std.testing.expectEqualStrings("system.posix_acl_access", F.set_name);
+    try std.testing.expectEqualStrings("posix", F.set_buf[0..F.set_len]);
 }
 
 const MoveProbe = struct {
@@ -4401,4 +4564,128 @@ test "DirIter.initBorrowed exposes d_ino and openReadOnlyNoAtime reads regular f
     defer gpa.free(bytes);
     try std.testing.expectEqualStrings("hello", bytes);
     adviseDontNeed(rfd);
+}
+
+test "fgetxattr does not slice past a short buffer" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-xattr-probe");
+    defer scratch.deinit();
+    const fd = try sys.openat(scratch.fd, "attr", .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true }, 0o600);
+    defer sys.close(fd);
+    const rc = linux.syscall5(
+        .fsetxattr,
+        @as(usize, @bitCast(@as(isize, fd))),
+        @intFromPtr(@as([*:0]const u8, "user.x")),
+        @intFromPtr(@as([*]const u8, "abcd")),
+        4,
+        0,
+    );
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .OPNOTSUPP, .NOSYS, .PERM, .ACCES => return error.SkipZigTest,
+        else => return error.TestUnexpectedResult,
+    }
+    var empty: [0]u8 = .{};
+    try std.testing.expectError(error.Range, fgetxattr(fd, "user.x", &empty));
+    var short: [2]u8 = undefined;
+    try std.testing.expectError(error.Range, fgetxattr(fd, "user.x", &short));
+    try std.testing.expectEqual(@as(usize, 4), try fgetxattrLen(fd, "user.x"));
+    var buf: [4]u8 = undefined;
+    try std.testing.expectEqualStrings("abcd", try fgetxattr(fd, "user.x", &buf));
+}
+
+test "dirent names with a slash are refused" {
+    try std.testing.expect(direntNameOk("file"));
+    try std.testing.expect(direntNameOk("."));
+    try std.testing.expect(direntNameOk(".."));
+    try std.testing.expect(!direntNameOk(""));
+    try std.testing.expect(!direntNameOk("a/b"));
+    try std.testing.expect(!direntNameOk("../../.ssh/authorized_keys"));
+    var long: [256]u8 = undefined;
+    @memset(&long, 'a');
+    try std.testing.expect(!direntNameOk(&long));
+}
+
+test "xdevCheckable requires both mount id and mount root" {
+    const bare: Stat = .{
+        .mode = S.IFREG,
+        .uid = 0,
+        .gid = 0,
+        .nlink = 1,
+        .size = 0,
+        .atime = .{ .sec = 0, .nsec = 0 },
+        .mtime = .{ .sec = 0, .nsec = 0 },
+        .dev = 1,
+        .ino = 2,
+    };
+    try std.testing.expect(!bare.xdevCheckable());
+    var known = bare;
+    known.mnt_id_valid = true;
+    known.mount_root_known = true;
+    known.mnt_id = 7;
+    try std.testing.expect(known.xdevCheckable());
+    try std.testing.expect(known.sameMount(known));
+    var other = known;
+    other.mnt_id = 8;
+    try std.testing.expect(!known.sameMount(other));
+}
+
+test "openBeneath fallback closes the parent once and honors a trailing slash" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-beneath-fallback");
+    defer scratch.deinit();
+    _ = try sys.call(linux.mkdirat, .{ scratch.fd, "sub", @as(linux.mode_t, 0o755) });
+    const made = try sys.openat(scratch.fd, "sub/file", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    sys.close(made);
+    const saved = test_force_no_openat2;
+    test_force_no_openat2 = true;
+    defer test_force_no_openat2 = saved;
+    const fd = try openBeneath(scratch.fd, "sub/file", .{ .ACCMODE = .RDONLY }, 0, false);
+    defer sys.close(fd);
+    _ = try fstat(scratch.fd);
+    try std.testing.expectError(error.NotDir, openBeneath(scratch.fd, "sub/file/", .{ .ACCMODE = .RDONLY }, 0, false));
+    try std.testing.expectError(error.NotFound, openBeneath(scratch.fd, "sub/missing", .{ .ACCMODE = .RDONLY }, 0, false));
+    _ = try fstat(scratch.fd);
+    const st = try fstat(scratch.fd);
+    if (st.mnt_id_valid) {
+        const guarded = try openBeneath(scratch.fd, "sub/file", .{ .ACCMODE = .RDONLY }, 0, true);
+        sys.close(guarded);
+    } else {
+        try std.testing.expectError(error.Unsupported, openBeneath(scratch.fd, "sub/file", .{ .ACCMODE = .RDONLY }, 0, true));
+    }
+}
+
+test "replaceContents publishes when the pid temporary name is taken" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-replace-tmp");
+    defer scratch.deinit();
+    const fd = try sys.openat(scratch.fd, "cfg", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    try sys.writeAll(fd, "old\n");
+    sys.close(fd);
+    const blocked = try std.fmt.allocPrint(gpa, "cfg.tmp.{d}", .{linux.getpid()});
+    defer gpa.free(blocked);
+    const blocker = try sys.openat(scratch.fd, blocked, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o644);
+    sys.close(blocker);
+    try replaceContents(gpa, scratch.fd, "cfg", "new\n");
+    const got = try openRegular(scratch.fd, "cfg", false);
+    defer sys.close(got.fd);
+    const text = try readAll(gpa, got.fd, 16);
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings("new\n", text);
+}
+
+test "chmodNoFollow fallback does not follow a symlink" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-chmod-symlink");
+    defer scratch.deinit();
+    const fd = try sys.openat(scratch.fd, "file", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+    sys.close(fd);
+    _ = try sys.call(linux.symlinkat, .{ "file", scratch.fd, "link" });
+    const saved = test_force_no_fchmodat2;
+    test_force_no_fchmodat2 = true;
+    defer test_force_no_fchmodat2 = saved;
+    try std.testing.expectError(error.SymLink, chmodNoFollow(scratch.fd, "link", 0o777));
+    try std.testing.expectEqual(@as(u32, 0o600), (try statAt(scratch.fd, "file", false)).perm());
+    try chmodNoFollow(scratch.fd, "file", 0o640);
+    try std.testing.expectEqual(@as(u32, 0o640), (try statAt(scratch.fd, "file", false)).perm());
 }

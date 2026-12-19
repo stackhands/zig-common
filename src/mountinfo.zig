@@ -84,28 +84,69 @@ pub fn entries(a: Allocator, text: []const u8) Allocator.Error![]const Entry {
     return list.items;
 }
 
+const norm_cap: usize = 4096;
+
+fn normalizeAbs(path: []const u8, buf: *[norm_cap]u8) ?[]const u8 {
+    if (path.len == 0 or path[0] != '/') return null;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < path.len) {
+        while (i < path.len and path[i] == '/') i += 1;
+        if (i >= path.len) break;
+        const start = i;
+        while (i < path.len and path[i] != '/') i += 1;
+        const comp = path[start..i];
+        if (comp.len == 1 and comp[0] == '.') continue;
+        if (comp.len == 2 and comp[0] == '.' and comp[1] == '.') {
+            while (n > 0 and buf[n - 1] != '/') n -= 1;
+            if (n > 0) n -= 1;
+            continue;
+        }
+        if (n + 1 + comp.len > buf.len) return null;
+        buf[n] = '/';
+        n += 1;
+        @memcpy(buf[n..][0..comp.len], comp);
+        n += comp.len;
+    }
+    if (n == 0) {
+        buf[0] = '/';
+        return buf[0..1];
+    }
+    return buf[0..n];
+}
+
+fn coversNormalized(target: []const u8, path: []const u8) bool {
+    if (target.len == 1 and target[0] == '/') return true;
+    if (!std.mem.startsWith(u8, path, target)) return false;
+    return path.len == target.len or path[target.len] == '/';
+}
+
 /// True when `target` is an ancestor mount point of (or equal to) `path`.
+/// Both strings are lexically normalized first: repeated slashes collapse,
+/// and `.` and `..` are resolved. A path that is not absolute does not match.
 pub fn mountCovers(target: []const u8, path: []const u8) bool {
-    if (target.len == 0 or path.len == 0) return false;
-    if (std.mem.eql(u8, target, "/")) return path[0] == '/';
-    const trimmed = std.mem.trimEnd(u8, target, "/");
-    if (trimmed.len == 0) return path[0] == '/';
-    if (!std.mem.startsWith(u8, path, trimmed)) return false;
-    return path.len == trimmed.len or path[trimmed.len] == '/';
+    var tbuf: [norm_cap]u8 = undefined;
+    var pbuf: [norm_cap]u8 = undefined;
+    const nt = normalizeAbs(target, &tbuf) orelse return false;
+    const np = normalizeAbs(path, &pbuf) orelse return false;
+    return coversNormalized(nt, np);
 }
 
 /// Return the deepest mount entry in `list` whose `target` covers `path`.
 /// When multiple mounts share the exact same deepest target (overmounts),
 /// returns the last entry in `list` (the active top mount).
 pub fn holdingMount(list: []const Entry, path: []const u8) ?Entry {
+    var pbuf: [norm_cap]u8 = undefined;
+    const np = normalizeAbs(path, &pbuf) orelse return null;
     var best: ?Entry = null;
     var best_len: usize = 0;
+    var tbuf: [norm_cap]u8 = undefined;
     for (list) |e| {
-        if (!mountCovers(e.target, path)) continue;
-        const tlen = if (std.mem.eql(u8, e.target, "/")) 1 else std.mem.trimEnd(u8, e.target, "/").len;
-        if (best == null or tlen >= best_len) {
+        const nt = normalizeAbs(e.target, &tbuf) orelse continue;
+        if (!coversNormalized(nt, np)) continue;
+        if (best == null or nt.len >= best_len) {
             best = e;
-            best_len = tlen;
+            best_len = nt.len;
         }
     }
     return best;
@@ -181,6 +222,15 @@ test "holdingMount chooses deepest mount and honors overmounts" {
     try std.testing.expectEqualStrings("tmpfs", findById(list, 3).?.fstype);
     try std.testing.expect(findById(list, 0) == null);
     try std.testing.expect(findById(list, 999) == null);
+    try std.testing.expect(!mountCovers("/data", "/data/../etc/cron.d/job"));
+    try std.testing.expect(!mountCovers("/data", "/data/./../../etc/cron.d/job"));
+    try std.testing.expect(mountCovers("/data", "/data/./job"));
+    try std.testing.expect(!mountCovers("/scratch", "/scratch2/job"));
+    const dotdot = holdingMount(list, "/scratch/../etc/hosts").?;
+    try std.testing.expectEqualStrings("ext4", dotdot.fstype);
+    const escaped = try unescape(a, "/scratch/\\056\\056/etc");
+    const via_octal = holdingMount(list, escaped).?;
+    try std.testing.expectEqualStrings("ext4", via_octal.fstype);
 }
 
 test "fuzz mountinfo entries" {

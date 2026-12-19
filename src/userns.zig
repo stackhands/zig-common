@@ -23,15 +23,14 @@ pub const Failure = struct {
     errno: linux.E,
 
     /// True when the kernel or site policy forbids unprivileged user
-    /// namespaces or capabilities inside them (e.g.,
-    /// `user.max_user_namespaces=0`, Ubuntu's
+    /// namespaces (e.g., `user.max_user_namespaces=0`, Ubuntu's
     /// `kernel.apparmor_restrict_unprivileged_userns=1`, or seccomp).
+    /// True only when `unshare` itself failed. The process is then still
+    /// in the host namespaces. A later step runs after `unshare` and must
+    /// not be treated as a host-namespace refusal.
     pub fn namespaceRefused(f: Failure) bool {
         if (std.mem.eql(u8, f.step, "unshare")) {
             return f.errno == .PERM or f.errno == .ACCES or f.errno == .USERS or f.errno == .NOSPC;
-        }
-        if (std.mem.eql(u8, f.step, "make / private") or std.mem.eql(u8, f.step, "write")) {
-            return f.errno == .PERM or f.errno == .ACCES;
         }
         return false;
     }
@@ -74,6 +73,13 @@ fn writeProcText(path: [*:0]const u8, text: []const u8) linux.E {
     return .SUCCESS;
 }
 
+/// `unshare` has succeeded. This process cannot rejoin the host mount
+/// namespace. Returning would let a fallback `bindMount` into a shared
+/// peer group.
+fn abortEnteredNamespace() noreturn {
+    linux.exit_group(1);
+}
+
 /// Enter a new user + mount namespace (`CLONE_NEWUSER | CLONE_NEWNS`) using
 /// direct Linux syscalls and stack-only formatting (zero heap allocation).
 pub fn enter(opts: Options) ?Failure {
@@ -95,38 +101,34 @@ pub fn enter(opts: Options) ?Failure {
     // On Linux >= 3.19 unprivileged gid_map requires writing "deny" to
     // /proc/self/setgroups first. Ignore ENOENT on older kernels.
     const sg_err = writeProcText("/proc/self/setgroups", "deny");
-    if (sg_err != .SUCCESS and sg_err != .NOENT) {
-        return .{ .step = "write", .path = "/proc/self/setgroups", .errno = sg_err };
-    }
+    if (sg_err != .SUCCESS and sg_err != .NOENT) abortEnteredNamespace();
 
     var uid_buf: [64]u8 = undefined;
     const uid_line = std.fmt.bufPrint(&uid_buf, "{d} {d} 1\n", .{ inner_uid, outer_uid }) catch unreachable;
     const uid_err = writeProcText("/proc/self/uid_map", uid_line);
-    if (uid_err != .SUCCESS) return .{ .step = "write", .path = "/proc/self/uid_map", .errno = uid_err };
+    if (uid_err != .SUCCESS) abortEnteredNamespace();
 
     var gid_buf: [64]u8 = undefined;
     const gid_line = std.fmt.bufPrint(&gid_buf, "{d} {d} 1\n", .{ inner_gid, outer_gid }) catch unreachable;
     const gid_err = writeProcText("/proc/self/gid_map", gid_line);
-    if (gid_err != .SUCCESS) return .{ .step = "write", .path = "/proc/self/gid_map", .errno = gid_err };
+    if (gid_err != .SUCCESS) abortEnteredNamespace();
 
     if (opts.make_root_private) {
         const mrc = linux.mount("none", "/", null, linux.MS.REC | linux.MS.PRIVATE, 0);
         const merr = linux.errno(mrc);
-        if (merr != .SUCCESS) return .{ .step = "make / private", .path = "/", .errno = merr };
+        if (merr != .SUCCESS) abortEnteredNamespace();
     }
 
     if (opts.clear_ambient_caps) {
         const crc = linux.prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
         const cerr = linux.errno(crc);
-        if (cerr != .SUCCESS and cerr != .INVAL) {
-            return .{ .step = "prctl(PR_CAP_AMBIENT_CLEAR_ALL)", .path = "", .errno = cerr };
-        }
+        if (cerr != .SUCCESS and cerr != .INVAL) abortEnteredNamespace();
     }
 
     if (opts.no_new_privs) {
         const nrc = linux.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
         const nerr = linux.errno(nrc);
-        if (nerr != .SUCCESS) return .{ .step = "prctl(PR_SET_NO_NEW_PRIVS)", .path = "", .errno = nerr };
+        if (nerr != .SUCCESS) abortEnteredNamespace();
     }
 
     return null;
@@ -163,6 +165,19 @@ pub fn mountFs(source: []const u8, target: []const u8, fstype: []const u8, flags
     const err = linux.errno(rc);
     if (err != .SUCCESS) return .{ .step = "mount", .path = target, .errno = err };
     return null;
+}
+
+test "namespaceRefused is only a failed unshare" {
+    const refused: Failure = .{ .step = "unshare", .path = "", .errno = .PERM };
+    try std.testing.expect(refused.namespaceRefused());
+    const users: Failure = .{ .step = "unshare", .path = "", .errno = .USERS };
+    try std.testing.expect(users.namespaceRefused());
+    const private: Failure = .{ .step = "make / private", .path = "/", .errno = .PERM };
+    try std.testing.expect(!private.namespaceRefused());
+    const write: Failure = .{ .step = "write", .path = "/proc/self/uid_map", .errno = .ACCES };
+    try std.testing.expect(!write.namespaceRefused());
+    const other: Failure = .{ .step = "unshare", .path = "", .errno = .INVAL };
+    try std.testing.expect(!other.namespaceRefused());
 }
 
 test "userns.enter succeeds in forked child and maps uid/gid" {

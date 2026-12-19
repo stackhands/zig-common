@@ -470,26 +470,35 @@ fn decode(status: u32) Term {
     return .{ .signaled = status & 0x7f };
 }
 
+/// `waitid` result for this child.
+const ChildState = enum {
+    running,
+    exited,
+    vanished,
+};
+
 /// Wait up to `ms` (null: no limit) for the child to exit, leaving it
 /// unreaped (a zombie still holds its process group id, so the group cannot
-/// be reused while it is signalled). True once it has exited. False when
-/// `ms` elapses, or when `cancel` is set and the child is still running.
+/// be reused while it is signalled). `.exited` once that zombie is visible,
+/// or `pidfd` is readable (the fd pins the pid). `.vanished` on ECHILD.
+/// `.running` when `ms` elapses or `cancel` is set.
 /// Uses `poll(2)` on `pidfd` when available (Linux 5.3+) so waiting has
 /// zero polling latency and zero wasted timer wakeups.
-fn exitedWithin(pid: linux.pid_t, pidfd: ?sys.fd_t, ms: ?i64, cancel: ?*const std.atomic.Value(bool)) bool {
+fn exitedWithin(pid: linux.pid_t, pidfd: ?sys.fd_t, ms: ?i64, cancel: ?*const std.atomic.Value(bool)) ChildState {
     const until: ?i64 = if (ms) |m| nowMs() + m else null;
     while (true) {
         var info = std.mem.zeroes(linux.siginfo_t);
         const rc = linux.waitid(.PID, pid, &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null);
         switch (linux.errno(rc)) {
-            .SUCCESS => if (@backingInt(info.signo) != 0) return true,
+            .SUCCESS => if (@backingInt(info.signo) != 0) return .exited,
             .INTR => continue,
-            else => return true,
+            .CHILD => return .vanished,
+            else => return .exited,
         }
-        if (cancel) |c| if (c.load(.seq_cst)) return false;
+        if (cancel) |c| if (c.load(.seq_cst)) return .running;
         const wait_ms: i32 = if (until) |u| blk: {
             const left = u - nowMs();
-            if (left <= 0) return false;
+            if (left <= 0) return .running;
             const capped = if (cancel != null) @min(left, 20) else left;
             break :blk @intCast(@min(capped, std.math.maxInt(i32)));
         } else if (cancel != null) 20 else -1;
@@ -497,7 +506,7 @@ fn exitedWithin(pid: linux.pid_t, pidfd: ?sys.fd_t, ms: ?i64, cancel: ?*const st
             var p = [1]linux.pollfd{.{ .fd = pfd, .events = linux.POLL.IN, .revents = 0 }};
             const prc = linux.poll(&p, 1, wait_ms);
             switch (linux.errno(prc)) {
-                .SUCCESS => if (prc > 0 and (p[0].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR)) != 0) return true,
+                .SUCCESS => if (prc > 0 and (p[0].revents & (linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR)) != 0) return .exited,
                 .INTR => continue,
                 else => {},
             }
@@ -506,6 +515,33 @@ fn exitedWithin(pid: linux.pid_t, pidfd: ?sys.fd_t, ms: ?i64, cancel: ?*const st
         var ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
         _ = linux.nanosleep(&ts, null);
     }
+}
+
+fn signalChild(pid: linux.pid_t, pidfd: ?sys.fd_t, opts: Options, err: Error) void {
+    if (pidfd == null and exitedWithin(pid, pidfd, 0, null) == .vanished) return;
+    if (err == error.Canceled) {
+        kill(pid, pidfd, opts.new_session, .KILL);
+    } else {
+        kill(pid, pidfd, opts.new_session, .TERM);
+        if (exitedWithin(pid, pidfd, opts.grace_ms, null) == .running) {
+            kill(pid, pidfd, opts.new_session, .KILL);
+        }
+    }
+    if (pidfd == null and exitedWithin(pid, pidfd, 0, null) == .vanished) return;
+    if (opts.new_session) killGroup(pid, .KILL);
+    if (opts.new_session and opts.wait_for_group) waitGroupGone(pid);
+}
+
+fn finishFailure(pid: linux.pid_t, pidfd: ?sys.fd_t, opts: Options, err: Error) Error {
+    if (err != error.NoChild) {
+        signalChild(pid, pidfd, opts, err);
+    } else if (pidfd != null and opts.new_session) {
+        killGroup(pid, .KILL);
+        if (opts.wait_for_group) waitGroupGone(pid);
+    }
+    if (opts.pgid_out) |o| o.store(0, .seq_cst);
+    _ = reap(pid) catch null;
+    return err;
 }
 
 /// Reap the child. With SIGCHLD ignored (SIG_IGN or SA_NOCLDWAIT) the
@@ -700,7 +736,10 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
         var p = try pipe();
         p.w = sys.keepAboveStdio(p.w) catch |e| {
             sys.close(p.r);
-            sys.close(p.w);
+            // A failed duplicate leaves this descriptor open. A writeback
+            // error from closing the low slot means that number is already
+            // released, so closing it again would close a reused descriptor.
+            if (linux.errno(linux.fcntl(p.w, linux.F.GETFD, 0)) == .SUCCESS) sys.close(p.w);
             return e;
         };
         exec_p = p;
@@ -723,17 +762,37 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
         fd.* = -1;
     };
     if (fds[0] >= 0) setNonblock(fds[0]);
-    // Writing stdin to a child that stopped reading raises SIGPIPE, which
-    // would end this process; with it ignored the write fails with EPIPE,
-    // as in Python, which ignores SIGPIPE at startup. Restored on return.
+    // A stdin write after the child closes its pipe raises SIGPIPE in this
+    // thread. Block it on this thread and drop it before restoring the mask.
+    // The process-wide disposition is left alone.
     const pipe_signal: ?sys.PipeSignal = if (fds[0] >= 0) sys.ignorePipeSignal() else null;
     defer if (pipe_signal) |saved| saved.restore();
+    const deadline: ?i64 = if (opts.timeout_ms) |t| nowMs() + t else null;
     if (exec_p) |p| {
         sys.close(p.w);
         var e: u32 = 0;
-        const got = while (true) {
+        const got = exec_wait: while (true) {
+            if (opts.cancel) |c| if (c.load(.seq_cst)) {
+                return finishFailure(pid, pidfd, opts, error.Canceled);
+            };
+            var wait_ms: i32 = -1;
+            if (deadline) |d| {
+                const left = d - nowMs();
+                if (left <= 0) return finishFailure(pid, pidfd, opts, error.TimedOut);
+                wait_ms = @intCast(@min(left, std.math.maxInt(i32)));
+            }
+            if (opts.cancel != null and (wait_ms < 0 or wait_ms > 20)) wait_ms = 20;
+            var pfd = [1]linux.pollfd{.{ .fd = p.r, .events = linux.POLL.IN, .revents = 0 }};
+            const prc = linux.poll(&pfd, 1, wait_ms);
+            switch (linux.errno(prc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => break :exec_wait @as(usize, 0),
+            }
+            if (prc == 0) continue;
             const rc = linux.read(p.r, std.mem.asBytes(&e), 4);
-            if (linux.errno(rc) != .INTR) break if (linux.errno(rc) == .SUCCESS) rc else 0;
+            if (linux.errno(rc) == .INTR) continue;
+            break :exec_wait if (linux.errno(rc) == .SUCCESS) rc else 0;
         };
         if (got == 4) {
             if (opts.pgid_out) |o| o.store(0, .seq_cst);
@@ -753,7 +812,6 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
         fds[0] = -1;
     };
 
-    const deadline: ?i64 = if (opts.timeout_ms) |t| nowMs() + t else null;
     var failure: ?Error = null;
     var buf: [16 * 1024]u8 = undefined;
     loop: while (fds[0] >= 0 or fds[1] >= 0 or fds[2] >= 0) {
@@ -761,31 +819,38 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
             failure = error.Canceled;
             break;
         };
-        if (opts.end_with_leader and opts.new_session and exitedWithin(pid, pidfd, 0, null)) {
-            // The child is gone: stop its group, keep what is already in
-            // the pipes, and close them under any writer that left it.
-            killGroup(pid, .KILL);
-            for (fds[1..], 1..) |fd, i| {
-                if (fd < 0) continue;
-                setNonblock(fd);
-                var reads: usize = 0;
-                while (reads < 16) : (reads += 1) {
-                    const rc = linux.read(fd, &buf, buf.len);
-                    if (linux.errno(rc) != .SUCCESS or rc == 0) break;
-                    keep(i, buf[0..rc], &out, &err_buf, gpa, opts) catch |e| {
-                        failure = e;
-                        break;
-                    };
+        if (opts.end_with_leader and opts.new_session) switch (exitedWithin(pid, pidfd, 0, null)) {
+            .running => {},
+            .vanished => {
+                failure = error.NoChild;
+                break :loop;
+            },
+            .exited => {
+                // The child is gone: stop its group, keep what is already in
+                // the pipes, and close them under any writer that left it.
+                killGroup(pid, .KILL);
+                for (fds[1..], 1..) |fd, i| {
+                    if (fd < 0) continue;
+                    setNonblock(fd);
+                    var reads: usize = 0;
+                    while (reads < 16) : (reads += 1) {
+                        const rc = linux.read(fd, &buf, buf.len);
+                        if (linux.errno(rc) != .SUCCESS or rc == 0) break;
+                        keep(i, buf[0..rc], &out, &err_buf, gpa, opts) catch |e| {
+                            failure = e;
+                            break;
+                        };
+                    }
+                    sys.close(fds[i]);
+                    fds[i] = -1;
                 }
-                sys.close(fds[i]);
-                fds[i] = -1;
-            }
-            if (fds[0] >= 0) {
-                sys.close(fds[0]);
-                fds[0] = -1;
-            }
-            break;
-        }
+                if (fds[0] >= 0) {
+                    sys.close(fds[0]);
+                    fds[0] = -1;
+                }
+                break :loop;
+            },
+        };
         var wait: i32 = -1;
         if (deadline) |d| {
             const left = d - nowMs();
@@ -797,6 +862,7 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
         }
         const watch_pidfd = opts.end_with_leader and opts.new_session and pidfd != null;
         if (opts.end_with_leader and !watch_pidfd and (wait < 0 or wait > 20)) wait = 20;
+        if (opts.cancel != null and (wait < 0 or wait > 20)) wait = 20;
         var pfds: [4]linux.pollfd = undefined;
         var which_fd: [4]usize = undefined;
         var n: usize = 0;
@@ -855,24 +921,16 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
 
     if (failure == null) {
         const left: ?i64 = if (deadline) |d| @max(d - nowMs(), 0) else null;
-        if (!exitedWithin(pid, pidfd, left, opts.cancel)) {
-            const canceled = if (opts.cancel) |c| c.load(.seq_cst) else false;
-            failure = if (canceled) error.Canceled else error.TimedOut;
+        switch (exitedWithin(pid, pidfd, left, opts.cancel)) {
+            .exited => {},
+            .vanished => failure = error.NoChild,
+            .running => {
+                const canceled = if (opts.cancel) |c| c.load(.seq_cst) else false;
+                failure = if (canceled) error.Canceled else error.TimedOut;
+            },
         }
     }
-    if (failure) |err| {
-        if (err == error.Canceled) {
-            kill(pid, pidfd, opts.new_session, .KILL);
-        } else {
-            kill(pid, pidfd, opts.new_session, .TERM);
-            if (!exitedWithin(pid, pidfd, opts.grace_ms, null)) kill(pid, pidfd, opts.new_session, .KILL);
-        }
-        if (opts.new_session) killGroup(pid, .KILL);
-        if (opts.new_session and opts.wait_for_group) waitGroupGone(pid);
-        if (opts.pgid_out) |o| o.store(0, .seq_cst);
-        _ = reap(pid) catch null;
-        return err;
-    }
+    if (failure) |err| return finishFailure(pid, pidfd, opts, err);
     // Members of the child's group outliving it are not ours to keep; the
     // unreaped leader keeps the group id from being reused until this is sent.
     if (opts.new_session) killGroup(pid, .KILL);
@@ -885,6 +943,40 @@ pub fn run(gpa: Allocator, exe: []const u8, argv: []const []const u8, envp: Envp
 }
 
 const no_env: Envp = &[_:null]?[*:0]const u8{};
+
+test "cancel is observed while poll waits on an idle child" {
+    var flag = std.atomic.Value(bool).init(false);
+    const thr = try std.Thread.spawn(.{}, struct {
+        fn go(f: *std.atomic.Value(bool)) void {
+            const ts: linux.timespec = .{ .sec = 0, .nsec = 30 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+            f.store(true, .seq_cst);
+        }
+    }.go, .{&flag});
+    defer thr.join();
+    const failed = run(std.testing.allocator, "/bin/sleep", &.{ "sleep", "30" }, no_env, .{
+        .timeout_ms = 2_000,
+        .cancel = &flag,
+        .grace_ms = 50,
+    });
+    try std.testing.expectError(error.Canceled, failed);
+}
+
+test "exec_error timeout kills a child held before exec" {
+    var fds: [2]sys.fd_t = undefined;
+    _ = try sys.call(linux.pipe2, .{ &fds, linux.O{ .CLOEXEC = true } });
+    defer sys.close(fds[0]);
+    defer sys.close(fds[1]);
+    const started = nowMs();
+    const failed = run(std.testing.allocator, "/bin/sleep", &.{ "sleep", "30" }, no_env, .{
+        .exec_error = true,
+        .timeout_ms = 300,
+        .hold_before_setsid = fds[0],
+        .grace_ms = 50,
+    });
+    try std.testing.expectError(error.TimedOut, failed);
+    try std.testing.expect(nowMs() - started < 5_000);
+}
 
 test "run captures stdout, stderr and the exit code" {
     const gpa = std.testing.allocator;

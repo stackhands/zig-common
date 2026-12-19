@@ -62,6 +62,7 @@ pub const AccessFs = struct {
             MAKE_FIFO | MAKE_BLOCK | MAKE_SYM;
         if (abi >= 2) mask |= REFER;
         if (abi >= 3) mask |= TRUNCATE;
+        if (abi >= 5) mask |= IOCTL_DEV;
         return mask;
     }
 
@@ -100,6 +101,43 @@ pub const Error = sys.Error || error{
     /// Landlock is not compiled in or not enabled in the running kernel.
     Unavailable,
 };
+
+const resolve_no_magiclinks: u64 = 0x02;
+const resolve_no_symlinks: u64 = 0x04;
+
+const OpenHow = extern struct {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+};
+
+fn openNoSymlink(path: []const u8) Error!fsx.fd_t {
+    var buf: [sys.path_max:0]u8 = undefined;
+    const zpath = try sys.z(&buf, path);
+    const how = OpenHow{
+        .flags = @as(u32, @bitCast(linux.O{ .PATH = true, .CLOEXEC = true })),
+        .mode = 0,
+        .resolve = resolve_no_magiclinks | resolve_no_symlinks,
+    };
+    const fd_arg: linux.syscall_arg_t = @as(u32, @bitCast(fsx.cwd));
+    while (true) {
+        const rc = linux.syscall4(
+            .openat2,
+            fd_arg,
+            @intFromPtr(zpath.ptr),
+            @intFromPtr(&how),
+            @sizeOf(OpenHow),
+        );
+        switch (linux.errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            else => {
+                _ = try sys.result(rc);
+                return error.Unexpected;
+            },
+        }
+    }
+}
 
 /// Query the highest Landlock ABI version supported by the running kernel
 /// (1 on Linux 5.13+, 2 on 5.19+, 3 on 6.2+, ...). Returns `null` when
@@ -190,11 +228,14 @@ pub const Ruleset = struct {
         }
     }
 
-    /// Open `path` with `O_PATH | O_CLOEXEC` and attach a path-beneath rule.
+    /// Open `path` without following a symlink and attach a path-beneath rule.
+    /// `openat2(RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` rejects a link
+    /// anywhere in the path. A link is not given write rights.
     pub fn addPath(self: *const Ruleset, path: []const u8, allowed: u64) Error!void {
-        const pfd = try sys.openat(fsx.cwd, path, .{ .PATH = true }, 0);
+        const pfd = try openNoSymlink(path);
         defer sys.close(pfd);
         const st = try fsx.fstat(pfd);
+        if (st.isLink()) return error.SymLink;
         try self.addPathFd(pfd, allowed, st.isDir());
     }
 
@@ -256,6 +297,10 @@ test "landlock ABI mask scaling and live kernel enforcement in child process" {
     try std.testing.expect((AccessFs.writeRights(2) & AccessFs.REFER) != 0);
     try std.testing.expect((AccessFs.writeRights(2) & AccessFs.TRUNCATE) == 0);
     try std.testing.expect((AccessFs.writeRights(3) & AccessFs.TRUNCATE) != 0);
+    try std.testing.expect((AccessFs.writeRights(4) & AccessFs.IOCTL_DEV) == 0);
+    try std.testing.expect((AccessFs.writeRights(5) & AccessFs.IOCTL_DEV) != 0);
+    try std.testing.expect((AccessFs.READ_ONLY_DIR & AccessFs.IOCTL_DEV) == 0);
+    try std.testing.expect((AccessFs.forTarget(AccessFs.READ_ONLY_DIR, true, 5) & AccessFs.IOCTL_DEV) == 0);
 
     const abi = abiVersion() orelse return; // Kernel without Landlock LSM enabled.
     try std.testing.expect(abi >= 1);
@@ -323,4 +368,29 @@ test "landlock ABI mask scaling and live kernel enforcement in child process" {
     const raw: u32 = @bitCast(status);
     try std.testing.expect(linux.W.IFEXITED(raw));
     try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(raw));
+}
+
+test "addPath rejects a symlink instead of granting its target" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "landlock-nosym");
+    defer scratch.deinit();
+    _ = try sys.call(linux.mkdirat, .{ scratch.fd, "real", @as(linux.mode_t, 0o755) });
+    const real = try std.fmt.allocPrint(gpa, "{s}/real", .{scratch.path});
+    defer gpa.free(real);
+    const link = try std.fmt.allocPrint(gpa, "{s}/link", .{scratch.path});
+    defer gpa.free(link);
+    var zb: [sys.path_max:0]u8 = undefined;
+    var lb: [sys.path_max:0]u8 = undefined;
+    _ = try sys.call(linux.symlinkat, .{ (try sys.z(&zb, real)).ptr, fsx.cwd, (try sys.z(&lb, link)).ptr });
+    var rs = Ruleset.init(null) catch |err| switch (err) {
+        error.Unavailable => return error.SkipZigTest,
+        else => return err,
+    };
+    defer rs.deinit();
+    rs.allowReadWrite(link) catch |err| switch (err) {
+        error.SymLink => return,
+        error.Unsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    return error.TestUnexpectedResult;
 }

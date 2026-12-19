@@ -195,7 +195,10 @@ fn sectionTable(e_shnum: u16, section0_size: ?u64, shentsize: u64, shoff: u64, f
     const table_bytes = try mul(shnum, shentsize);
     if (table_bytes > max_static_file) return error.Damaged;
     const table_end = try add(shoff, table_bytes);
-    if (table_end > file_len) return null;
+    if (table_end > file_len) {
+        if (shoff != 0) return error.Truncated;
+        return null;
+    }
     return shnum;
 }
 
@@ -214,7 +217,7 @@ fn collectDynsymRefs(
     dynstr_size: u64,
     refs: *std.ArrayList(u64),
 ) ParseError!void {
-    const file_len = reader.totalLen() catch return;
+    const file_len = try reader.totalLen();
     const shoff = readAddr(class, eh, if (class.bits == 64) 40 else 32) catch return;
     const shentsize = readInt(u16, class.endian, eh, if (class.bits == 64) 58 else 46) catch return;
     const e_shnum = readInt(u16, class.endian, eh, if (class.bits == 64) 60 else 48) catch return;
@@ -234,40 +237,42 @@ fn collectDynsymRefs(
         else
             @as(u64, std.mem.readInt(u32, tmp[0..4], class.endian));
     };
-    const shnum = (sectionTable(e_shnum, section0, shentsize, shoff, file_len) catch return) orelse return;
+    const shnum = (try sectionTable(e_shnum, section0, shentsize, shoff, file_len)) orelse return;
     const hdr_len: usize = if (class.bits == 64) 64 else 40;
     const sym_min: u64 = if (class.bits == 64) 24 else 16;
 
     var i: u64 = 0;
     while (i < shnum) : (i += 1) {
-        const off = add(shoff, mul(i, shentsize) catch return) catch return;
+        const off = add(shoff, mul(i, shentsize) catch return error.Damaged) catch return error.Damaged;
         var sh: [64]u8 = undefined;
-        reader.readExact(sh[0..hdr_len], off) catch return;
-        const kind = readInt(u32, class.endian, sh[0..hdr_len], 4) catch return;
+        reader.readExact(sh[0..hdr_len], off) catch return error.Truncated;
+        const kind = readInt(u32, class.endian, sh[0..hdr_len], 4) catch return error.Damaged;
         if (kind != sht_dynsym) continue;
 
-        // The first SHT_DYNSYM header is the only one read: every exit
-        // below leaves the function.
-        const sym_off = readAddr(class, sh[0..hdr_len], if (class.bits == 64) 24 else 16) catch return;
-        const sym_size = readAddr(class, sh[0..hdr_len], if (class.bits == 64) 32 else 20) catch return;
-        const str_index = readInt(u32, class.endian, sh[0..hdr_len], if (class.bits == 64) 40 else 24) catch return;
-        const ent_raw = readAddr(class, sh[0..hdr_len], if (class.bits == 64) 56 else 36) catch return;
+        // The first SHT_DYNSYM header is the only one read. A header that
+        // names a dynamic symbol table and then does not describe it is
+        // damaged: a successful parse with a short `dynstr_refs` list would
+        // hide a tail-merged string from relocation.
+        const sym_off = readAddr(class, sh[0..hdr_len], if (class.bits == 64) 24 else 16) catch return error.Damaged;
+        const sym_size = readAddr(class, sh[0..hdr_len], if (class.bits == 64) 32 else 20) catch return error.Damaged;
+        const str_index = readInt(u32, class.endian, sh[0..hdr_len], if (class.bits == 64) 40 else 24) catch return error.Damaged;
+        const ent_raw = readAddr(class, sh[0..hdr_len], if (class.bits == 64) 56 else 36) catch return error.Damaged;
         const entsize = if (ent_raw != 0) ent_raw else sym_min;
-        if (entsize < sym_min or sym_size > max_static_file) return;
-        if (@as(u64, str_index) >= shnum) return;
+        if (entsize < sym_min or sym_size > max_static_file) return error.Damaged;
+        if (@as(u64, str_index) >= shnum) return error.Damaged;
         {
-            const soff = add(shoff, mul(str_index, shentsize) catch return) catch return;
+            const soff = add(shoff, mul(str_index, shentsize) catch return error.Damaged) catch return error.Damaged;
             var strh: [64]u8 = undefined;
-            reader.readExact(strh[0..hdr_len], soff) catch return;
-            const linked_off = readAddr(class, strh[0..hdr_len], if (class.bits == 64) 24 else 16) catch return;
-            if (linked_off != dynstr_off) return;
+            reader.readExact(strh[0..hdr_len], soff) catch return error.Truncated;
+            const linked_off = readAddr(class, strh[0..hdr_len], if (class.bits == 64) 24 else 16) catch return error.Damaged;
+            if (linked_off != dynstr_off) return error.Damaged;
         }
-        const sym_end = add(sym_off, sym_size) catch return;
-        if (sym_end > file_len) return;
-        const sym_n: usize = std.math.cast(usize, sym_size) orelse return;
+        const sym_end = add(sym_off, sym_size) catch return error.Damaged;
+        if (sym_end > file_len) return error.Truncated;
+        const sym_n: usize = std.math.cast(usize, sym_size) orelse return error.Damaged;
         const sym = try a.alloc(u8, sym_n);
         defer a.free(sym);
-        reader.readExact(sym, sym_off) catch return;
+        reader.readExact(sym, sym_off) catch return error.Truncated;
 
         return appendSymbolRefs(a, class, sym, entsize, sym_min, dynstr_size, max_dynsym_refs, refs);
     }
@@ -288,17 +293,18 @@ fn appendSymbolRefs(
 ) ParseError!void {
     var taken: usize = 0;
     var pos: u64 = 0;
-    while (true) {
-        const ent_end = add(pos, sym_min) catch break;
-        if (ent_end > sym.len) break;
-        const ent_at: usize = std.math.cast(usize, pos) orelse break;
-        const name_off = readInt(u32, class.endian, sym, ent_at) catch break;
+    while (pos < sym.len) {
+        const ent_end = try add(pos, sym_min);
+        if (ent_end > sym.len) return error.Damaged;
+        const ent_at: usize = std.math.cast(usize, pos) orelse return error.Damaged;
+        const name_off = try readInt(u32, class.endian, sym, ent_at);
         if (name_off != 0 and @as(u64, name_off) < dynstr_size) {
             if (taken >= limit) return error.Damaged;
             taken += 1;
             try refs.append(a, name_off);
         }
-        pos = add(pos, entsize) catch break;
+        pos = try add(pos, entsize);
+        if (pos > sym.len) return error.Damaged;
     }
 }
 
@@ -569,10 +575,26 @@ pub fn targetOf(path: []const u8) ?[]const u8 {
 /// A host directory the EESSI compatibility layer replaces.
 pub fn isHostPath(path: []const u8) bool {
     if (path.len == 0 or path[0] != '/') return false;
-    var rest = path;
-    while (rest.len > 0 and rest[0] == '/') rest = rest[1..];
-    const end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
-    const first = rest[0..end];
+    var buf: [4096]u8 = undefined;
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (n == 0) return false;
+            while (n > 0 and buf[n - 1] != '/') n -= 1;
+            if (n > 0) n -= 1;
+            continue;
+        }
+        if (n + 1 + part.len > buf.len) return false;
+        buf[n] = '/';
+        @memcpy(buf[n + 1 ..][0..part.len], part);
+        n += 1 + part.len;
+    }
+    if (n < 2) return false;
+    const body = buf[1..n];
+    const slash = std.mem.indexOfScalar(u8, body, '/') orelse body.len;
+    const first = body[0..slash];
     return std.mem.eql(u8, first, "lib") or std.mem.eql(u8, first, "lib64") or std.mem.eql(u8, first, "usr");
 }
 
@@ -802,6 +824,8 @@ fn symtabNamesFd(a: Allocator, fd: sys.fd_t) ParseError!?[]const []const u8 {
 
 /// Read `/cvmfs` strings, baked markers, and watched `.symtab` symbols from `fd`.
 pub fn staticNotes(a: Allocator, fd: sys.fd_t) ParseError!StaticNotes {
+    const st = fsx.fstat(fd) catch return error.Damaged;
+    if (!st.isReg() or st.size > max_static_file) return error.Damaged;
     var count: usize = 0;
     var markers: std.ArrayList([]const u8) = .empty;
     errdefer markers.deinit(a);
@@ -814,11 +838,14 @@ pub fn staticNotes(a: Allocator, fd: sys.fd_t) ParseError!StaticNotes {
     var carry_len: usize = 0;
     var off: u64 = 0;
     var window: [string_chunk + string_overlap]u8 = undefined;
-    while (true) {
+    while (off < st.size) {
         if (carry_len > 0) @memcpy(window[0..carry_len], carry[0..carry_len]);
-        const got = try preadSome(fd, window[carry_len..][0..string_chunk], off);
+        const remain = st.size - off;
+        const want: usize = @intCast(@min(remain, string_chunk));
+        const got = try preadSome(fd, window[carry_len..][0..want], off);
+        if (got < want) return error.Truncated;
         const n = carry_len + got;
-        const last = got < string_chunk;
+        const last = off + got >= st.size;
         const record_end: usize = if (last) n else n - string_overlap;
         if (n > 0) try absorbStrings(a, &count, &markers, &samples, window[0..n], record_end);
         if (last) break;
@@ -993,6 +1020,21 @@ test "appendSymbolRefs and symbolNamesWithin stop at their caps" {
     // One name too many, then one byte too many.
     try std.testing.expectError(error.Damaged, symbolNamesWithin(gpa, class, &sym, strtab, 24, 24, 3, 4 * 6));
     try std.testing.expectError(error.Damaged, symbolNamesWithin(gpa, class, &sym, strtab, 24, 24, 4, 4 * 6 - 1));
+}
+
+test "isHostPath normalizes dot segments" {
+    try std.testing.expect(isHostPath("/usr/lib/libc.so.6"));
+    try std.testing.expect(isHostPath("/lib64/ld-linux.so"));
+    try std.testing.expect(isHostPath("/tmp/../usr/lib/libc.so.6"));
+    try std.testing.expect(!isHostPath("/usr/../../etc/passwd"));
+    try std.testing.expect(!isHostPath("/opt/lib/libc.so.6"));
+    try std.testing.expect(!isHostPath("usr/lib/libc.so.6"));
+}
+
+test "staticNotes rejects a non-regular descriptor" {
+    const fd = try sys.openat(fsx.cwd, "/dev/null", .{}, 0);
+    defer sys.close(fd);
+    try std.testing.expectError(error.Damaged, staticNotes(std.testing.allocator, fd));
 }
 
 test "fuzz elf parseBytes" {

@@ -139,7 +139,7 @@ pub const BatchStat = struct {
         follow: bool,
         out: []StatOutcome,
     ) Allocator.Error!void {
-        const flags: u32 = if (follow) 0 else (linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT);
+        const flags: u32 = linux.AT.NO_AUTOMOUNT | (if (follow) @as(u32, 0) else linux.AT.SYMLINK_NOFOLLOW);
         return self.statxAllWithFlags(a, dir, names, flags, fsx.default_statx_mask, out);
     }
 
@@ -254,7 +254,11 @@ pub const BatchStat = struct {
                     return;
                 };
                 for (slab.cqes[0..got]) |cqe| {
-                    const idx: usize = @intCast(cqe.user_data);
+                    const idx = batchIndex(cqe.user_data, count) orelse {
+                        self.deinit();
+                        statxSync(dir, names[offset..], flags, mask, out[offset..]);
+                        return;
+                    };
                     if (cqe.res == 0) {
                         out[offset + idx] = .{ .ok = fsx.statFromStatx(slab.raw_bufs[idx]) };
                     } else {
@@ -347,14 +351,14 @@ pub const BatchStat = struct {
             }
 
             var submitted_count: usize = 0;
+            var ok: [max_depth]bool = std.mem.zeroes([max_depth]bool);
             var ring = &self.ring.?;
             for (0..count) |i| {
                 if (!slab.valid_entry[i]) continue;
                 const start = slab.path_offsets[i];
                 const zptr: [*:0]const u8 = @ptrCast(arena_bytes[start..].ptr);
                 _ = ring.unlinkat(@intCast(i), dir, zptr, flags) catch {
-                    self.unlink_supported = false;
-                    unlinkSync(dir, names[offset..], flags, out[offset..]);
+                    abandonUnlink(self, slab, dir, names[offset..], flags, out[offset..], count, &ok);
                     return;
                 };
                 submitted_count += 1;
@@ -366,29 +370,30 @@ pub const BatchStat = struct {
             }
 
             _ = ring.submit_and_wait(@intCast(submitted_count)) catch {
-                self.unlink_supported = false;
-                unlinkSync(dir, names[offset..], flags, out[offset..]);
+                abandonUnlink(self, slab, dir, names[offset..], flags, out[offset..], count, &ok);
                 return;
             };
 
             var seen: usize = 0;
-            var unsupported_op = false;
+            var unsupported_n: usize = 0;
+            var bad_cqe = false;
             while (seen < submitted_count) {
                 const got = ring.copy_cqes(slab.cqes[0..@min(batch_cap, submitted_count - seen)], 1) catch {
-                    self.unlink_supported = false;
-                    unlinkSync(dir, names[offset..], flags, out[offset..]);
+                    abandonUnlink(self, slab, dir, names[offset..], flags, out[offset..], count, &ok);
                     return;
                 };
                 for (slab.cqes[0..got]) |cqe| {
-                    const idx: usize = @intCast(cqe.user_data);
+                    const idx = batchIndex(cqe.user_data, count) orelse {
+                        bad_cqe = true;
+                        continue;
+                    };
                     if (cqe.res == 0) {
+                        ok[idx] = true;
                         out[offset + idx] = .ok;
                     } else {
                         const raw_rc: usize = @bitCast(@as(isize, cqe.res));
                         const e = linux.errno(raw_rc);
-                        if (e == .NOSYS or e == .OPNOTSUPP) {
-                            unsupported_op = true;
-                        }
+                        if (e == .NOSYS or e == .OPNOTSUPP or e == .INVAL) unsupported_n += 1;
                         if (sys.result(raw_rc)) |_| {
                             out[offset + idx] = .{ .err = error.Unexpected };
                         } else |err| {
@@ -399,16 +404,92 @@ pub const BatchStat = struct {
                 seen += got;
             }
 
-            if (unsupported_op) {
-                self.unlink_supported = false;
-                unlinkSync(dir, names[offset..], flags, out[offset..]);
+            if (bad_cqe) {
+                abandonUnlink(self, slab, dir, names[offset..], flags, out[offset..], count, &ok);
                 return;
+            }
+
+            // Linux 5.6-5.10 posts -EINVAL for IORING_OP_UNLINKAT. Only an
+            // all-unsupported batch means the opcode is missing. Successes
+            // stay put; a mixed batch syncs the other entries and keeps the ring.
+            if (unsupported_n == submitted_count) {
+                self.unlink_supported = false;
+                unlinkSyncSkipped(dir, names[offset..], flags, out[offset..], count, &ok, true);
+                return;
+            }
+            if (unsupported_n > 0) {
+                unlinkSyncSkipped(dir, names[offset..], flags, out[offset..], count, &ok, false);
             }
 
             offset += count;
         }
     }
 };
+
+fn batchIndex(user_data: u64, count: usize) ?usize {
+    const idx = std.math.cast(usize, user_data) orelse return null;
+    if (idx >= count) return null;
+    return idx;
+}
+
+fn discardRing(self: *BatchStat) void {
+    const depth = self.depth;
+    if (self.ring) |*r| {
+        r.deinit();
+        self.ring = null;
+    }
+    self.ring = initBestRing(depth);
+    self.unlink_supported = self.ring != null;
+}
+
+fn abandonUnlink(
+    self: *BatchStat,
+    slab: *ScratchSlab,
+    dir: fsx.fd_t,
+    names: []const []const u8,
+    flags: u32,
+    out: []UnlinkOutcome,
+    batch_count: usize,
+    ok: *[max_depth]bool,
+) void {
+    if (self.ring) |*ring| {
+        const cap = @min(batch_count, slab.cqes.len);
+        while (cap > 0) {
+            const got = ring.copy_cqes(slab.cqes[0..cap], 0) catch break;
+            if (got == 0) break;
+            for (slab.cqes[0..got]) |cqe| {
+                const idx = batchIndex(cqe.user_data, batch_count) orelse continue;
+                if (cqe.res != 0) continue;
+                ok[idx] = true;
+                out[idx] = .ok;
+            }
+        }
+    }
+    // deinit drops unsubmitted SQEs before path bytes are reused.
+    discardRing(self);
+    unlinkSyncSkipped(dir, names, flags, out, batch_count, ok, true);
+}
+
+fn unlinkSyncSkipped(
+    dir: fsx.fd_t,
+    names: []const []const u8,
+    flags: u32,
+    out: []UnlinkOutcome,
+    batch_count: usize,
+    skip: *const [max_depth]bool,
+    include_tail: bool,
+) void {
+    const n = @min(batch_count, names.len);
+    for (0..n) |i| {
+        if (skip[i]) continue;
+        if (sys.unlinkat(dir, names[i], flags)) |_| {
+            out[i] = .ok;
+        } else |err| {
+            out[i] = .{ .err = err };
+        }
+    }
+    if (include_tail and n < names.len) unlinkSync(dir, names[n..], flags, out[n..]);
+}
 
 fn statxSync(dir: fsx.fd_t, names: []const []const u8, flags: u32, mask: linux.STATX, out: []StatOutcome) void {
     for (names, 0..) |name, i| {
@@ -550,4 +631,30 @@ test "BatchStat unlinkAtAll removes files and dirs via io_uring and sync fallbac
     try std.testing.expectEqual(UnlinkOutcome.ok, dir_out[0]);
     try std.testing.expectEqual(UnlinkOutcome.ok, dir_out[1]);
     try std.testing.expectEqual(UnlinkOutcome{ .err = error.NotFound }, dir_out[2]);
+}
+
+test "batchIndex rejects a completion outside the batch" {
+    try std.testing.expectEqual(@as(?usize, 0), batchIndex(0, 4));
+    try std.testing.expectEqual(@as(?usize, 3), batchIndex(3, 4));
+    try std.testing.expect(batchIndex(4, 4) == null);
+    try std.testing.expect(batchIndex(std.math.maxInt(u64), 4) == null);
+}
+
+test "unlinkSyncSkipped does not unlink a completion that already succeeded" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "uring-unlink-skip");
+    defer scratch.deinit();
+    const names = [_][]const u8{ "keep.bin", "drop.bin" };
+    for (names) |name| {
+        const fd = try sys.openat(scratch.fd, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+        sys.close(fd);
+    }
+    var out: [2]UnlinkOutcome = .{ .{ .err = error.Unexpected }, .{ .err = error.Unexpected } };
+    var skip: [max_depth]bool = std.mem.zeroes([max_depth]bool);
+    skip[0] = true;
+    unlinkSyncSkipped(scratch.fd, &names, 0, &out, 2, &skip, false);
+    try std.testing.expectEqual(UnlinkOutcome{ .err = error.Unexpected }, out[0]);
+    try std.testing.expectEqual(UnlinkOutcome.ok, out[1]);
+    _ = try fsx.statAt(scratch.fd, "keep.bin", false);
+    try std.testing.expectError(error.NotFound, fsx.statAt(scratch.fd, "drop.bin", false));
 }

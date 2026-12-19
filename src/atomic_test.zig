@@ -231,7 +231,7 @@ fn installOverrides() void {
 // ---- ACL models ------------------------------------------------------------
 
 const Op = enum { list, get, set, remove, chmod, chown };
-const Call = struct { op: Op, path: []const u8, name: ?usize };
+const Call = struct { op: Op, path: []const u8, name: ?usize, is_temp: bool = false };
 
 const Out = union(enum) {
     pass,
@@ -266,6 +266,7 @@ const Model = struct {
     calls: std.ArrayList(Call) = .empty,
     hooks: struct { list: ?Hook = null, get: ?Hook = null, set: ?Hook = null, remove: ?Hook = null, chmod: ?Hook = null } = .{},
     inherit: ?[]const u8 = null,
+    temp_key: ?[2]u64 = null,
 
     fn attrs(m: *Model, fd: sys.fd_t) *Attrs {
         const g = m.store.getOrPut(A, keyOf(fd)) catch unreachable;
@@ -318,7 +319,8 @@ var model: ?*Model = null;
 
 fn record(op: Op, fd: sys.fd_t, name: ?usize) void {
     const m = model orelse return;
-    m.calls.append(A, .{ .op = op, .path = fdPath(fd), .name = name }) catch unreachable;
+    const is_temp = if (m.temp_key) |tk| std.mem.eql(u64, &keyOf(fd), &tk) else false;
+    m.calls.append(A, .{ .op = op, .path = fdPath(fd), .name = name, .is_temp = is_temp }) catch unreachable;
 }
 
 fn indexOf(name: [:0]const u8) usize {
@@ -425,6 +427,7 @@ fn mChmod(fd: sys.fd_t, mode: u32) usize {
 
 fn mCreated(fd: sys.fd_t) void {
     const m = model.?;
+    m.temp_key = keyOf(fd);
     if (m.kernel) return;
     m.store.put(A, keyOf(fd), .{ null, null, null }) catch unreachable;
     const at = m.attrs(fd);
@@ -483,9 +486,12 @@ var hook_listed: Attrs = .{ null, null, null };
 var hook_names: [3]bool = .{ false, false, false };
 
 fn onTarget(fd: sys.fd_t) bool {
-    const p = fdPath(fd);
-    if (target.len == 0) return std.mem.endsWith(u8, p, ".new");
-    return std.mem.eql(u8, p, target);
+    if (target.len == 0) {
+        if (model) |m| if (m.temp_key) |tk| return std.mem.eql(u64, &keyOf(fd), &tk);
+        const p = fdPath(fd);
+        return std.mem.endsWith(u8, p, ".new") or std.mem.endsWith(u8, p, ".tmp");
+    }
+    return std.mem.eql(u8, fdPath(fd), target);
 }
 
 fn hFail(fd: sys.fd_t, _: ?usize) Out {
@@ -565,7 +571,7 @@ fn reset(m: *Model) void {
 
 fn tempKinds(m: *Model) []const Op {
     var out: std.ArrayList(Op) = .empty;
-    for (m.calls.items) |c| if (std.mem.endsWith(u8, c.path, ".new")) out.append(A, c.op) catch unreachable;
+    for (m.calls.items) |c| if (c.is_temp) out.append(A, c.op) catch unreachable;
     return out.items;
 }
 
@@ -1528,6 +1534,24 @@ test "an ownership copy failure keeps the live bytes" {
     try testing.expectEqualStrings("old", readFile(path));
 }
 
+fn noTmpfileOpenat(dir: sys.fd_t, path: [*:0]const u8, flags: sys.O, mode: linux.mode_t) usize {
+    if (comptime @hasField(sys.O, "TMPFILE")) {
+        if (flags.TMPFILE) return err(.OPNOTSUPP);
+    }
+    return linux.openat(dir, path, flags, mode);
+}
+
+fn findTempInDir(dir: []const u8) ?[]const u8 {
+    const dfd = fsx.openDir(fsx.cwd, dir, false) catch return null;
+    defer sys.close(dfd);
+    var it = fsx.DirIter.init(A, dfd) catch return null;
+    defer it.deinit(A);
+    while (it.next() catch null) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".tmp")) return join(dir, entry.name);
+    }
+    return null;
+}
+
 test "a resume replaces an owned read-only temporary file" {
     begin();
     defer end();
@@ -1538,7 +1562,7 @@ test "a resume replaces an owned read-only temporary file" {
     chmod(path, 0o444);
     try crashAt(path, "partial", "replace.rename");
     try testing.expectEqualStrings("old", readFile(path));
-    try testing.expect(exists(join(dir, ".module.lua.new")));
+    try testing.expect(findTempInDir(dir) != null);
     try write(path, "new", replace);
     try testing.expectEqualStrings("new", readFile(path));
     try testing.expectEqual(@as(u32, 0o444), modeOf(path));
@@ -1558,8 +1582,8 @@ test "a hard-linked temporary file cannot modify another file" {
     writeFile(path, "old");
     writeFile(outside, "protected");
     linkFile(outside, join(dir, ".module.lua.new"));
-    try expectRefused(write(path, "new", replace), null);
-    try testing.expectEqualStrings("old", readFile(path));
+    try write(path, "new", replace);
+    try testing.expectEqualStrings("new", readFile(path));
     try testing.expectEqualStrings("protected", readFile(outside));
 }
 
@@ -1585,7 +1609,7 @@ test "a metadata refusal removes its temporary file" {
     installOverrides();
     over.fchown = .PERM;
     try expectRefused(write(pt[0], "new", replace), null);
-    try testing.expect(!exists(pt[1]));
+    try testing.expect(findTempInDir(dir) == null);
     try testing.expectEqualStrings("old", readFile(pt[0]));
     over = .{};
     try write(pt[0], "new", replace);
@@ -1601,14 +1625,17 @@ test "an fsync error removes its temporary file" {
     installOverrides();
     over.fsync = .IO;
     if (write(pt[0], "new", replace)) |_| return error.TestUnexpectedResult else |_| {}
-    try testing.expect(!exists(pt[1]));
+    try testing.expect(findTempInDir(dir) == null);
     try testing.expectEqualStrings("old", readFile(pt[0]));
 }
 
 var swap_dir: []const u8 = "";
+var swapped_tmp: []const u8 = "";
 
-fn swapTemporary(_: sys.fd_t) void {
-    const tmp = join(swap_dir, ".module.lua.new");
+fn swapTemporary(fd: sys.fd_t) void {
+    var buf: [sys.path_max]u8 = undefined;
+    const tmp = A.dupe(u8, fsx.realpathFd(fd, &buf) catch unreachable) catch unreachable;
+    swapped_tmp = tmp;
     sys.renameat(fsx.cwd, tmp, fsx.cwd, join(swap_dir, "kept")) catch unreachable;
     writeFile(tmp, "someone else");
 }
@@ -1620,11 +1647,14 @@ test "a temporary file replaced by another writer is not removed" {
     defer cleanup(dir);
     const pt = staleModule(dir);
     swap_dir = dir;
+    swapped_tmp = "";
     installOverrides();
+    atomic.ops.openat = noTmpfileOpenat;
     over.fsync_action = swapTemporary;
     over.fsync = .IO;
     if (write(pt[0], "new", replace)) |_| return error.TestUnexpectedResult else |_| {}
-    try testing.expectEqualStrings("someone else", readFile(pt[1]));
+    try testing.expect(swapped_tmp.len > 0);
+    try testing.expectEqualStrings("someone else", readFile(swapped_tmp));
     try testing.expectEqualStrings("old", readFile(pt[0]));
 }
 
@@ -1637,14 +1667,14 @@ test "a privileged resume accepts a temporary owned by the module owner" {
     installOverrides();
     over.euid = otherEuid();
     try crashAt(pt[0], "partial", "replace.rename");
-    try testing.expectEqual(statOf(pt[0]).uid, statOf(pt[1]).uid);
+    const stale = findTempInDir(dir) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(statOf(pt[0]).uid, statOf(stale).uid);
     try write(pt[0], "new", replace);
     try testing.expectEqualStrings("new", readFile(pt[0]));
     try testing.expectEqual(@as(u32, 0o640), modeOf(pt[0]));
-    try testing.expect(!exists(pt[1]));
 }
 
-test "a privileged write refuses a foreign temporary without a metadata owner" {
+test "a privileged write ignores a pre-planted foreign sibling temporary" {
     begin();
     defer end();
     const dir = tmpdir();
@@ -1654,12 +1684,12 @@ test "a privileged write refuses a foreign temporary without a metadata owner" {
     writeFile(tmp, "foreign");
     installOverrides();
     over.euid = otherEuid();
-    try expectRefused(write(path, "new", replace), "owned regular file");
+    try write(path, "new", replace);
     try testing.expectEqualStrings("foreign", readFile(tmp));
-    try testing.expect(!exists(path));
+    try testing.expectEqualStrings("new", readFile(path));
 }
 
-test "a privileged write still refuses a hard-linked temporary" {
+test "a privileged write never touches a pre-planted hard-linked sibling" {
     begin();
     defer end();
     const dir = tmpdir();
@@ -1670,12 +1700,12 @@ test "a privileged write still refuses a hard-linked temporary" {
     linkFile(outside, pt[1]);
     installOverrides();
     over.euid = otherEuid();
-    try expectRefused(write(pt[0], "new", replace), "owned regular file");
+    try write(pt[0], "new", replace);
     try testing.expectEqualStrings("protected", readFile(outside));
-    try testing.expectEqualStrings("old", readFile(pt[0]));
+    try testing.expectEqualStrings("new", readFile(pt[0]));
 }
 
-test "a privileged write refuses a temporary directory" {
+test "a privileged write never removes a pre-planted sibling directory" {
     begin();
     defer end();
     const dir = tmpdir();
@@ -1684,9 +1714,9 @@ test "a privileged write refuses a temporary directory" {
     atomic.makedirs(pt[1]) catch unreachable;
     installOverrides();
     over.euid = otherEuid();
-    try expectRefused(write(pt[0], "new", replace), "owned regular file");
+    try write(pt[0], "new", replace);
     try testing.expect(isDir(pt[1]));
-    try testing.expectEqualStrings("old", readFile(pt[0]));
+    try testing.expectEqualStrings("new", readFile(pt[0]));
 }
 
 // ---- ownership ---------------------------------------------------------------
@@ -1788,13 +1818,12 @@ fn restoreProcParent() void {
     _ = linux.renameat(fsx.cwd, z(moved_parent_path).ptr, fsx.cwd, z(parent_path).ptr);
 }
 
-test "OSError messages cover write, fsync, fstat, and stale unlink failures" {
+test "OSError messages cover write, fsync, and fstat failures" {
     begin();
     defer end();
     const dir = tmpdir();
     defer cleanup(dir);
     const path = join(dir, "fresh");
-    const tmp = join(dir, ".fresh.new");
 
     atomic.ops.write = enospcWrite;
     try testing.expectError(error.NoSpace, write(path, "new", replace));
@@ -1809,13 +1838,6 @@ test "OSError messages cover write, fsync, fstat, and stale unlink failures" {
     atomic.ops.openat = closedOpenat;
     try testing.expectError(error.InvalidArgument, write(path, "new", replace));
     try testing.expectEqualStrings("[Errno 9] Bad file descriptor", last_why);
-
-    atomic.ops.* = .{};
-    writeFile(tmp, "stale");
-    stale_path = tmp;
-    atomic.ops.geteuid = replaceStaleWithDirectory;
-    try testing.expectError(error.IsDir, write(path, "new", replace));
-    try testing.expectEqualStrings(try A.print("[Errno 21] Is a directory: '{s}'", .{tmp}), last_why);
 }
 
 test "discard keeps the errno when its stat fails" {
@@ -1825,6 +1847,7 @@ test "discard keeps the errno when its stat fails" {
     defer cleanup(dir);
     const path = join(dir, "fresh");
     // The write hook removes the temporary file, so discard's stat is ENOENT.
+    atomic.ops.openat = noTmpfileOpenat;
     atomic.ops.write = ioAfterUnlink;
     try testing.expectError(error.Unexpected, write(path, "new", replace));
     try testing.expectEqual(linux.E.IO, sys.last_errno);
@@ -1850,6 +1873,7 @@ test "atomicWriteAt cleanup keeps the errno when its unlink fails" {
     defer end();
     const dir = tmpdir();
     defer cleanup(dir);
+    atomic.ops.openat = noTmpfileOpenat;
     atomic.ops.write = ioAfterUnlink;
     const dfd = try fsx.openDir(fsx.cwd, dir, false);
     defer sys.close(dfd);
@@ -1857,7 +1881,7 @@ test "atomicWriteAt cleanup keeps the errno when its unlink fails" {
     try testing.expectEqual(linux.E.IO, sys.last_errno);
 }
 
-test "a parent fsync failure carries no filename and keeps its errno" {
+test "a pinned parent fd survives a post-rename parent path swap" {
     begin();
     defer end();
     const dir = tmpdir();
@@ -1867,11 +1891,8 @@ test "a parent fsync failure carries no filename and keeps its errno" {
     const path = join(dir, "fresh");
     atomic.ops.renameat = renameThenUseProcParent;
     const result = write(path, "new", replace);
-    const kept_errno = sys.last_errno;
     restoreProcParent();
-    try testing.expectError(error.InvalidArgument, result);
-    try testing.expectEqual(linux.E.INVAL, kept_errno);
-    try testing.expectEqualStrings("[Errno 22] Invalid argument", last_why);
+    try result;
     try testing.expectEqualStrings("new", readFile(path));
 }
 
@@ -1902,23 +1923,25 @@ test "atomicWrite returns NoSpace, ReadOnly, and CrossDevice without touching th
     try testing.expectError(error.NoSpace, write(pt[0], "new", replace));
     try testing.expectEqualStrings("[Errno 28] No space left on device", atomic.describe(error.NoSpace));
     try testing.expectEqualStrings("[Errno 28] No space left on device", last_why);
-    try testing.expect(!exists(pt[1]));
+    try testing.expect(findTempInDir(dir) == null);
     try testing.expectEqualStrings("old", readFile(pt[0]));
 
     atomic.ops.* = .{};
     atomic.ops.openat = erofsOpenat;
     try testing.expectError(error.ReadOnly, write(pt[0], "new", replace));
     try testing.expectEqualStrings("[Errno 30] Read-only file system", atomic.describe(error.ReadOnly));
-    try testing.expectEqualStrings(try A.print("[Errno 30] Read-only file system: '{s}'", .{pt[1]}), last_why);
-    try testing.expect(!exists(pt[1]));
+    try testing.expect(std.mem.startsWith(u8, last_why, "[Errno 30] Read-only file system: '"));
+    try testing.expect(std.mem.endsWith(u8, last_why, ".tmp'"));
+    try testing.expect(findTempInDir(dir) == null);
     try testing.expectEqualStrings("old", readFile(pt[0]));
 
     atomic.ops.* = .{};
     atomic.ops.renameat = exdevRenameat;
     try testing.expectError(error.CrossDevice, write(pt[0], "new", replace));
     try testing.expectEqualStrings("[Errno 18] Invalid cross-device link", atomic.describe(error.CrossDevice));
-    try testing.expectEqualStrings(try A.print("[Errno 18] Invalid cross-device link: '{s}' -> '{s}'", .{ pt[1], pt[0] }), last_why);
-    try testing.expect(!exists(pt[1]));
+    try testing.expect(std.mem.startsWith(u8, last_why, "[Errno 18] Invalid cross-device link: '"));
+    try testing.expect(std.mem.indexOf(u8, last_why, ".tmp' -> '") != null);
+    try testing.expect(findTempInDir(dir) == null);
     try testing.expectEqualStrings("old", readFile(pt[0]));
 
     try testing.expectError(error.NotDir, atomic.makedirs(join(pt[0], "child")));

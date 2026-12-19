@@ -4,7 +4,9 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
-/// Maximum nesting depth for arrays and inline tables.
+/// Maximum nesting depth. Header and dotted tables are capped at
+/// `max_depth`. Nested arrays and inline tables share a separate cap of
+/// `max_depth`.
 pub const max_depth: usize = 64;
 
 /// Parse errors returned by `parse`.
@@ -164,9 +166,9 @@ pub fn parse(arena: Allocator, input: []const u8, diag: ?*Diagnostic) Error!Tabl
         .src = input,
         .diag = diag,
     };
-    const root = try p.newNode(.explicit);
+    const root = try p.newNode(.explicit, 0);
     try p.parseDocument(root);
-    return p.materializeTable(root);
+    return p.materializeTable(root, 0, 0);
 }
 
 // ---- Internal mutable builder AST -----------------------------------------
@@ -201,6 +203,8 @@ const MutTable = struct {
     entries: std.ArrayList(MutEntry) = .empty,
     /// Tables opened via dotted keys within this header (sealed when header changes).
     dotted_sealed: bool = false,
+    /// Depth from the root table. `0` is the root; children stop at `max_depth`.
+    depth: usize = 0,
 
     fn find(self: *MutTable, key: []const u8) ?*MutNode {
         for (self.entries.items) |e| {
@@ -228,9 +232,10 @@ const Parser = struct {
         return error.Syntax;
     }
 
-    fn newNode(self: *Parser, kind: TableKind) Allocator.Error!*MutTable {
+    fn newNode(self: *Parser, kind: TableKind, depth: usize) Error!*MutTable {
+        if (depth > max_depth) return self.fail("nesting depth limit exceeded");
         const t = try self.arena.create(MutTable);
-        t.* = .{ .kind = kind };
+        t.* = .{ .kind = kind, .depth = depth };
         return t;
     }
 
@@ -380,6 +385,7 @@ const Parser = struct {
     }
 
     fn openStdTable(self: *Parser, root: *MutTable, path: []const []const u8) Error!*MutTable {
+        if (path.len > max_depth) return self.fail("nesting depth limit exceeded");
         var cur = root;
         for (path[0 .. path.len - 1]) |seg| {
             if (cur.find(seg)) |existing| {
@@ -394,7 +400,7 @@ const Parser = struct {
                     else => return self.fail("cannot redefine key as table"),
                 }
             } else {
-                const sub = try self.newNode(.implicit);
+                const sub = try self.newNode(.implicit, cur.depth + 1);
                 try cur.entries.append(self.arena, .{ .key = seg, .node = try self.wrapTable(sub) });
                 cur = sub;
             }
@@ -411,12 +417,13 @@ const Parser = struct {
                 else => return self.fail("duplicate key or table"),
             }
         }
-        const leaf = try self.newNode(.explicit);
+        const leaf = try self.newNode(.explicit, cur.depth + 1);
         try cur.entries.append(self.arena, .{ .key = last, .node = try self.wrapTable(leaf) });
         return leaf;
     }
 
     fn openArrayTable(self: *Parser, root: *MutTable, path: []const []const u8) Error!*MutTable {
+        if (path.len > max_depth) return self.fail("nesting depth limit exceeded");
         var cur = root;
         for (path[0 .. path.len - 1]) |seg| {
             if (cur.find(seg)) |existing| {
@@ -431,14 +438,14 @@ const Parser = struct {
                     else => return self.fail("cannot traverse non-table in array table header"),
                 }
             } else {
-                const sub = try self.newNode(.implicit);
+                const sub = try self.newNode(.implicit, cur.depth + 1);
                 try cur.entries.append(self.arena, .{ .key = seg, .node = try self.wrapTable(sub) });
                 cur = sub;
             }
         }
 
         const last = path[path.len - 1];
-        const elem = try self.newNode(.explicit);
+        const elem = try self.newNode(.explicit, cur.depth + 1);
         if (cur.find(last)) |existing| {
             switch (existing.*) {
                 .table_array => |*arr| {
@@ -461,7 +468,12 @@ const Parser = struct {
         if (self.peek() != '=') return self.fail("expected `=` after key");
         _ = self.advanceByte();
         self.skipWs();
-        const val = try self.parseValue(depth);
+        const prefix = path.len - 1;
+        // A huge `prefix` must not underflow `max_depth - prefix`.
+        if (prefix > max_depth or target.depth > max_depth - prefix) {
+            return self.fail("nesting depth limit exceeded");
+        }
+        const val = try self.parseValue(depth, target.depth + prefix);
 
         var cur = target;
         for (path[0 .. path.len - 1]) |seg| {
@@ -476,7 +488,7 @@ const Parser = struct {
                     else => return self.fail("cannot use non-table as dotted key prefix"),
                 }
             } else {
-                const sub = try self.newNode(.dotted);
+                const sub = try self.newNode(.dotted, cur.depth + 1);
                 try self.open_dotted.append(self.arena, sub);
                 try cur.entries.append(self.arena, .{ .key = seg, .node = try self.wrapTable(sub) });
                 cur = sub;
@@ -523,10 +535,10 @@ const Parser = struct {
             } else break;
         }
         if (self.pos == start) return self.fail("expected key");
-        return self.src[start..self.pos];
+        return try self.arena.dupe(u8, self.src[start..self.pos]);
     }
 
-    fn parseValue(self: *Parser, depth: usize) Error!*MutNode {
+    fn parseValue(self: *Parser, depth: usize, parent_depth: usize) Error!*MutNode {
         const c = self.peek() orelse return self.fail("expected value");
         switch (c) {
             '"' => {
@@ -541,8 +553,8 @@ const Parser = struct {
                 }
                 return self.wrapScalar(.{ .string = try self.parseLiteralString() });
             },
-            '[' => return self.parseArray(depth),
-            '{' => return self.parseInlineTable(depth),
+            '[' => return self.parseArray(depth, parent_depth),
+            '{' => return self.parseInlineTable(depth, parent_depth),
             't' => {
                 if (self.matchKeyword("true")) return self.wrapScalar(.{ .boolean = true });
                 return self.fail("invalid value");
@@ -566,7 +578,7 @@ const Parser = struct {
         return true;
     }
 
-    fn parseArray(self: *Parser, depth: usize) Error!*MutNode {
+    fn parseArray(self: *Parser, depth: usize, parent_depth: usize) Error!*MutNode {
         if (depth >= max_depth) return self.fail("nesting depth limit exceeded");
         _ = self.advanceByte(); // '['
         const node = try self.arena.create(MutNode);
@@ -578,7 +590,7 @@ const Parser = struct {
                 _ = self.advanceByte();
                 return node;
             }
-            const elem = try self.parseValue(depth + 1);
+            const elem = try self.parseValue(depth + 1, parent_depth);
             try node.static_array.append(self.arena, elem);
             try self.skipWsAndNewlines();
             if (self.peek() == ',') {
@@ -593,10 +605,10 @@ const Parser = struct {
         }
     }
 
-    fn parseInlineTable(self: *Parser, depth: usize) Error!*MutNode {
+    fn parseInlineTable(self: *Parser, depth: usize, parent_depth: usize) Error!*MutNode {
         if (depth >= max_depth) return self.fail("nesting depth limit exceeded");
         _ = self.advanceByte(); // '{'
-        const tbl = try self.newNode(.explicit);
+        const tbl = try self.newNode(.explicit, parent_depth + 1);
         const saved_dotted_len = self.open_dotted.items.len;
 
         self.skipWs();
@@ -773,7 +785,7 @@ const Parser = struct {
             if (c == '\'') {
                 const slice = self.src[start..self.pos];
                 _ = self.advanceByte();
-                return slice;
+                return try self.arena.dupe(u8, slice);
             }
             if (c == '\n' or c == '\r') return self.fail("unterminated literal string");
             if ((c <= 0x08) or (c >= 0x0A and c <= 0x1F) or c == 0x7F) {
@@ -1084,32 +1096,34 @@ const Parser = struct {
         return if (s[0] == '-') -total else total;
     }
 
-    fn materializeTable(self: *Parser, tbl: *const MutTable) Allocator.Error!Table {
+    fn materializeTable(self: *Parser, tbl: *const MutTable, table_depth: usize, array_depth: usize) Error!Table {
+        if (table_depth > max_depth) return self.fail("nesting depth limit exceeded");
         const entries = try self.arena.alloc(Entry, tbl.entries.items.len);
         for (tbl.entries.items, 0..) |e, i| {
             entries[i] = .{
                 .key = e.key,
-                .value = try self.materializeNode(e.node),
+                .value = try self.materializeNode(e.node, table_depth, array_depth),
             };
         }
         return .{ .entries = entries };
     }
 
-    fn materializeNode(self: *Parser, node: *const MutNode) Allocator.Error!Value {
+    fn materializeNode(self: *Parser, node: *const MutNode, table_depth: usize, array_depth: usize) Error!Value {
         return switch (node.*) {
             .scalar => |v| v,
-            .table => |t| .{ .table = try self.materializeTable(t) },
+            .table => |t| .{ .table = try self.materializeTable(t, table_depth + 1, array_depth) },
             .static_array => |arr| blk: {
+                if (array_depth >= max_depth) return self.fail("nesting depth limit exceeded");
                 const items = try self.arena.alloc(Value, arr.items.len);
                 for (arr.items, 0..) |elem, i| {
-                    items[i] = try self.materializeNode(elem);
+                    items[i] = try self.materializeNode(elem, table_depth, array_depth + 1);
                 }
                 break :blk .{ .array = items };
             },
             .table_array => |arr| blk: {
                 const items = try self.arena.alloc(Value, arr.items.len);
                 for (arr.items, 0..) |t, i| {
-                    items[i] = .{ .table = try self.materializeTable(t) };
+                    items[i] = .{ .table = try self.materializeTable(t, table_depth + 1, array_depth) };
                 }
                 break :blk .{ .array = items };
             },
@@ -1234,4 +1248,73 @@ test "parse supports multiline strings, radix ints, floats, and RFC 3339 timesta
     try std.testing.expectEqual(@as(u32, 125_000_000), odt.time.nanosecond);
     const ld = root.get("ld").?.local_date;
     try std.testing.expectEqual(@as(u8, 29), ld.day);
+}
+
+test "bare keys and literal strings outlive the input buffer" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const src = try std.testing.allocator.dupe(u8, "name = 'alice'\n[fruit]\napple.color = \"red\"\n");
+    defer std.testing.allocator.free(src);
+    const root = try parse(a, src, null);
+    @memset(src, 'X');
+
+    try std.testing.expectEqualStrings("alice", root.getString("name").?);
+    const fruit = root.getTable("fruit").?;
+    try std.testing.expectEqualStrings("red", fruit.getTable("apple").?.getString("color").?);
+}
+
+test "spec-valid dotted subtables and implicit super-tables still parse" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const dotted_child =
+        \\[fruit]
+        \\apple.color = "red"
+        \\
+        \\[fruit.apple.texture]
+        \\smooth = true
+        \\
+        \\[[apple.variety]]
+        \\name = "red"
+    ;
+    const root = try parse(a, dotted_child, null);
+    try std.testing.expect(root.getTable("fruit").?.getTable("apple").?.getTable("texture").?.get("smooth").?.boolean);
+
+    const implicit =
+        \\[a.b.c]
+        \\x = 1
+        \\[a]
+        \\b.y = 2
+    ;
+    const promoted = try parse(a, implicit, null);
+    try std.testing.expectEqual(@as(?i64, 2), promoted.getTable("a").?.getTable("b").?.getInt("y"));
+}
+
+test "table nesting past max_depth is a syntax error" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    // One more segment than `max_depth` tables (the leaf is a key, not a table).
+    try buf.append(std.testing.allocator, 'a');
+    for (0..max_depth + 1) |_| try buf.appendSlice(std.testing.allocator, ".a");
+    try buf.appendSlice(std.testing.allocator, " = 1\n");
+
+    var diag: Diagnostic = .{};
+    try std.testing.expectError(error.Syntax, parse(a, buf.items, &diag));
+    try std.testing.expectEqualStrings("nesting depth limit exceeded", diag.msg);
+
+    buf.clearRetainingCapacity();
+    try buf.append(std.testing.allocator, 'a');
+    for (1..max_depth) |_| try buf.appendSlice(std.testing.allocator, ".a");
+    try buf.appendSlice(std.testing.allocator, " = 1\n");
+    const ok = try parse(a, buf.items, null);
+    var cur = ok;
+    for (0..max_depth - 1) |_| cur = cur.getTable("a").?;
+    try std.testing.expectEqual(@as(?i64, 1), cur.getInt("a"));
 }
