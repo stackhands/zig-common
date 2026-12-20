@@ -129,6 +129,11 @@ jobs:
         with:
           version: 0.17.1
           use-cache: true
+      - name: allow unprivileged user namespaces
+        run: |
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != "0" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: Install eb-local host test dependencies
         if: matrix.eb_local_host
         run: |
@@ -136,9 +141,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends zsh emacs-nox gawk locales virtiofsd
           sudo locale-gen tr_TR.UTF-8
-          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != "0" ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
       - name: Install fuse3 headers for faultfs tests
         if: matrix.fuse3
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libfuse3-dev fuse3

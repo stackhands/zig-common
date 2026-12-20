@@ -4,9 +4,10 @@
 //! names. Once a rename or an exchange has landed, a failed close or flush
 //! keeps the new names and stops for intervention. `recoverInterrupted` repairs
 //! a fallback that a crash stopped half way.
-//! A sibling `<staged>.swap-intent` and `staged/.swap-generation` make a
-//! landed swap idempotent: a retry that finds the generation already at
-//! `live` does not exchange again.
+//! A sibling `<staged>.swap-intent` records the `(dev, ino)` identity of
+//! `live` and `staged` so a landed swap is idempotent without writing inside
+//! either directory: a retry that finds `staged`'s inode already at `live`
+//! and `live`'s inode at `staged` does not exchange again.
 const std = @import("std");
 const linux = std.os.linux;
 const sys = @import("sys.zig");
@@ -19,7 +20,6 @@ const Allocator = std.mem.Allocator;
 /// The suffix of the hold name, `<staged>.fallback-old`, at which the
 /// three-rename fallback keeps the live tree between its renames.
 pub const fallback_hold_suffix = ".fallback-old";
-const swap_generation_name = ".swap-generation";
 const swap_intent_suffix = ".swap-intent";
 
 /// How a swap was made: one `renameat2 RENAME_EXCHANGE`, or three renames.
@@ -642,18 +642,6 @@ fn nameExists(parent: sys.fd_t, name: []const u8) sys.Error!bool {
     return true;
 }
 
-fn fillRandom(buf: []u8) bool {
-    return if (sys.call(linux.getrandom, .{ buf.ptr, buf.len, @as(u32, 0) })) |_| true else |_| false;
-}
-
-fn hexEncode(dst: []u8, src: []const u8) void {
-    const digits = "0123456789abcdef";
-    for (src, 0..) |byte, i| {
-        dst[i * 2] = digits[byte >> 4];
-        dst[i * 2 + 1] = digits[byte & 0xf];
-    }
-}
-
 fn methodTag(method: Method) []const u8 {
     return switch (method) {
         .@"renameat2-exchange" => "exchange",
@@ -679,58 +667,56 @@ fn writeNamedAtomic(a: Allocator, parent: sys.fd_t, name: []const u8, body: []co
     sys.fsync(parent) catch |err| return fail(a, why, error.NeedsIntervention, "cannot flush the directory of {s}: {s}", .{ name, osErrorText(a, err, name) });
 }
 
-fn writeGeneration(a: Allocator, staged: []const u8, nonce: []const u8, why: *Why) Error!void {
-    const pin = pinnedParent(staged) catch |err|
-        return fail(a, why, error.Failed, "cannot pin {s}: {s}", .{ staged, osErrorText(a, err, staged) });
-    defer sys.close(pin.fd);
-    const dirfd = sys.openat(pin.fd, pin.name, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err|
-        return fail(a, why, error.Failed, "cannot open {s}: {s}", .{ staged, osErrorText(a, err, staged) });
-    defer sys.close(dirfd);
-    const info = fsx.fstat(dirfd) catch |err|
-        return fail(a, why, error.Failed, "cannot stat {s}: {s}", .{ staged, osErrorText(a, err, staged) });
-    if (info.isLink() or !info.isDir()) return fail(a, why, error.Refused, "staged swap path is not a real directory: {s}", .{staged});
-    const mode = info.perm();
-    var changed = mode & 0o200 == 0;
-    if (changed) sys.fchmod(dirfd, @intCast(mode | 0o200)) catch |err|
-        return fail(a, why, error.Failed, "cannot make {s} writable for its swap generation: {s}", .{ staged, osErrorText(a, err, staged) });
-    defer if (changed) sys.fchmod(dirfd, @intCast(mode)) catch {};
-    var body: [33]u8 = undefined;
-    @memcpy(body[0..32], nonce);
-    body[32] = '\n';
-    try writeNamedAtomic(a, dirfd, swap_generation_name, &body, why);
-    if (changed) {
-        sys.fchmod(dirfd, @intCast(mode)) catch |err|
-            return fail(a, why, error.Failed, "cannot restore the mode of {s}: {s}", .{ staged, osErrorText(a, err, staged) });
-        changed = false;
+const Id = struct {
+    dev: u64,
+    ino: u64,
+
+    fn eql(self: Id, other: Id) bool {
+        return self.dev == other.dev and self.ino == other.ino;
     }
-    sys.fsync(dirfd) catch |err|
-        return fail(a, why, error.Failed, "cannot flush {s}: {s}", .{ staged, osErrorText(a, err, staged) });
+};
+
+const Intent = struct {
+    method: Method,
+    live: Id,
+    staged: Id,
+};
+
+fn dirId(a: Allocator, dir_path: []const u8, why: *Why) Error!Id {
+    const pin = pinnedParent(dir_path) catch |err|
+        return fail(a, why, error.NeedsIntervention, "cannot pin {s}: {s}", .{ dir_path, osErrorText(a, err, dir_path) });
+    defer sys.close(pin.fd);
+    const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | linux.AT.STATX_DONT_SYNC;
+    const st = fsx.statAtFlags(pin.fd, pin.name, flags, .{ .TYPE = true, .INO = true }) catch |err|
+        return fail(a, why, error.NeedsIntervention, "cannot stat {s}: {s}", .{ dir_path, osErrorText(a, err, dir_path) });
+    if (st.isLink() or !st.isDir())
+        return fail(a, why, error.Refused, "swap path is not a real directory: {s}", .{dir_path});
+    return .{ .dev = st.dev, .ino = st.ino };
 }
 
-fn storeIntent(a: Allocator, staged: []const u8, method: Method, nonce: []const u8, why: *Why) Error!void {
+fn parseId(line: []const u8) ?Id {
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return null;
+    const dev = std.fmt.parseInt(u64, line[0..colon], 10) catch return null;
+    const ino = std.fmt.parseInt(u64, line[colon + 1 ..], 10) catch return null;
+    return .{ .dev = dev, .ino = ino };
+}
+
+fn storeIntent(a: Allocator, staged: []const u8, method: Method, live_id: Id, staged_id: Id, why: *Why) Error!void {
     const path = std.fmt.allocPrint(a, "{s}" ++ swap_intent_suffix, .{staged}) catch return error.Failed;
     defer a.free(path);
     const pin = pinnedParent(path) catch |err|
         return fail(a, why, error.Failed, "cannot pin swap intent {s}: {s}", .{ path, osErrorText(a, err, path) });
     defer sys.close(pin.fd);
-    const body = std.fmt.allocPrint(a, "{s}\n{s}\n", .{ methodTag(method), nonce }) catch return error.Failed;
+    const body = std.fmt.allocPrint(a, "{s}\n{d}:{d}\n{d}:{d}\n", .{
+        methodTag(method),
+        live_id.dev,
+        live_id.ino,
+        staged_id.dev,
+        staged_id.ino,
+    }) catch return error.Failed;
     defer a.free(body);
     try writeNamedAtomic(a, pin.fd, pin.name, body, why);
 }
-
-fn armIntent(a: Allocator, staged: []const u8, method: Method, why: *Why) Error![]u8 {
-    var raw: [16]u8 = undefined;
-    if (!fillRandom(&raw)) return fail(a, why, error.Failed, "cannot draw a swap generation for {s}", .{staged});
-    var hex: [32]u8 = undefined;
-    hexEncode(&hex, &raw);
-    const nonce = a.dupe(u8, hex[0..]) catch return error.Failed;
-    errdefer a.free(nonce);
-    try writeGeneration(a, staged, nonce, why);
-    try storeIntent(a, staged, method, nonce, why);
-    return nonce;
-}
-
-const Intent = struct { method: Method, nonce: []u8 };
 
 fn loadIntent(a: Allocator, staged: []const u8, why: *Why) Error!?Intent {
     const path = std.fmt.allocPrint(a, "{s}" ++ swap_intent_suffix, .{staged}) catch return error.Failed;
@@ -752,57 +738,41 @@ fn loadIntent(a: Allocator, staged: []const u8, why: *Why) Error!?Intent {
     const trimmed = std.mem.trim(u8, text, " \r\n");
     var lines = std.mem.splitScalar(u8, trimmed, '\n');
     const method_text = std.mem.trim(u8, lines.next() orelse "", " \r");
-    const nonce_text = std.mem.trim(u8, lines.next() orelse "", " \r");
-    if (nonce_text.len != 32) return fail(a, why, error.NeedsIntervention, "unreadable swap intent for {s}", .{staged});
+    const live_text = std.mem.trim(u8, lines.next() orelse "", " \r");
+    const staged_text = std.mem.trim(u8, lines.next() orelse "", " \r");
     const method: Method = if (std.mem.eql(u8, method_text, "exchange"))
         .@"renameat2-exchange"
     else if (std.mem.eql(u8, method_text, "fallback"))
         .@"rename-fallback"
     else
         return fail(a, why, error.NeedsIntervention, "unreadable swap intent for {s}", .{staged});
-    const nonce = a.dupe(u8, nonce_text) catch return error.Failed;
-    return .{ .method = method, .nonce = nonce };
-}
-
-fn readGeneration(a: Allocator, dir_path: []const u8, why: *Why) Error!?[]u8 {
-    const pin = pinnedParent(dir_path) catch |err|
-        return fail(a, why, error.NeedsIntervention, "cannot pin {s}: {s}", .{ dir_path, osErrorText(a, err, dir_path) });
-    defer sys.close(pin.fd);
-    const dirfd = sys.openat(pin.fd, pin.name, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| switch (err) {
-        error.NotFound => return null,
-        else => return fail(a, why, error.NeedsIntervention, "cannot open {s}: {s}", .{ dir_path, osErrorText(a, err, dir_path) }),
-    };
-    defer sys.close(dirfd);
-    const fd = sys.openat(dirfd, swap_generation_name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0) catch |err| switch (err) {
-        error.NotFound => return null,
-        else => return fail(a, why, error.NeedsIntervention, "cannot read the swap generation in {s}: {s}", .{ dir_path, osErrorText(a, err, dir_path) }),
-    };
-    defer sys.close(fd);
-    const st = fsx.fstat(fd) catch |err|
-        return fail(a, why, error.NeedsIntervention, "cannot stat the swap generation in {s}: {s}", .{ dir_path, osErrorText(a, err, dir_path) });
-    if (st.isLink() or !st.isReg()) return fail(a, why, error.NeedsIntervention, "swap generation is not a regular file in {s}", .{dir_path});
-    return fsx.readAll(a, fd, 128) catch |err|
-        return fail(a, why, error.NeedsIntervention, "cannot read the swap generation in {s}: {s}", .{ dir_path, osErrorText(a, err, dir_path) });
-}
-
-fn generationMatches(a: Allocator, dir_path: []const u8, nonce: []const u8, why: *Why) Error!bool {
-    const text = (try readGeneration(a, dir_path, why)) orelse return false;
-    defer a.free(text);
-    return std.mem.eql(u8, std.mem.trim(u8, text, " \r\n"), nonce);
+    const live_id = parseId(live_text) orelse return fail(a, why, error.NeedsIntervention, "unreadable swap intent for {s}", .{staged});
+    const staged_id = parseId(staged_text) orelse return fail(a, why, error.NeedsIntervention, "unreadable swap intent for {s}", .{staged});
+    return .{ .method = method, .live = live_id, .staged = staged_id };
 }
 
 fn unlinkIntent(a: Allocator, staged: []const u8, why: *Why) Error!void {
     const path = std.fmt.allocPrint(a, "{s}" ++ swap_intent_suffix, .{staged}) catch return error.Failed;
     defer a.free(path);
-    const pin = pinnedParent(path) catch |err|
-        return fail(a, why, error.NeedsIntervention, "cannot pin swap intent {s}: {s}", .{ path, osErrorText(a, err, path) });
+    const pin = pinnedParent(path) catch |err| switch (err) {
+        error.NotFound => return,
+        else => return fail(a, why, error.NeedsIntervention, "cannot pin swap intent {s}: {s}", .{ path, osErrorText(a, err, path) }),
+    };
     defer sys.close(pin.fd);
     sys.unlinkat(pin.fd, pin.name, 0) catch |err| switch (err) {
-        error.NotFound => {},
+        error.NotFound => return,
         else => return fail(a, why, error.NeedsIntervention, "cannot clear swap intent {s}: {s}", .{ path, osErrorText(a, err, path) }),
     };
     sys.fsync(pin.fd) catch |err|
         return fail(a, why, error.NeedsIntervention, "cannot flush swap intent {s}: {s}", .{ path, osErrorText(a, err, path) });
+}
+
+/// Remove a leftover `<staged>.swap-intent` after a caller resolves a landed
+/// swap through its own state machine (for example, reversing a partial publish
+/// or completing an already-landed rollback).
+pub fn clearIntent(a: Allocator, staged_in: []const u8, why: *Why) Error!void {
+    const staged = fsx.absPath(a, staged_in) catch return fail(a, why, error.Failed, "cannot resolve {s}", .{staged_in});
+    try unlinkIntent(a, staged, why);
 }
 
 fn probeNoreplace(parent: sys.fd_t) sys.Error!bool {
@@ -880,33 +850,34 @@ pub fn swapDirectories(
     const hold = a.print("{s}" ++ fallback_hold_suffix, .{staged}) catch return error.Failed;
     if (statKindError(hold)) return fail(a, why, error.NeedsIntervention, "cannot inspect fallback hold {s}", .{hold});
     const existing = try loadIntent(a, staged, why);
-    var empty_nonce: [0]u8 = .{};
-    var nonce: []u8 = if (existing) |intent| intent.nonce else &empty_nonce;
-    defer if (nonce.len > 0) a.free(nonce);
     try recoverInterrupted(a, live, staged, why);
     const hold_kind = lstatKind(hold);
     if (std.mem.eql(u8, hold_kind, "error") or std.mem.eql(u8, hold_kind, "dir"))
         return fail(a, why, error.NeedsIntervention, "refusing to swap while fallback hold exists: {s}", .{hold});
+    const live_id = try dirId(a, live, why);
+    const staged_id = try dirId(a, staged, why);
     if (existing) |intent| {
-        const live_has = try generationMatches(a, live, nonce, why);
-        const staged_has = try generationMatches(a, staged, nonce, why);
-        if (live_has and staged_has) return fail(a, why, error.NeedsIntervention, "both swap trees carry the generation for {s}", .{live});
-        if (live_has) {
-            if (!std.mem.eql(u8, lstatKind(staged), "dir")) return fail(a, why, error.NeedsIntervention, "landed swap left a non-directory at {s}", .{staged});
+        if (live_id.eql(intent.staged) and staged_id.eql(intent.live)) {
             try syncParent(a, live, why);
             try unlinkIntent(a, staged, why);
             return intent.method;
         }
-        if (!staged_has) return fail(a, why, error.NeedsIntervention, "swap generation does not match the staged tree {s}", .{staged});
-    } else {
-        if (!allow_exchange and !allow_fallback)
-            return fail(a, why, error.Failed, "RENAME_EXCHANGE is required", .{});
-        const planned: Method = if (allow_exchange) .@"renameat2-exchange" else .@"rename-fallback";
-        nonce = try armIntent(a, staged, planned, why);
+        if (!(live_id.eql(intent.live) and staged_id.eql(intent.staged)))
+            return fail(a, why, error.NeedsIntervention, "swap intent does not match live and staged trees for {s}", .{live});
+    } else if (!allow_exchange and !allow_fallback) {
+        return fail(a, why, error.Failed, "RENAME_EXCHANGE is required", .{});
     }
+    var intent_armed = existing != null;
     if (allow_exchange) {
         const before = a.print("{s}.exchange.before", .{step_prefix}) catch step_prefix;
-        if (faults.fails(before)) return injected(a, why, before);
+        if (faults.fails(before)) {
+            if (intent_armed) unlinkIntent(a, staged, why) catch {};
+            return injected(a, why, before);
+        }
+        if (!intent_armed) {
+            try storeIntent(a, staged, .@"renameat2-exchange", live_id, staged_id, why);
+            intent_armed = true;
+        }
         const e = exchange(live, staged);
         if (landed_needs_intervention) {
             const text = a.print("[Errno {d}] renameat2(RENAME_EXCHANGE): {s}", .{ @backingInt(e), strerror(e) }) catch "swap failed";
@@ -930,14 +901,17 @@ pub fn swapDirectories(
             try unlinkIntent(a, staged, why);
             return .@"renameat2-exchange";
         }
-        if (e != .INVAL and e != .NOSYS and e != .OPNOTSUPP)
+        if (e != .INVAL and e != .NOSYS and e != .OPNOTSUPP) {
+            if (intent_armed) unlinkIntent(a, staged, why) catch {};
             return fail(a, why, error.Failed, "{s}", .{exchangeFailure(a, e, live)});
-        if (!allow_fallback)
+        }
+        if (!allow_fallback) {
+            if (intent_armed) unlinkIntent(a, staged, why) catch {};
             return fail(a, why, error.Failed, "{s}", .{exchangeFailure(a, e, live)});
+        }
     }
     if (!allow_fallback)
         return fail(a, why, error.Failed, "RENAME_EXCHANGE is required", .{});
-    try storeIntent(a, staged, .@"rename-fallback", nonce, why);
     if (!std.mem.eql(u8, lstatKind(hold), "missing")) try recoverInterrupted(a, live, staged, why);
     if (!std.mem.eql(u8, lstatKind(hold), "missing"))
         return fail(a, why, error.NeedsIntervention, "refusing to fall back while fallback hold exists: {s}", .{hold});
@@ -947,6 +921,8 @@ pub fn swapDirectories(
             why.msg = injectedText(a, live_to_hold);
             break :fallback;
         }
+        try storeIntent(a, staged, .@"rename-fallback", live_id, staged_id, why);
+        intent_armed = true;
         renamePath(a, live, hold, why) catch |err| {
             if (err == error.NeedsIntervention) return err;
             break :fallback;
@@ -977,12 +953,15 @@ pub fn swapDirectories(
         return fail(a, why, error.NeedsIntervention, "cannot inspect swap paths after a failed fallback for {s}", .{live});
     if (std.mem.eql(u8, lstatKind(hold), "dir"))
         return fail(a, why, error.NeedsIntervention, "cannot recover interrupted fallback swap: live={s}, staged={s}, hold={s}", .{ lstatKind(live), lstatKind(staged), lstatKind(hold) });
-    if (std.mem.eql(u8, lstatKind(live), "dir") and std.mem.eql(u8, lstatKind(staged), "dir"))
+    if (std.mem.eql(u8, lstatKind(live), "dir") and std.mem.eql(u8, lstatKind(staged), "dir")) {
+        if (intent_armed) unlinkIntent(a, staged, why) catch {};
         return error.Failed;
+    }
     const first = why.msg;
     var inner: Why = .{};
     restoreFallback(a, live, staged, hold, &inner) catch
         return fail(a, why, error.NeedsIntervention, "fallback swap failed and could not restore {s}: {s}", .{ live, inner.msg });
+    if (intent_armed) unlinkIntent(a, staged, why) catch {};
     why.msg = first;
     return error.Failed;
 }
@@ -1037,18 +1016,38 @@ test "a landed swap is not exchanged again and a fallback hold blocks the swap" 
     var cwd_buf: [sys.path_max]u8 = undefined;
     const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
     const base = try a.print("{s}/.zig-cache/zig-common-swap-landed-{d}", .{ cwd, linux.getpid() });
-    defer fsx.deleteTree(a, fsx.cwd, base) catch {};
     const live = try a.print("{s}/live", .{base});
     const staged = try a.print("{s}/staged", .{base});
+    defer {
+        var zb: [sys.path_max:0]u8 = undefined;
+        if (sys.z(&zb, live)) |zl| _ = linux.chmod(zl.ptr, 0o755) else |_| {}
+        if (sys.z(&zb, staged)) |zs| _ = linux.chmod(zs.ptr, 0o755) else |_| {}
+        fsx.deleteTree(a, fsx.cwd, base) catch {};
+    }
     try atomic.makedirs(try a.print("{s}/L", .{live}));
     try atomic.makedirs(try a.print("{s}/S", .{staged}));
+    // Sealed 0o555 directories must swap and recover without writing files inside them.
+    {
+        var zl: [sys.path_max:0]u8 = undefined;
+        var zs: [sys.path_max:0]u8 = undefined;
+        _ = linux.chmod((try sys.z(&zl, live)).ptr, 0o555);
+        _ = linux.chmod((try sys.z(&zs, staged)).ptr, 0o555);
+    }
     var why: Why = .{};
-    const nonce = "0123456789abcdef0123456789abcdef";
-    try writeGeneration(a, live, nonce, &why);
-    try storeIntent(a, staged, .@"renameat2-exchange", nonce, &why);
+    const live_id = try dirId(a, live, &why);
+    const staged_id = try dirId(a, staged, &why);
+    // Simulate a crash right after exchange: intent records pre-swap (staged_id, live_id).
+    try storeIntent(a, staged, .@"renameat2-exchange", staged_id, live_id, &why);
     try std.testing.expectEqual(Method.@"renameat2-exchange", try swapDirectories(a, live, staged, true, true, .{}, "swap", &why));
     try std.testing.expectEqualStrings("dir", lstatKind(try a.print("{s}/L", .{live})));
     try std.testing.expectEqualStrings("dir", lstatKind(try a.print("{s}/S", .{staged})));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try a.print("{s}.swap-intent", .{staged}), false));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try a.print("{s}/.swap-generation", .{live}), false));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try a.print("{s}/.swap-generation", .{staged}), false));
+
+    // A leftover intent can also be cleared directly by callers that track their own stamps.
+    try storeIntent(a, staged, .@"renameat2-exchange", live_id, staged_id, &why);
+    try clearIntent(a, staged, &why);
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try a.print("{s}.swap-intent", .{staged}), false));
 
     const hold = try a.print("{s}.fallback-old", .{staged});
