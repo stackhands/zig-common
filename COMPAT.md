@@ -2,6 +2,7 @@
 
 | zig-common | Zig | tools built on it |
 |---|---|---|
+| 0.22.7 | 0.17.1 | eb-local, eb-staged-rebuild, eb-keep-logs, eessi-arch-guard, and eb-pipeline (zero-pad `atomic.writeTempLeaf` random hex tag to 16 hex digits) |
 | 0.22.6 | 0.17.1 | eb-local, eb-staged-rebuild, eb-keep-logs, eessi-arch-guard, and eb-pipeline (`swap` uses `(dev, ino)` identity in `<staged>.swap-intent` without writing `.swap-generation` inside sealed directories, and exports `swap.clearIntent`) |
 | 0.22.5 | 0.17.1 | eb-local, eb-staged-rebuild, eb-keep-logs, eessi-arch-guard, and eb-pipeline (report the failing ancestor path in `state.openStateRoot` for `RootLock`/`GroupLock` and align `tests/test_fs_lock_parity.py` with hardened temp-file and symlink-ancestor contracts) |
 | 0.22.4 | 0.17.1 | eb-local, eb-staged-rebuild, eb-keep-logs, eessi-arch-guard, and eb-pipeline (handle Ubuntu `kernel.apparmor_restrict_unprivileged_userns=1` cleanly in `userns` tests and lift the sysctl in CI so namespace tests run on Ubuntu runners) |

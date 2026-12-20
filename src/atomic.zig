@@ -595,10 +595,10 @@ fn randomU64() u64 {
 fn writeTempLeaf(base: []const u8, buf: []u8) error{InvalidArgument}![]u8 {
     const pid = linux.getpid();
     const rnd = randomU64();
-    if (std.fmt.bufPrint(buf, ".{s}.{d}.{x}.tmp", .{ base, pid, rnd })) |full| {
+    if (std.fmt.bufPrint(buf, ".{s}.{d}.{x:0>16}.tmp", .{ base, pid, rnd })) |full| {
         if (full.len <= 255) return full;
     } else |_| {}
-    return std.fmt.bufPrint(buf, ".{d}.{x}.tmp", .{ pid, rnd }) catch return error.InvalidArgument;
+    return std.fmt.bufPrint(buf, ".{d}.{x:0>16}.tmp", .{ pid, rnd }) catch return error.InvalidArgument;
 }
 
 fn createExclusive(dir: sys.fd_t, base: []const u8, name_buf: []u8, name_len: *usize) sys.Error!sys.fd_t {
