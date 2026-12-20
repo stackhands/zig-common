@@ -2,6 +2,13 @@
 
 <!-- towncrier release notes start -->
 
+## 0.22.6 (2026-12-20)
+
+### Fixes
+
+- `swap` now records `(dev, ino)` directory identities in `<staged>.swap-intent` instead of writing `.swap-generation` inside `staged`, preserving sealed read-only (`0o555`) directory modes and leaving zero extra files inside swapped trees, and exports `swap.clearIntent` for callers that resolve landed swaps through their own journal state machines.
+
+
 ## 0.22.5 (2026-12-20)
 
 ### Fixes
