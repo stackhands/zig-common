@@ -424,6 +424,7 @@ Error set: [[zig:zig_common.swap.Error]].
 | [[zig:zig_common.swap.realRename]]            | [[zig:zig_common.sys.Error]]    |
 | [[zig:zig_common.swap.fsyncPinned]]           | [[zig:zig_common.sys.Error]]    |
 | [[zig:zig_common.swap.recoverInterrupted]]    | [[zig:zig_common.swap.Error]]   |
+| [[zig:zig_common.swap.clearIntent]]           | [[zig:zig_common.swap.Error]]   |
 | [[zig:zig_common.swap.swapDirectories]]       | [[zig:zig_common.swap.Error]]   |
 
 *** =zig_common.fsprofile=
