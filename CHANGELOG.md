@@ -2,6 +2,14 @@
 
 <!-- towncrier release notes start -->
 
+## 0.22.5 (2026-12-20)
+
+### Fixes
+
+- Record the exact failing ancestor path in `state.openStateRoot` so `RootLock.acquire` and `GroupLock.acquire` report the blocking symlink or non-directory component, and update `tests/test_fs_lock_parity.py` for randomized `atomicWrite` temp names and symlink-ancestor `ENOTDIR` refusals.
+- Skip the `userns` integration tests cleanly on Ubuntu hosts where `kernel.apparmor_restrict_unprivileged_userns=1` blocks unconfined post-`unshare` setup, and lift the sysctl in CI so the namespace tests execute there.
+
+
 ## 0.22.3 (2026-12-19)
 
 ### Security

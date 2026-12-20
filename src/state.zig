@@ -184,21 +184,31 @@ fn openOrMake(parent: fsx.fd_t, name: []const u8, mode: u32, gid: ?linux.gid_t) 
 
 /// Walk `root` from `/` or the current directory. Each component is opened
 /// `O_NOFOLLOW|O_DIRECTORY`. Intermediate symlinks are not followed, and
-/// `.` / `..` are rejected.
-fn openStateRoot(root: []const u8, mode: u32, gid: ?linux.gid_t) Error!fsx.fd_t {
+/// `.` / `..` are rejected. On failure, `failed_path` receives the prefix of
+/// `root` ending at the failing component.
+fn openStateRoot(root: []const u8, mode: u32, gid: ?linux.gid_t, failed_path: *?[]const u8) Error!fsx.fd_t {
+    failed_path.* = null;
     const path = RootLock.withoutTrailingSlashes(root);
-    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) return notDir();
+    if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) {
+        failed_path.* = path;
+        return notDir();
+    }
     const absolute = path[0] == '/';
     var current = try openNoFollowDir(fsx.cwd, if (absolute) "/" else ".");
-    var rest: []const u8 = if (absolute) std.mem.trimStart(u8, path, "/") else path;
-    if (rest.len == 0) return current;
+    var pos: usize = 0;
+    while (pos < path.len and path[pos] == '/') pos += 1;
+    if (pos == path.len) return current;
     errdefer sys.close(current);
-    while (rest.len > 0) {
-        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
-        const comp = rest[0..slash];
-        rest = if (slash == rest.len) "" else rest[slash + 1 ..];
+    while (pos < path.len) {
+        const slash = std.mem.indexOfScalarPos(u8, path, pos, '/') orelse path.len;
+        const comp = path[pos..slash];
+        pos = slash;
+        while (pos < path.len and path[pos] == '/') pos += 1;
         if (comp.len == 0) continue;
-        const next = try openOrMake(current, comp, mode, gid);
+        const next = openOrMake(current, comp, mode, gid) catch |err| {
+            failed_path.* = path[0..slash];
+            return err;
+        };
         sys.close(current);
         current = next;
     }
@@ -724,7 +734,8 @@ pub const RootLock = struct {
         sys.last_errno = .SUCCESS;
         clearOsFailure();
         preflightRoot(root) catch |err| return noted(err, root);
-        const dir = openStateRoot(root, 0o700, null) catch |err| return noted(err, root);
+        var failed_path: ?[]const u8 = null;
+        const dir = openStateRoot(root, 0o700, null, &failed_path) catch |err| return noted(err, failed_path orelse root);
         defer sys.close(dir);
         return acquireFd(dir, root, timeout_ms);
     }
@@ -960,12 +971,13 @@ test "RootLock refuses a non-directory state root with NotDir" {
     try std.testing.expectEqualStrings(dangling_root, failure.path);
     try std.testing.expectEqualStrings("[Errno 20] Not a directory", failure.text);
 
-    // A path through a symlink is refused without creating children under it.
+    // A path through a symlink is refused without creating children under it,
+    // naming the failing symlink ancestor.
     const nested_root = try std.fmt.allocPrint(gpa, "{s}/child/grandchild", .{dangling_root});
     defer gpa.free(nested_root);
     try std.testing.expectError(error.NotDir, RootLock.acquire(gpa, nested_root, 0));
     failure = osFailure() orelse unreachable;
-    try std.testing.expectEqualStrings(nested_root, failure.path);
+    try std.testing.expectEqualStrings(dangling_root, failure.path);
     try std.testing.expectEqualStrings("[Errno 20] Not a directory", failure.text);
     const dot = try std.fmt.allocPrint(gpa, "{s}/.", .{base});
     defer gpa.free(dot);
@@ -1304,7 +1316,8 @@ pub const GroupLock = struct {
         sys.last_errno = .SUCCESS;
         clearOsFailure();
         preflightRoot(root) catch |err| return noted(err, root);
-        const dir = openStateRoot(root, 0o3770, gid) catch |err| return noted(err, root);
+        var failed_path: ?[]const u8 = null;
+        const dir = openStateRoot(root, 0o3770, gid, &failed_path) catch |err| return noted(err, failed_path orelse root);
         defer sys.close(dir);
         return acquireFd(gpa, dir, root, gid, timeout_ms);
     }

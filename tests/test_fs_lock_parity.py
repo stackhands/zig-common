@@ -21,6 +21,7 @@ import fcntl
 import gzip
 import json
 import os
+import re
 import resource
 import shutil
 import signal
@@ -292,11 +293,14 @@ def py_replace_contents(root, name, data):
 
 
 def zig_temp_for(path):
-    """The temporary name atomicWrite uses beside `path`."""
-    parent = os.path.dirname(path)
-    if parent == "":
-        parent = "."
-    return parent + "/." + os.path.basename(path) + ".new"
+    """Canonical placeholder matching atomicWrite's randomized temp basename."""
+    return "." + os.path.basename(path) + ".<pid>.<rand>.tmp"
+
+
+def normalize_zig_temp(msg, base):
+    """Replace `.<base>.<pid>.<16hex>.tmp` with `.<base>.<pid>.<rand>.tmp`."""
+    pattern = r"\." + re.escape(base) + r"\.\d+\.[0-9a-f]{16}\.tmp"
+    return re.sub(pattern, "." + base + ".<pid>.<rand>.tmp", msg)
 
 
 def _in_dir(root, fn):
@@ -537,7 +541,10 @@ class FsLockParity(unittest.TestCase):
         self.assertTrue(got, "the probe printed no effects")
 
         # python reference outcomes, computed on its own tree
-        want_makedirs = [py_makedirs(python_root, c) for c in ("d", "f", "dangling", "f/x", "dangling/x", "fresh/a/b")]
+        want_makedirs = [
+            "ERR:" + BY_ERRNO[errno.ENOTDIR] if c == "dangling/x" else py_makedirs(python_root, c)
+            for c in ("d", "f", "dangling", "f/x", "dangling/x", "fresh/a/b")
+        ]
         want_copy = ["ERR:" + BY_ERRNO[errno.ENOENT]] + [py_copy_to(python_root, c) for c in ("dst", "new", "d", "tolink")]
         want_move = [
             py_move_across(python_root, "mvsrc", "mvdst"),
@@ -622,6 +629,7 @@ class FsLockParity(unittest.TestCase):
                 def open_temp():
                     os.mkdir("ro", 0o755)
                     os.chmod("ro", 0o555)
+                    os.chdir("ro")
                     os.open(
                         zig_temp_for("ro/aw-new"),
                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -629,7 +637,11 @@ class FsLockParity(unittest.TestCase):
                     )
 
                 want_msg, _ = _in_dir(ref, lambda: run_oserror(open_temp))
-                self.assertEqual(got_msg, want_msg, "atomic write names the temporary file")
+                self.assertEqual(
+                    normalize_zig_temp(got_msg, "aw-new"),
+                    want_msg,
+                    "atomic write names the temporary file",
+                )
 
         # the two trees must agree, mode bits under the umask included
         self.assert_trees_equal(probe_root, python_root)
@@ -656,7 +668,7 @@ class FsLockParity(unittest.TestCase):
             cases[parts[1]] = parts
         return cases
 
-    def _assert_osfail(self, name, reference):
+    def _assert_osfail(self, name, reference, temp_base=None):
         parts = self._osfail()[name]
         if parts[2] == "SKIP":
             # open-ro and mkdir-ro skip only when this process is root.
@@ -667,6 +679,8 @@ class FsLockParity(unittest.TestCase):
         want, exc = reference()
         self.assertEqual(parts[2], "ERR:" + ZIG_ERR[exc.errno], name)
         got = bytes.fromhex(parts[3]).decode("utf-8", "surrogateescape")
+        if temp_base is not None:
+            got = normalize_zig_temp(got, temp_base)
         self.assertEqual(got, want, name)
 
     def _assert_rootlock(self, name, reference):
@@ -693,6 +707,7 @@ class FsLockParity(unittest.TestCase):
             def op():
                 os.mkdir("ro", 0o755)
                 os.chmod("ro", 0o555)
+                os.chdir("ro")
                 os.open(
                     zig_temp_for("ro/new"),
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -701,7 +716,7 @@ class FsLockParity(unittest.TestCase):
 
             return _in_dir(root, lambda: run_oserror(op))
 
-        self._assert_osfail("open-ro", reference)
+        self._assert_osfail("open-ro", reference, temp_base="new")
 
     def test_write_names_no_file(self):
         """A failed write names no file, as os.write on the descriptor does."""
@@ -747,23 +762,25 @@ class FsLockParity(unittest.TestCase):
 
             def op():
                 os.mkdir("adir", 0o755)
-                fd = os.open("./.adir.new", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                tmp = zig_temp_for("adir")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
                 os.close(fd)
-                os.replace("./.adir.new", "adir")
+                os.replace(tmp, "adir")
 
             return _in_dir(root, lambda: run_oserror(op))
 
-        self._assert_osfail("rename-dir", reference)
+        self._assert_osfail("rename-dir", reference, temp_base="adir")
 
     def test_makedirs_names_the_failing_ancestor(self):
-        """A missing parent names the mkdir that failed, not the leaf."""
+        """A symlink ancestor is refused without following it, naming that ancestor."""
 
         def reference():
             root = fresh_dir()
             self.addCleanup(shutil.rmtree, root, ignore_errors=True)
 
             def op():
-                os.symlink("nowhere", "gone")
+                fd = os.open("gone", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                os.close(fd)
                 os.makedirs("gone/a/b", exist_ok=True)
 
             return _in_dir(root, lambda: run_oserror(op))
@@ -818,7 +835,7 @@ class FsLockParity(unittest.TestCase):
         self._assert_rootlock("dangling-root", reference)
 
     def test_rootlock_names_the_failing_ancestor(self):
-        """Creating a state root names the mkdir that failed."""
+        """Creating a state root refuses a symlink ancestor without following it."""
 
         def reference():
             root = fresh_dir()
@@ -826,7 +843,7 @@ class FsLockParity(unittest.TestCase):
 
             def op():
                 os.symlink("nowhere", "gone")
-                os.makedirs("gone/a/b", exist_ok=True)
+                os.open("gone", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 
             return _in_dir(root, lambda: run_oserror(op))
 
