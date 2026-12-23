@@ -1,10 +1,3 @@
-/-
-  Expected failure of RecordedNameStays.
-  Covers scanModulesDirs, walkModuleDirArmed and loadInventoryDir
-  in src/inventory.zig.
-  The borrowed name is a slot of the buffer, and the refill replaces it.
--/
-
 inductive Nm where
   | a
   | b
@@ -47,7 +40,6 @@ def borrowedWalk : Walk :=
 #eval List.map (readName borrowedWalk.buf) borrowedWalk.recorded
 #eval borrowedWalk.listed
 
-/-- False. The refill replaces the unowned name. -/
 theorem borrowed_name_stays :
     List.map (readName borrowedWalk.buf) borrowedWalk.recorded = borrowedWalk.listed := by
   decide

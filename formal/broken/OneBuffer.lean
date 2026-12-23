@@ -1,10 +1,3 @@
-/-
-  Expected failure of OneBuffer.
-  Covers scanModulesDirs, walkModuleDirArmed and loadInventoryDir
-  in src/inventory.zig.
-  A fresh buffer on the next listing allocates a second buffer.
--/
-
 inductive Nm where
   | a
   | b
@@ -40,7 +33,6 @@ def start : Walk :=
 
 #eval (listInto false (record false start 0) [.none, .b]).buffers
 
-/-- False. The second listing allocates another buffer. -/
 theorem fresh_is_one_buffer :
     (listInto false (record false start 0) [.none, .b]).buffers = 1 := by
   decide

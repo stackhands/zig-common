@@ -1209,9 +1209,6 @@ pub fn scanModulesDirs(gpa: Allocator, modules_dirs: []const []const u8, opts: S
         als.deinit(gpa);
     }
 
-    // One reusable 64 KiB getdents64 buffer for the top directory and every
-    // module subdirectory. A dirent name points into this buffer, so the top
-    // directory is drained before a module walk reuses it.
     const sub_dir_buf = try gpa.alignedAlloc(u8, .@"8", 64 * 1024);
     defer gpa.free(sub_dir_buf);
 
@@ -1555,8 +1552,6 @@ pub fn loadInventoryDir(gpa: Allocator, inventory_dir: []const u8, opts: LoadOpt
 
     const trimmed_root = std.mem.trimEnd(u8, inventory_dir, "/");
 
-    // One 64 KiB buffer for the shard directory, each target directory, and
-    // the inventory root. Names are copied out before a nested walk reuses it.
     const dir_buf = try gpa.alignedAlloc(u8, .@"8", 64 * 1024);
     defer gpa.free(dir_buf);
 
@@ -2473,8 +2468,6 @@ test "each module and shard walk allocates its own directory buffer" {
         try put(more_fd, "side/9.0.lua", "help([[side]])\n");
     }
 
-    // Two module roots, a nested directory, and several siblings share the
-    // one 64 KiB buffer allocated up front.
     counter.n = 0;
     var inv = try scanModulesDirs(alloc, &.{ all, all2 }, .{
         .target = "zen",
@@ -2490,8 +2483,6 @@ test "each module and shard walk allocates its own directory buffer" {
     var saw_third = false;
     var saw_side = false;
     for (inv.modules) |m| {
-        // The path and the module field are the names copied before the
-        // nested walk reused the directory buffer.
         if (std.mem.eql(u8, m.path, "demo/1.0.lua")) {
             saw_root = true;
             try std.testing.expectEqualStrings("demo", m.module);
@@ -2552,10 +2543,6 @@ test "each module and shard walk allocates its own directory buffer" {
         try put(inv_fd, "root.json", raw);
     }
 
-    // The shard directory, two target directories, and the inventory root
-    // share one buffer. The target name is copied before that listing
-    // refills the buffer, so the loaded path still names othertarget.
-    // Dotfiles and non-JSON names stay out of the result.
     const before_load = counter.n;
     const loaded = try loadInventoryDir(alloc, inv_dir, .{
         .trusted_key = kp.public_key,
@@ -2599,7 +2586,6 @@ test "a listed module name stays after the directory buffer refills" {
 
     // A linux_dirent64 record is the 19-byte header, the name, and a NUL.
     // 280 names of 248 bytes do not fit in one 64 KiB getdents64 buffer.
-    // The listing refills that buffer before the nested walk starts.
     const batch_n: usize = 280;
     const name_len: usize = 248;
     const names = try gpa.alloc([]u8, batch_n);

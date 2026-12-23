@@ -1,10 +1,3 @@
-/-
-  Data invariants for scanModulesDirs, walkModuleDirArmed and loadInventoryDir
-  in src/inventory.zig.
-  Each directory is drained and each dirent name is copied before the buffer
-  is reused.
--/
-
 inductive Nm where
   | a
   | b
@@ -40,7 +33,6 @@ def record (copy : Bool) (w : Walk) (slot : Nat) : Walk :=
     recorded := w.recorded ++ [capture copy w.buf slot],
     listed := w.listed ++ [w.buf.getD slot .none] }
 
-/-- Every recorded handle is a copy of the name that was listed. -/
 def AllCopied (w : Walk) : Prop :=
   ∀ h, h ∈ w.recorded → h.owned = true
 

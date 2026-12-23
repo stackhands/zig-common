@@ -1,24 +1,14 @@
 ---- MODULE InventoryBuffer ----
-\* Models scanModulesDirs, walkModuleDirArmed and loadInventoryDir in
-\* src/inventory.zig.
-\* Each directory is drained into one buffer. A recorded name is either a
-\* copy or a slot of that buffer.
 EXTENDS Integers, Sequences
 
 CONSTANTS CopyName, ReuseBuffer
 
-VARIABLES
-    buf,        \* the directory buffer the current listing writes
-    stack,      \* frames of the recursive walk
-    recorded,   \* names kept by the walk
-    listed,     \* the names as they were listed
-    buffers     \* number of directory buffers allocated
+VARIABLES buf, stack, recorded, listed, buffers
 
 vars == <<buf, stack, recorded, listed, buffers>>
 
 Dirs == {"root", "a", "b", "c", "d"}
 
-\* Two batches per directory. The second batch refills the buffer.
 Batch1 == [
     d \in Dirs |->
         CASE d = "root" -> "a"
@@ -47,7 +37,6 @@ Init ==
     /\ listed = <<>>
     /\ buffers = 0
 
-\* The first getdents batch of this directory fills the buffer.
 Open ==
     /\ stack # <<>>
     /\ Top.phase = "open"
@@ -56,7 +45,6 @@ Open ==
     /\ stack' = SetTop([Top EXCEPT !.phase = "first"])
     /\ UNCHANGED <<recorded, listed>>
 
-\* The first listed name is recorded.
 RecordFirst ==
     /\ stack # <<>>
     /\ Top.phase = "first"
@@ -71,7 +59,6 @@ RecordFirst ==
                 /\ UNCHANGED <<recorded, listed>>
     /\ UNCHANGED <<buf, buffers>>
 
-\* The next getdents batch refills the same buffer.
 Refill ==
     /\ stack # <<>>
     /\ Top.phase = "refill"
@@ -79,7 +66,6 @@ Refill ==
     /\ stack' = SetTop([Top EXCEPT !.phase = "second"])
     /\ UNCHANGED <<recorded, listed, buffers>>
 
-\* The second listed name is recorded, and the directory is drained.
 RecordSecond ==
     /\ stack # <<>>
     /\ Top.phase = "second"
@@ -94,7 +80,6 @@ RecordSecond ==
                 /\ UNCHANGED <<recorded, listed>>
     /\ UNCHANGED <<buf, buffers>>
 
-\* Descend into each recorded child directory.
 Descend ==
     /\ stack # <<>>
     /\ Top.phase = "kids"
@@ -122,10 +107,8 @@ TypeOK ==
     /\ buf \in [1..2 -> {"a", "b", "c", "d", "none"}]
     /\ buffers \in 0..8
 
-\* A previously recorded name stays the name that was listed.
 RecordedNameStays ==
     \A k \in DOMAIN recorded : Read(recorded[k]) = listed[k]
 
-\* The walk uses one directory buffer.
 OneBuffer == buffers <= 1
 ====
