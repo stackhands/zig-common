@@ -2385,43 +2385,45 @@ test "scanModulesDirs does not follow a module symlink or a directory cycle" {
     try std.testing.expectEqualStrings("1.0", inv.modules[0].version);
 }
 
-test "each module and shard walk allocates its own directory buffer" {
-    const BigCount = struct {
-        parent: std.mem.Allocator,
-        n: usize = 0,
-        const vtable = std.mem.Allocator.VTable{
-            .alloc = alloc,
-            .resize = resize,
-            .remap = remap,
-            .free = free,
-        };
-
-        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (len == 64 * 1024) self.n += 1;
-            return self.parent.rawAlloc(len, alignment, ret_addr);
-        }
-
-        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.parent.rawResize(memory, alignment, new_len, ret_addr);
-        }
-
-        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.parent.rawRemap(memory, alignment, new_len, ret_addr);
-        }
-
-        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.parent.rawFree(memory, alignment, ret_addr);
-        }
-
-        fn allocator(self: *@This()) std.mem.Allocator {
-            return .{ .ptr = self, .vtable = &vtable };
-        }
+const DirBufCount = struct {
+    parent: Allocator,
+    allocs: usize = 0,
+    frees: usize = 0,
+    const vtable = Allocator.VTable{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
     };
 
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (len == 64 * 1024) self.allocs += 1;
+        return self.parent.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.parent.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.parent.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (memory.len == 64 * 1024) self.frees += 1;
+        self.parent.rawFree(memory, alignment, ret_addr);
+    }
+
+    fn allocator(self: *@This()) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+};
+
+test "each module and shard walk allocates its own directory buffer" {
     const put = struct {
         fn file(dir: sys.fd_t, rel: []const u8, body: []const u8) !void {
             var zbuf: [sys.path_max:0]u8 = undefined;
@@ -2433,7 +2435,7 @@ test "each module and shard walk allocates its own directory buffer" {
     }.file;
 
     const gpa = std.testing.allocator;
-    var counter = BigCount{ .parent = gpa };
+    var counter = DirBufCount{ .parent = gpa };
     const alloc = counter.allocator();
     const scratch = try @import("test_support.zig").ScratchDir.init(gpa, "inv-buf");
     defer scratch.deinit();
@@ -2470,14 +2472,14 @@ test "each module and shard walk allocates its own directory buffer" {
         try put(more_fd, "side/9.0.lua", "help([[side]])\n");
     }
 
-    counter.n = 0;
+    counter.allocs = 0;
     var inv = try scanModulesDirs(alloc, &.{ all, all2 }, .{
         .target = "zen",
         .shard = "s",
         .generated_at = "2026-12-15T10:00:00Z",
     });
     defer inv.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), counter.n);
+    try std.testing.expectEqual(@as(usize, 1), counter.allocs);
     try std.testing.expectEqual(@as(usize, 5), inv.modules.len);
     var saw_root = false;
     var saw_nested = false;
@@ -2545,7 +2547,7 @@ test "each module and shard walk allocates its own directory buffer" {
         try put(inv_fd, "root.json", raw);
     }
 
-    const before_load = counter.n;
+    const before_load = counter.allocs;
     const loaded = try loadInventoryDir(alloc, inv_dir, .{
         .trusted_key = kp.public_key,
         .require_signature = true,
@@ -2554,7 +2556,7 @@ test "each module and shard walk allocates its own directory buffer" {
         for (loaded) |*item| item.deinit(alloc);
         alloc.free(loaded);
     }
-    try std.testing.expectEqual(before_load + 1, counter.n);
+    try std.testing.expectEqual(before_load + 1, counter.allocs);
     try std.testing.expectEqual(@as(usize, 4), loaded.len);
     const loose = try std.fmt.allocPrint(gpa, "{s}/shards/loose.json", .{inv_dir});
     defer gpa.free(loose);
@@ -2619,44 +2621,6 @@ fn storeTwoListedNames(allocator: Allocator) !void {
 test "a refill setup failure frees only stored names" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, storeTwoListedNames, .{});
 }
-
-const DirBufCount = struct {
-    parent: Allocator,
-    allocs: usize = 0,
-    frees: usize = 0,
-    const vtable = Allocator.VTable{
-        .alloc = alloc,
-        .resize = resize,
-        .remap = remap,
-        .free = free,
-    };
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const self: *@This() = @ptrCast(@alignCast(ctx));
-        if (len == 64 * 1024) self.allocs += 1;
-        return self.parent.rawAlloc(len, alignment, ret_addr);
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const self: *@This() = @ptrCast(@alignCast(ctx));
-        return self.parent.rawResize(memory, alignment, new_len, ret_addr);
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const self: *@This() = @ptrCast(@alignCast(ctx));
-        return self.parent.rawRemap(memory, alignment, new_len, ret_addr);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const self: *@This() = @ptrCast(@alignCast(ctx));
-        if (memory.len == 64 * 1024) self.frees += 1;
-        self.parent.rawFree(memory, alignment, ret_addr);
-    }
-
-    fn allocator(self: *@This()) Allocator {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-};
 
 test "a listed module name stays after the directory buffer refills" {
     const gpa = std.testing.allocator;
