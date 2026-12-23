@@ -215,6 +215,10 @@ pub fn build(b: *std.Build) void {
     addSwapLean(b, formal, &lean_pin.step, "broken/ForeignPair.lean", true);
     addSwapLean(b, formal, &lean_pin.step, "broken/SwappedFallback.lean", true);
     addSwapLean(b, formal, &lean_pin.step, "broken/HoldNotDir.lean", true);
+    addSwapLean(b, formal, &lean_pin.step, "broken/LandedRetrySync.lean", true);
+    addSwapLean(b, formal, &lean_pin.step, "broken/RecoveryAside.lean", true);
+    addSwapLean(b, formal, &lean_pin.step, "broken/RecoverySwapped.lean", true);
+    addSwapLean(b, formal, &lean_pin.step, "broken/FallbackLanded.lean", true);
     const tla_jar = b.option([]const u8, "tla2tools", "Path to tla2tools.jar") orelse "tla2tools.jar";
     addInventoryTlc(b, formal, tla_jar, "formal/InventoryBuffer.cfg", ".zig-cache/tlc-inventory", 0, "");
     addInventoryTlc(b, formal, tla_jar, "formal/InventoryBuffer-broken.cfg", ".zig-cache/tlc-inventory-broken", 12, "Invariant RecordedNameStays is violated");
@@ -224,4 +228,11 @@ pub fn build(b: *std.Build) void {
     addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-recover.cfg", ".zig-cache/tlc-swap-recover", 12, "Invariant RecoveredOriginal is violated");
     addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-before-intent.cfg", ".zig-cache/tlc-swap-early", 12, "Invariant IntentBeforeMove is violated");
     addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-replace.cfg", ".zig-cache/tlc-swap-replace", 12, "Invariant TreesKept is violated");
+    addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-landed-sync.cfg", ".zig-cache/tlc-swap-landed-sync", 12, "Invariant FailedRestored is violated");
+    addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-recover-aside.cfg", ".zig-cache/tlc-swap-recover-aside", 12, "Invariant FailedRestored is violated");
+    addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-recover-swapped.cfg", ".zig-cache/tlc-swap-recover-swapped", 12, "Invariant FailedRestored is violated");
+    addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-recover-back.cfg", ".zig-cache/tlc-swap-recover-back", 12, "Invariant FailedRestored is violated");
+    addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-late-fallback.cfg", ".zig-cache/tlc-swap-late-fallback", 12, "Invariant FailedRestored is violated");
+    addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-staged-to-live.cfg", ".zig-cache/tlc-swap-staged-to-live", 12, "Invariant FailedRestored is violated");
+    addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-hold-to-staged.cfg", ".zig-cache/tlc-swap-hold-to-staged", 12, "Invariant FailedRestored is violated");
 }

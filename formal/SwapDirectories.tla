@@ -6,7 +6,15 @@ CONSTANTS
     RestoreOnRecover,
     IntentFirst,
     NoReplace,
-    HoldStart
+    HoldStart,
+    LandedSyncIntervenes,
+    RecoverAsideIntervenes,
+    RecoverSwappedIntervenes,
+    RecoverSwappedBackIntervenes,
+    LateFallbackIntervenes,
+    StagedToLiveIntervenes,
+    HoldToStagedIntervenes,
+    OccupiedAt
 
 VARIABLES
     pc,
@@ -23,11 +31,11 @@ vars == <<pc, live, staged, hold, intent, outcome, tries, interrupted>>
 Names == {"L", "S", "X", "none"}
 
 Init ==
-    /\ pc = "begin"
-    /\ live = "L"
-    /\ staged = "S"
-    /\ hold = HoldStart
-    /\ intent = "none"
+    /\ pc = IF OccupiedAt = "none" THEN "begin" ELSE OccupiedAt
+    /\ live = IF OccupiedAt = "none" THEN "L" ELSE IF OccupiedAt = "fb2" THEN "X" ELSE "S"
+    /\ staged = IF OccupiedAt = "fb3" THEN "X" ELSE "S"
+    /\ hold = IF OccupiedAt = "none" THEN HoldStart ELSE "L"
+    /\ intent = IF OccupiedAt = "none" THEN "none" ELSE "fallback"
     /\ outcome = "run"
     /\ tries = 0
     /\ interrupted = FALSE
@@ -70,6 +78,30 @@ RecoverSwappedBack ==
     /\ pc' = "inspect"
     /\ UNCHANGED <<staged, intent, outcome, tries, interrupted>>
 
+RecoverAsideFails ==
+    /\ pc = "begin"
+    /\ hold = "L"
+    /\ live = "none"
+    /\ staged = "S"
+    /\ pc' = "halt"
+    /\ outcome' = IF RecoverAsideIntervenes THEN "intervention" ELSE "failed"
+    /\ UNCHANGED <<live, staged, hold, intent, tries, interrupted>>
+
+RecoverSwappedFails ==
+    /\ pc = "begin"
+    /\ hold = "L"
+    /\ live = "S"
+    /\ staged = "none"
+    /\ pc' = "halt"
+    /\ outcome' = IF RecoverSwappedIntervenes THEN "intervention" ELSE "failed"
+    /\ UNCHANGED <<live, staged, hold, intent, tries, interrupted>>
+
+RecoverSwappedBackFails ==
+    /\ pc = "recover2"
+    /\ pc' = "halt"
+    /\ outcome' = IF RecoverSwappedBackIntervenes THEN "intervention" ELSE "failed"
+    /\ UNCHANGED <<live, staged, hold, intent, tries, interrupted>>
+
 RecoverIdle ==
     /\ pc = "begin"
     /\ ~ (hold = "L" /\ live = "none" /\ staged = "S")
@@ -87,6 +119,17 @@ InspectLanded ==
     /\ hold = "none"
     /\ pc' = "clear"
     /\ UNCHANGED <<live, staged, hold, intent, outcome, tries, interrupted>>
+
+InspectLandedSyncFails ==
+    /\ pc = "inspect"
+    /\ intent # "none"
+    /\ ConsultIntent
+    /\ live = "S"
+    /\ staged = "L"
+    /\ hold = "none"
+    /\ pc' = "halt"
+    /\ outcome' = IF LandedSyncIntervenes THEN "intervention" ELSE "failed"
+    /\ UNCHANGED <<live, staged, hold, intent, tries, interrupted>>
 
 InspectMismatch ==
     /\ pc = "inspect"
@@ -161,7 +204,7 @@ StagedToLive ==
         ELSE /\ live' = live
              /\ staged' = staged
              /\ pc' = "halt"
-             /\ outcome' = "failed"
+             /\ outcome' = IF StagedToLiveIntervenes THEN "intervention" ELSE "failed"
     /\ UNCHANGED <<hold, intent, tries, interrupted>>
 
 HoldToStaged ==
@@ -174,11 +217,11 @@ HoldToStaged ==
         ELSE /\ staged' = staged
              /\ hold' = hold
              /\ pc' = "halt"
-             /\ outcome' = "failed"
+             /\ outcome' = IF HoldToStagedIntervenes THEN "intervention" ELSE "failed"
     /\ UNCHANGED <<live, intent, tries, interrupted>>
 
 FallbackFails ==
-    /\ pc \in {"fb1", "fb2", "fb3"}
+    /\ pc = "fb1"
     /\ live' = "L"
     /\ staged' = "S"
     /\ hold' = IF hold = "X" THEN "X" ELSE "none"
@@ -186,6 +229,12 @@ FallbackFails ==
     /\ outcome' = "failed"
     /\ pc' = "halt"
     /\ UNCHANGED <<tries, interrupted>>
+
+FallbackStopped ==
+    /\ pc \in {"fb2", "fb3"}
+    /\ pc' = "halt"
+    /\ outcome' = IF LateFallbackIntervenes THEN "intervention" ELSE "failed"
+    /\ UNCHANGED <<live, staged, hold, intent, tries, interrupted>>
 
 SyncOk ==
     /\ pc = "sync"
@@ -226,8 +275,12 @@ Next ==
     \/ RecoverAside
     \/ RecoverSwapped
     \/ RecoverSwappedBack
+    \/ RecoverAsideFails
+    \/ RecoverSwappedFails
+    \/ RecoverSwappedBackFails
     \/ RecoverIdle
     \/ InspectLanded
+    \/ InspectLandedSyncFails
     \/ InspectMismatch
     \/ InspectHoldOccupied
     \/ InspectExchange
@@ -238,6 +291,7 @@ Next ==
     \/ StagedToLive
     \/ HoldToStaged
     \/ FallbackFails
+    \/ FallbackStopped
     \/ SyncOk
     \/ SyncFails
     \/ ClearIntent

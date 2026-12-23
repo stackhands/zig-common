@@ -523,6 +523,10 @@ fn restoreFallback(a: Allocator, live: []const u8, staged: []const u8, hold: []c
     try syncParent(a, live, why);
 }
 
+fn originalNames(live: []const u8, staged: []const u8, hold: []const u8) bool {
+    return std.mem.eql(u8, lstatKind(live), "dir") and std.mem.eql(u8, lstatKind(staged), "dir") and std.mem.eql(u8, lstatKind(hold), "missing");
+}
+
 /// Restore an interrupted three-rename fallback swap, if any.
 pub fn recoverInterrupted(a: Allocator, live_in: []const u8, staged_in: []const u8, why: *Why) Error!void {
     defer dropHeld();
@@ -541,7 +545,13 @@ pub fn recoverInterrupted(a: Allocator, live_in: []const u8, staged_in: []const 
     if (state == .none and std.mem.eql(u8, lstatKind(hold), "dir"))
         return fail(a, why, error.NeedsIntervention, "cannot recover interrupted fallback swap: live={s}, staged={s}, hold={s}", .{ lstatKind(live), lstatKind(staged), lstatKind(hold) });
     if (state == .none and std.mem.eql(u8, lstatKind(live), "dir") and std.mem.eql(u8, lstatKind(staged), "dir")) return;
-    try restoreFallback(a, live, staged, hold, why);
+    restoreFallback(a, live, staged, hold, why) catch |err| {
+        if (err == error.Failed and !originalNames(live, staged, hold)) {
+            landed_stop = true;
+            return error.NeedsIntervention;
+        }
+        return err;
+    };
     if (state == .none) return;
     if (!std.mem.eql(u8, lstatKind(hold), "missing")) return fail(a, why, error.NeedsIntervention, "fallback recovery left its hold path behind: {s}", .{hold});
 }
@@ -858,7 +868,10 @@ pub fn swapDirectories(
     const staged_id = try dirId(a, staged, why);
     if (existing) |intent| {
         if (live_id.eql(intent.staged) and staged_id.eql(intent.live)) {
-            try syncParent(a, live, why);
+            syncParent(a, live, why) catch {
+                landed_stop = true;
+                return error.NeedsIntervention;
+            };
             try unlinkIntent(a, staged, why);
             return intent.method;
         }
@@ -1036,7 +1049,6 @@ test "a landed swap is not exchanged again and a fallback hold blocks the swap" 
     var why: Why = .{};
     const live_id = try dirId(a, live, &why);
     const staged_id = try dirId(a, staged, &why);
-    // Simulate a crash right after exchange: intent records pre-swap (staged_id, live_id).
     try storeIntent(a, staged, .@"renameat2-exchange", staged_id, live_id, &why);
     try std.testing.expectEqual(Method.@"renameat2-exchange", try swapDirectories(a, live, staged, true, true, .{}, "swap", &why));
     try std.testing.expectEqualStrings("dir", lstatKind(try a.print("{s}/L", .{live})));
@@ -1045,7 +1057,6 @@ test "a landed swap is not exchanged again and a fallback hold blocks the swap" 
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try a.print("{s}/.swap-generation", .{live}), false));
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try a.print("{s}/.swap-generation", .{staged}), false));
 
-    // A leftover intent can also be cleared directly by callers that track their own stamps.
     try storeIntent(a, staged, .@"renameat2-exchange", live_id, staged_id, &why);
     try clearIntent(a, staged, &why);
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try a.print("{s}.swap-intent", .{staged}), false));
@@ -1055,4 +1066,74 @@ test "a landed swap is not exchanged again and a fallback hold blocks the swap" 
     try std.testing.expectError(error.NeedsIntervention, swapDirectories(a, live, staged, true, true, .{}, "swap", &why));
     try std.testing.expectEqualStrings("dir", lstatKind(try a.print("{s}/L", .{live})));
     try std.testing.expectEqualStrings("dir", lstatKind(hold));
+}
+
+var test_renames: usize = 0;
+var test_fail_rename: usize = 0;
+
+fn failNthRename(from: []const u8, to: []const u8) sys.Error!void {
+    test_renames += 1;
+    if (test_renames == test_fail_rename) return error.Unexpected;
+    return realRename(from, to);
+}
+
+fn failSync(_: []const u8) sys.Error!void {
+    return error.Unexpected;
+}
+
+test "a landed retry and a moved recovery return NeedsIntervention on failure" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const base = try a.print("{s}/.zig-cache/zig-common-swap-landed-fail-{d}", .{ cwd, linux.getpid() });
+    defer {
+        ops.* = .{};
+        fsx.deleteTree(a, fsx.cwd, base) catch {};
+    }
+    const live = try a.print("{s}/live", .{base});
+    const staged = try a.print("{s}/staged", .{base});
+    const hold = try a.print("{s}" ++ fallback_hold_suffix, .{staged});
+    const intent = try a.print("{s}" ++ swap_intent_suffix, .{staged});
+    try atomic.makedirs(try a.print("{s}/L", .{live}));
+    try atomic.makedirs(try a.print("{s}/S", .{staged}));
+    var why: Why = .{};
+    const live_id = try dirId(a, live, &why);
+    const staged_id = try dirId(a, staged, &why);
+    _ = try swapDirectories(a, live, staged, true, true, .{}, "swap", &why);
+    try storeIntent(a, staged, .@"renameat2-exchange", live_id, staged_id, &why);
+    dropHeld();
+    ops.sync_dir = failSync;
+    try std.testing.expectError(error.NeedsIntervention, swapDirectories(a, live, staged, true, true, .{}, "swap", &why));
+    ops.* = .{};
+    try std.testing.expectEqualStrings("dir", lstatKind(try a.print("{s}/S", .{live})));
+    try std.testing.expectEqualStrings("dir", lstatKind(try a.print("{s}/L", .{staged})));
+    try std.testing.expectEqualStrings("file", lstatKind(intent));
+    try clearIntent(a, staged, &why);
+
+    try realRename(staged, hold);
+    try realRename(live, staged);
+    dropHeld();
+    try std.testing.expectEqualStrings("missing", lstatKind(live));
+    test_renames = 0;
+    test_fail_rename = 1;
+    ops.rename = failNthRename;
+    try std.testing.expectError(error.NeedsIntervention, recoverInterrupted(a, live, staged, &why));
+    ops.* = .{};
+    try std.testing.expectEqualStrings("missing", lstatKind(live));
+    try std.testing.expectEqualStrings("dir", lstatKind(try a.print("{s}/S", .{staged})));
+    try std.testing.expectEqualStrings("dir", lstatKind(try a.print("{s}/L", .{hold})));
+
+    try realRename(staged, live);
+    dropHeld();
+    test_renames = 0;
+    test_fail_rename = 2;
+    ops.rename = failNthRename;
+    try std.testing.expectError(error.NeedsIntervention, recoverInterrupted(a, live, staged, &why));
+    ops.* = .{};
+    try std.testing.expectEqual(@as(usize, 2), test_renames);
+    try std.testing.expectEqualStrings("missing", lstatKind(live));
+    try std.testing.expectEqualStrings("dir", lstatKind(try a.print("{s}/S", .{staged})));
+    try std.testing.expectEqualStrings("dir", lstatKind(try a.print("{s}/L", .{hold})));
 }

@@ -92,4 +92,56 @@ theorem both_dirs_with_hold_is_none :
     fallbackState .dir .dir .dir = .none := by
   decide
 
+inductive SwapError where
+  | failed
+  | needsIntervention
+  deriving DecidableEq, Repr
+
+inductive LandedRetry where
+  | continues
+  | needsIntervention
+  deriving DecidableEq, Repr
+
+def landedRetrySync (syncFailed : Bool) : LandedRetry :=
+  if syncFailed then .needsIntervention else .continues
+
+def recoveryError (restored : SwapError) (live staged hold : Kind) : SwapError :=
+  let original := live == .dir && staged == .dir && hold == .missing
+  if restored == .failed && !original then .needsIntervention else restored
+
+def fallbackError (landed : Bool) : SwapError :=
+  if landed then .needsIntervention else .failed
+
+theorem landed_retry_sync_is_intervention :
+    landedRetrySync true = .needsIntervention := by
+  decide
+
+theorem landed_retry_sync_continues :
+    landedRetrySync false = .continues := by
+  decide
+
+theorem recovery_aside_is_intervention :
+    recoveryError .failed .missing .dir .dir = .needsIntervention := by
+  decide
+
+theorem recovery_swapped_is_intervention :
+    recoveryError .failed .dir .missing .dir = .needsIntervention := by
+  decide
+
+theorem recovery_original_stays_failed :
+    recoveryError .failed .dir .dir .missing = .failed := by
+  decide
+
+theorem recovery_keeps_intervention (live staged hold : Kind) :
+    recoveryError .needsIntervention live staged hold = .needsIntervention := by
+  simp [recoveryError]
+
+theorem fallback_landed_is_intervention :
+    fallbackError true = .needsIntervention := by
+  decide
+
+theorem fallback_unlanded_is_failed :
+    fallbackError false = .failed := by
+  decide
+
 end SwapDirectories
