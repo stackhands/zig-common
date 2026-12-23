@@ -1406,8 +1406,10 @@ fn pathLess(_: void, left: []const u8, right: []const u8) bool {
 }
 
 fn recoverTree(a: Allocator, anchor: Anchor, opts: Options, why: *[]const u8) Error!void {
+    const dir_buf = try a.alignedAlloc(u8, .@"8", 64 * 1024);
+    defer a.free(dir_buf);
     var readies: std.ArrayList([]const u8) = .empty;
-    try sweepReady(a, anchor, anchor.path, &readies, true, why);
+    try sweepReady(a, anchor, anchor.path, &readies, true, dir_buf, why);
     for (readies.items) |ready| {
         const inode = readyInode(ready) orelse continue;
         const parent = std.fs.path.dirname(ready) orelse ".";
@@ -1424,7 +1426,7 @@ fn recoverTree(a: Allocator, anchor: Anchor, opts: Options, why: *[]const u8) Er
         const ready_info = fsx.fstat(pin) catch |err| return failOs(a, why, err, ready);
         const dir_info = fsx.fstat(held.fd) catch |err| return failOs(a, why, err, parent);
         var names: std.ArrayList([]const u8) = .empty;
-        try namesOnInode(a, anchor, anchor.path, opts.skip_names, ready_info.dev, inode, ready, &names, why);
+        try namesOnInode(a, anchor, anchor.path, opts.skip_names, ready_info.dev, inode, ready, &names, dir_buf, why);
         // Nothing in the tree is changed until the ready file passes
         // `readyRefusal`: a file that fails it is left where it is.
         var target: ?fsx.Stat = null;
@@ -1435,7 +1437,7 @@ fn recoverTree(a: Allocator, anchor: Anchor, opts: Options, why: *[]const u8) Er
         }
         const fresh = fsx.fstat(pin) catch |err| return failOs(a, why, err, ready);
         var links: u64 = 0;
-        try linksInTree(a, anchor, anchor.path, fresh.dev, fresh.ino, &links, why);
+        try linksInTree(a, anchor, anchor.path, fresh.dev, fresh.ino, &links, dir_buf, why);
         if (readyRefusal(fresh, target, linux.geteuid(), links, beside)) |reason| {
             why.* = try a.print("{s} is not a rewrite this user left unfinished ({s}); it is left in place and not applied: check it and remove it", .{ ready, reason });
             return error.Refused;
@@ -1475,7 +1477,7 @@ fn recoverTree(a: Allocator, anchor: Anchor, opts: Options, why: *[]const u8) Er
         try window.finish(parent, why);
     }
     var gone: std.ArrayList([]const u8) = .empty;
-    try sweepReady(a, anchor, anchor.path, &gone, false, why);
+    try sweepReady(a, anchor, anchor.path, &gone, false, dir_buf, why);
 }
 
 fn readyInode(ready: []const u8) ?u64 {
@@ -1487,12 +1489,12 @@ fn readyInode(ready: []const u8) ?u64 {
     return std.fmt.parseInt(u64, rest[0..dot], 10) catch null;
 }
 
-fn sweepReady(a: Allocator, anchor: Anchor, root: []const u8, found: *std.ArrayList([]const u8), keep_ready: bool, why: *[]const u8) Error!void {
+fn sweepReady(a: Allocator, anchor: Anchor, root: []const u8, found: *std.ArrayList([]const u8), keep_ready: bool, dir_buf: []align(8) u8, why: *[]const u8) Error!void {
     var subdirs: std.ArrayList([]const u8) = .empty;
     {
         const fd = openAnchored(anchor, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return failOs(a, why, err, root);
         defer sys.close(fd);
-        var it = fsx.DirIter.init(a, fd) catch |err| return failOs(a, why, err, root);
+        var it = fsx.DirIter.initBorrowed(fd, dir_buf);
         defer it.deinit(a);
         while (true) {
             const entry = it.next() catch |err| return failOs(a, why, err, root);
@@ -1524,7 +1526,7 @@ fn sweepReady(a: Allocator, anchor: Anchor, root: []const u8, found: *std.ArrayL
             }
         }
     }
-    for (subdirs.items) |dir| try sweepReady(a, anchor, dir, found, keep_ready, why);
+    for (subdirs.items) |dir| try sweepReady(a, anchor, dir, found, keep_ready, dir_buf, why);
 }
 
 /// Why `recoverTree` does not act on a `.<inode>.ebsr-ready` file, or null
@@ -1578,12 +1580,12 @@ fn readyRefusal(ready: fsx.Stat, target: ?fsx.Stat, euid: linux.uid_t, links: u6
 
 /// Count the regular files under `root` on device `dev` with inode `inode`,
 /// private names included.
-fn linksInTree(a: Allocator, anchor: Anchor, root: []const u8, dev: u64, inode: u64, count: *u64, why: *[]const u8) Error!void {
+fn linksInTree(a: Allocator, anchor: Anchor, root: []const u8, dev: u64, inode: u64, count: *u64, dir_buf: []align(8) u8, why: *[]const u8) Error!void {
     var subdirs: std.ArrayList([]const u8) = .empty;
     {
         const fd = openAnchored(anchor, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return failOs(a, why, err, root);
         defer sys.close(fd);
-        var it = fsx.DirIter.init(a, fd) catch |err| return failOs(a, why, err, root);
+        var it = fsx.DirIter.initBorrowed(fd, dir_buf);
         defer it.deinit(a);
         while (true) {
             const entry = it.next() catch |err| return failOs(a, why, err, root);
@@ -1597,15 +1599,15 @@ fn linksInTree(a: Allocator, anchor: Anchor, root: []const u8, dev: u64, inode: 
             }
         }
     }
-    for (subdirs.items) |dir| try linksInTree(a, anchor, dir, dev, inode, count, why);
+    for (subdirs.items) |dir| try linksInTree(a, anchor, dir, dev, inode, count, dir_buf, why);
 }
 
-fn namesOnInode(a: Allocator, anchor: Anchor, root: []const u8, skip_names: []const []const u8, dev: u64, inode: u64, ready: []const u8, names: *std.ArrayList([]const u8), why: *[]const u8) Error!void {
+fn namesOnInode(a: Allocator, anchor: Anchor, root: []const u8, skip_names: []const []const u8, dev: u64, inode: u64, ready: []const u8, names: *std.ArrayList([]const u8), dir_buf: []align(8) u8, why: *[]const u8) Error!void {
     var subdirs: std.ArrayList([]const u8) = .empty;
     {
         const fd = openAnchored(anchor, root, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return failOs(a, why, err, root);
         defer sys.close(fd);
-        var it = fsx.DirIter.init(a, fd) catch |err| return failOs(a, why, err, root);
+        var it = fsx.DirIter.initBorrowed(fd, dir_buf);
         defer it.deinit(a);
         while (true) {
             const entry = it.next() catch |err| return failOs(a, why, err, root);
@@ -1624,7 +1626,7 @@ fn namesOnInode(a: Allocator, anchor: Anchor, root: []const u8, skip_names: []co
             if (info.isReg() and info.dev == dev and info.ino == inode) try names.append(a, child);
         }
     }
-    for (subdirs.items) |dir| try namesOnInode(a, anchor, dir, skip_names, dev, inode, ready, names, why);
+    for (subdirs.items) |dir| try namesOnInode(a, anchor, dir, skip_names, dev, inode, ready, names, dir_buf, why);
 }
 
 fn relocateAnchored(a: Allocator, base: Anchor, old: []const u8, new: []const u8, opts: Options, why: *[]const u8) Error!void {
@@ -2407,6 +2409,176 @@ test "a ready file beside its target finishes the interrupted rewrite" {
     };
     try std.testing.expectEqualStrings("#!/apps/x/eb/bin/sh\n", try readTestFile(a, python));
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, ready, false));
+}
+
+const DirBufCount = struct {
+    parent: Allocator,
+    scratch: Allocator,
+    n64: usize = 0,
+    nfree: usize = 0,
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *DirBufCount = @ptrCast(@alignCast(ctx));
+        if (len == 64 * 1024) {
+            self.n64 += 1;
+            return self.parent.rawAlloc(len, alignment, ret_addr);
+        }
+        return self.scratch.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *DirBufCount = @ptrCast(@alignCast(ctx));
+        if (memory.len == 64 * 1024) return self.parent.rawResize(memory, alignment, new_len, ret_addr);
+        return self.scratch.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *DirBufCount = @ptrCast(@alignCast(ctx));
+        if (memory.len == 64 * 1024) return self.parent.rawRemap(memory, alignment, new_len, ret_addr);
+        return self.scratch.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *DirBufCount = @ptrCast(@alignCast(ctx));
+        if (memory.len == 64 * 1024) {
+            self.nfree += 1;
+            self.parent.rawFree(memory, alignment, ret_addr);
+            return;
+        }
+        self.scratch.rawFree(memory, alignment, ret_addr);
+    }
+
+    fn allocator(self: *DirBufCount) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+};
+
+const RefillDirs = struct {
+    clobbered: []const u8,
+    surviving: []const u8,
+    clobber_at: usize,
+    survive_at: usize,
+    second: usize,
+};
+
+// The next getdents64 overwrites the start of the same buffer.
+// A directory record that overlaps that write has to already be copied.
+fn refillDirs(a: Allocator, fd: fsx.fd_t) !RefillDirs {
+    var buf: [64 * 1024]u8 align(8) = undefined;
+    _ = try fsx.seek(fd, 0, linux.SEEK.SET);
+    const n1 = try sys.call(linux.getdents64, .{ fd, &buf, @as(c_uint, buf.len) });
+    if (n1 == 0) return error.Unexpected;
+    const NameAt = struct { name: []const u8, at: usize };
+    var names: std.ArrayList(NameAt) = .empty;
+    defer names.deinit(a);
+    var off: usize = 0;
+    while (off < n1) {
+        const rec = try fsx.direntAt(&buf, off, n1);
+        const at = off;
+        off = rec.next;
+        const is_dir = rec.type == fsx.DT.DIR or (rec.type == fsx.DT.UNKNOWN and fsx.isDir(fd, rec.name, false));
+        if (!is_dir) continue;
+        if (std.mem.eql(u8, rec.name, ".") or std.mem.eql(u8, rec.name, "..")) continue;
+        try names.append(a, .{ .name = try a.dupe(u8, rec.name), .at = at });
+    }
+    const n2 = try sys.call(linux.getdents64, .{ fd, &buf, @as(c_uint, buf.len) });
+    var clobbered: ?NameAt = null;
+    var surviving: ?NameAt = null;
+    for (names.items) |ent| {
+        if (ent.at < n2) {
+            if (clobbered == null) clobbered = ent;
+        } else if (surviving == null) {
+            surviving = ent;
+        }
+    }
+    const hit = clobbered orelse return error.Unexpected;
+    const keep = surviving orelse return error.Unexpected;
+    return .{
+        .clobbered = hit.name,
+        .surviving = keep.name,
+        .clobber_at = hit.at,
+        .survive_at = keep.at,
+        .second = n2,
+    };
+}
+
+const Planted = struct {
+    tool: []const u8,
+    ready: []const u8,
+    marker: []const u8,
+};
+
+fn plantReady(a: Allocator, root: []const u8, name: []const u8) !Planted {
+    const dir = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, name });
+    const tool = try std.fmt.allocPrint(a, "{s}/tool", .{dir});
+    try writeTestFile(tool, "#!/home/a/eb/bin/sh\n");
+    const ino = (try fsx.statAt(fsx.cwd, tool, false)).ino;
+    const ready = try std.fmt.allocPrint(a, "{s}/.{d}.ebsr-ready", .{ dir, ino });
+    try writeTestFile(ready, "#!/apps/x/eb/bin/sh\n");
+    const marker = try std.fmt.allocPrint(a, "{s}/marker", .{dir});
+    try writeTestFile(marker, "kept\n");
+    return .{ .tool = tool, .ready = ready, .marker = marker };
+}
+
+test "recoverTree keeps one directory buffer when a listing refills it" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-relocate-buf-{d}", .{ cwd, linux.getpid() });
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try atomic.makedirs(root);
+
+    // getdents64 aligns a 200-byte name to 224 bytes, so 320 names refill 64 KiB.
+    var i: usize = 0;
+    while (i < 320) : (i += 1) {
+        var name: [200]u8 = undefined;
+        @memset(&name, 'n');
+        _ = std.fmt.bufPrint(name[196..], "{d:0>4}", .{i}) catch unreachable;
+        const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ root, &name });
+        try atomic.makedirs(path);
+    }
+
+    const scan = try dirseal.openDirLong(root, false);
+    const placed = try refillDirs(a, scan);
+    sys.close(scan);
+    try std.testing.expect(placed.second > 0);
+    try std.testing.expect(placed.clobber_at < placed.second);
+    try std.testing.expect(placed.survive_at >= placed.second);
+    // 6272 bytes is 28 records of 224 bytes, the tail of a 320-name listing.
+    try std.testing.expect(placed.second >= 6272);
+    try std.testing.expect(placed.clobber_at < 6272);
+    try std.testing.expect(placed.survive_at >= 6272);
+    try std.testing.expect(!std.mem.eql(u8, placed.clobbered, placed.surviving));
+    const early = try plantReady(a, root, placed.clobbered);
+    const late = try plantReady(a, root, placed.surviving);
+
+    const fd = try dirseal.openDirLong(root, false);
+    defer sys.close(fd);
+    var count = DirBufCount{ .parent = gpa, .scratch = a };
+    var why: []const u8 = "";
+    recoverTree(count.allocator(), .{ .fd = fd, .path = root }, .{}, &why) catch |err| {
+        std.debug.print("relocate: {s}\n", .{why});
+        return err;
+    };
+    try std.testing.expectEqual(@as(usize, 1), count.n64);
+    try std.testing.expectEqual(@as(usize, 1), count.nfree);
+    try std.testing.expectEqualStrings("#!/apps/x/eb/bin/sh\n", try readTestFile(a, early.tool));
+    try std.testing.expectEqualStrings("#!/apps/x/eb/bin/sh\n", try readTestFile(a, late.tool));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, early.ready, false));
+    try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, late.ready, false));
+    try std.testing.expectEqualStrings("kept\n", try readTestFile(a, early.marker));
+    try std.testing.expectEqualStrings("kept\n", try readTestFile(a, late.marker));
 }
 
 test "readyDirTrusted needs a directory only the effective user or root can fill" {

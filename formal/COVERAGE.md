@@ -13,6 +13,12 @@ The walk drains a directory before it descends.
 `zig build formal` runs that config.
 The same step runs Lean in `formal/`, so `formal/lean-toolchain` selects Lean 4.34.1.
 One `lean --version` run finishes before any Lean file is checked.
+Install `elan` so that `lean` is on `PATH`.
+`formal/lean-toolchain` pins `leanprover/lean4:v4.34.1`.
+`elan` reads that pin from `formal/`.
+The first Lean run needs the network to fetch that pin.
+Install `java` for the Temporal Logic of Actions model checker.
+The `-Dtla2tools` option names `tla2tools.jar`.
 
 The broken config `formal/InventoryBuffer-broken.cfg` sets `CopyName = FALSE` and `ReuseBuffer = FALSE`.
 The counterexample records the root name `a` in an unowned slot.

@@ -23,6 +23,22 @@ A fragment is one paragraph in the present tense that names the declarations it 
 =towncrier build --draft --version 0.9.1= shows the release notes the fragments make, and fails on a fragment whose type is not configured.
 The release commit gathers them into =CHANGELOG.md=; [[https://github.com/stackhands/zig-common/blob/main/RELEASING.md][RELEASING.md]] has the rest of a release.
 
+** Run the formal checks
+
+=zig build formal= runs the Lean 4 proofs and the Temporal Logic of Actions models in =formal/=.
+Install =elan= so that =lean= is on =PATH=.
+=formal/lean-toolchain= pins =leanprover/lean4:v4.34.1=.
+=elan= reads that pin from =formal/=.
+The first Lean run needs the network to fetch that pin.
+Install =java= for the Temporal Logic of Actions model checker.
+The =-Dtla2tools= option names =tla2tools.jar=.
+
+#+begin_src bash
+zig build formal -Dtla2tools=/path/to/tla2tools.jar
+#+end_src
+
+=formal/COVERAGE.md= lists the properties those checks cover.
+
 ** Build the documentation
 
 The documentation toolchain is pinned in =pixi.lock=: Emacs, Sphinx, lychee, and the tools that read the code.

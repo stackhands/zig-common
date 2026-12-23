@@ -81,6 +81,12 @@ zig build test --summary all
 ```
 
 `zig build formal -Dtla2tools=/path/to/tla2tools.jar` runs the Lean 4 proofs and the Temporal Logic of Actions models in `formal/`.
+Install `elan` so that `lean` is on `PATH`.
+`formal/lean-toolchain` pins `leanprover/lean4:v4.34.1`.
+`elan` reads that pin from `formal/`.
+The first Lean run needs the network to fetch that pin.
+Install `java` for the Temporal Logic of Actions model checker.
+The `-Dtla2tools` option names `tla2tools.jar`.
 `formal/COVERAGE.md` lists those checks.
 
 ## Compatibility
