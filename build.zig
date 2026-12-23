@@ -273,4 +273,12 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/RecoverBuffer.tla", "formal/RecoverBuffer.cfg", ".zig-cache/tlc-recover", 0, "Model checking completed. No error has been found.");
     addSpecTlc(b, formal, tla_jar, "formal/RecoverBuffer.tla", "formal/RecoverBuffer-broken-name.cfg", ".zig-cache/tlc-recover-name", 12, "Invariant RecordedNameStays is violated");
     addSpecTlc(b, formal, tla_jar, "formal/RecoverBuffer.tla", "formal/RecoverBuffer-broken-buffer.cfg", ".zig-cache/tlc-recover-buffer", 12, "Invariant OneBuffer is violated");
+    addLeanFile(b, formal, &lean_pin.step, "TreeBuffer.lean", false);
+    addLeanFile(b, formal, &lean_pin.step, "broken/TreeNameLost.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/TreeSecondBuffer.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/RawNamesFit.lean", true);
+    addSpecTlc(b, formal, tla_jar, "formal/TreeBuffer.tla", "formal/TreeBuffer.cfg", ".zig-cache/tlc-tree", 0, "Model checking completed. No error has been found.");
+    addSpecTlc(b, formal, tla_jar, "formal/TreeBuffer.tla", "formal/TreeBuffer-broken-name.cfg", ".zig-cache/tlc-tree-name", 12, "Invariant RecordedNameStays is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/TreeBuffer.tla", "formal/TreeBuffer-broken-buffer.cfg", ".zig-cache/tlc-tree-buffer", 12, "Invariant OneBuffer is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/TreeBuffer.tla", "formal/TreeBuffer-broken-size.cfg", ".zig-cache/tlc-tree-size", 12, "Invariant NeedsRefill is violated");
 }
