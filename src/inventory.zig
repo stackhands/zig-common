@@ -2575,6 +2575,49 @@ test "each module and shard walk allocates its own directory buffer" {
     try std.testing.expect(saw_written and saw_loose and saw_copy and saw_root_json);
 }
 
+var listed_unstored_slot: [1]u8 = .{0x5a};
+
+const ListedNames = struct {
+    allocator: Allocator,
+    slots: [][]u8,
+    filled: usize = 0,
+
+    fn init(allocator: Allocator, capacity: usize) Allocator.Error!ListedNames {
+        const slots = try allocator.alloc([]u8, capacity);
+        for (slots) |*slot| slot.* = listed_unstored_slot[0..];
+        return .{ .allocator = allocator, .slots = slots };
+    }
+
+    fn deinit(self: *ListedNames) void {
+        for (self.slots[0..self.filled]) |name| self.allocator.free(name);
+        self.allocator.free(self.slots);
+        self.* = undefined;
+    }
+
+    fn store(self: *ListedNames, len: usize) Allocator.Error![]u8 {
+        std.debug.assert(self.filled < self.slots.len);
+        const name = try self.allocator.alloc(u8, len);
+        self.slots[self.filled] = name;
+        self.filled += 1;
+        return name;
+    }
+};
+
+fn storeTwoListedNames(allocator: Allocator) !void {
+    var listed = try ListedNames.init(allocator, 4);
+    defer listed.deinit();
+    const first = try listed.store(4);
+    @memset(first, 'a');
+    const second = try listed.store(4);
+    @memset(second, 'b');
+    const extra = try allocator.alloc(u8, 8);
+    defer allocator.free(extra);
+}
+
+test "a refill setup failure frees only stored names" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, storeTwoListedNames, .{});
+}
+
 test "a listed module name stays after the directory buffer refills" {
     const gpa = std.testing.allocator;
     const scratch = try @import("test_support.zig").ScratchDir.init(gpa, "inv-batch");
@@ -2588,19 +2631,13 @@ test "a listed module name stays after the directory buffer refills" {
     // 280 names of 248 bytes do not fit in one 64 KiB getdents64 buffer.
     const batch_n: usize = 280;
     const name_len: usize = 248;
-    const names = try gpa.alloc([]u8, batch_n);
-    var filled: usize = 0;
-    defer {
-        for (names[0..filled]) |n| gpa.free(n);
-        gpa.free(names);
-    }
+    var listed = try ListedNames.init(gpa, batch_n + 1);
+    defer listed.deinit();
 
     const all_fd = try fsx.openDir(fsx.cwd, all, true);
     defer sys.close(all_fd);
-    for (names, 0..) |*slot, i| {
-        const name = try gpa.alloc(u8, name_len);
-        slot.* = name;
-        filled += 1;
+    for (0..batch_n) |i| {
+        const name = try listed.store(name_len);
         @memset(name, 'm');
         const suffix = try std.fmt.bufPrint(name[name_len - 4 ..], "{d:0>4}", .{i});
         try std.testing.expectEqual(@as(usize, 4), suffix.len);
@@ -2617,13 +2654,16 @@ test "a listed module name stays after the directory buffer refills" {
         defer sys.close(fd);
         try sys.writeAll(fd, "help([[m]])\n");
     }
+    try std.testing.expectEqual(batch_n, listed.filled);
+    try std.testing.expectEqual(@as(usize, 1), listed.slots[batch_n].len);
+    try std.testing.expectEqual(@intFromPtr(&listed_unstored_slot), @intFromPtr(listed.slots[batch_n].ptr));
 
-    const nested = try std.fmt.allocPrint(gpa, "{s}/{s}/extra", .{ all, names[0] });
+    const nested = try std.fmt.allocPrint(gpa, "{s}/{s}/extra", .{ all, listed.slots[0] });
     defer gpa.free(nested);
     try atomic.makedirs(nested);
     {
         var rel_buf: [name_len + 32]u8 = undefined;
-        const rel = try std.fmt.bufPrint(&rel_buf, "{s}/extra/2.0.lua", .{names[0]});
+        const rel = try std.fmt.bufPrint(&rel_buf, "{s}/extra/2.0.lua", .{listed.slots[0]});
         var zbuf: [sys.path_max:0]u8 = undefined;
         const zrel = try sys.z(&zbuf, rel);
         const fd = try sys.openat(all_fd, zrel, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
@@ -2647,16 +2687,16 @@ test "a listed module name stays after the directory buffer refills" {
         try std.testing.expectEqual(name_len, m.module.len);
         const idx = try std.fmt.parseInt(usize, m.module[name_len - 4 ..], 10);
         try std.testing.expect(idx < batch_n);
-        try std.testing.expectEqualStrings(names[idx], m.module);
+        try std.testing.expectEqualStrings(listed.slots[idx], m.module);
         if (std.mem.endsWith(u8, m.path, "/extra/2.0.lua")) {
             try std.testing.expectEqual(@as(usize, 0), idx);
-            const expect_path = try std.fmt.allocPrint(gpa, "{s}/extra/2.0.lua", .{names[0]});
+            const expect_path = try std.fmt.allocPrint(gpa, "{s}/extra/2.0.lua", .{listed.slots[0]});
             defer gpa.free(expect_path);
             try std.testing.expectEqualStrings(expect_path, m.path);
             try std.testing.expectEqualStrings("extra/2.0", m.version);
             saw_nested = true;
         } else {
-            const expect_path = try std.fmt.allocPrint(gpa, "{s}/1.0.lua", .{names[idx]});
+            const expect_path = try std.fmt.allocPrint(gpa, "{s}/1.0.lua", .{listed.slots[idx]});
             defer gpa.free(expect_path);
             try std.testing.expectEqualStrings(expect_path, m.path);
             try std.testing.expectEqualStrings("1.0", m.version);
