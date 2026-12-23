@@ -1474,12 +1474,46 @@ fn copyLinkAt(src_dir: fd_t, src_name: []const u8, dst_dir: fd_t, dst_name: []co
 const TreeNode = struct { dev: u64, ino: u64 };
 const max_tree_depth: usize = 64;
 
+const ListedEntry = struct {
+    name: []u8,
+    type: u8,
+    ino: u64,
+};
+
+fn freeListed(gpa: Allocator, entries: *std.ArrayList(ListedEntry)) void {
+    for (entries.items) |ent| gpa.free(ent.name);
+    entries.deinit(gpa);
+}
+
+/// `getdents64` refills `dir_buf`, so a name from `DirIter.next` does not
+/// survive the next batch or a nested listing.
+fn listBorrowed(gpa: Allocator, fd: fd_t, dir_buf: []align(8) u8) (Error || Allocator.Error)!std.ArrayList(ListedEntry) {
+    var entries: std.ArrayList(ListedEntry) = .empty;
+    errdefer freeListed(gpa, &entries);
+    var it = DirIter.initBorrowed(fd, dir_buf);
+    defer it.deinit(gpa);
+    while (try it.next()) |ent| {
+        const name = try gpa.dupe(u8, ent.name);
+        entries.append(gpa, .{
+            .name = name,
+            .type = ent.type,
+            .ino = ent.ino,
+        }) catch |err| {
+            gpa.free(name);
+            return err;
+        };
+    }
+    return entries;
+}
+
 fn copyTreeContents(gpa: Allocator, src_fd: fd_t, dst_fd: fd_t, policy: MoveAcrossPolicy) (Error || Allocator.Error)!void {
+    const dir_buf = try gpa.alignedAlloc(u8, .@"8", dir_iter_buf_len);
+    defer gpa.free(dir_buf);
     var seen: std.ArrayList(TreeNode) = .empty;
     defer seen.deinit(gpa);
     const root = try fstat(src_fd);
     try seen.append(gpa, .{ .dev = root.dev, .ino = root.ino });
-    try copyTreeWalk(gpa, src_fd, dst_fd, policy, &seen, root);
+    try copyTreeWalk(gpa, src_fd, dst_fd, policy, &seen, root, dir_buf);
 }
 
 fn copyTreeWalk(
@@ -1489,11 +1523,12 @@ fn copyTreeWalk(
     policy: MoveAcrossPolicy,
     seen: *std.ArrayList(TreeNode),
     root: Stat,
+    dir_buf: []align(8) u8,
 ) (Error || Allocator.Error)!void {
-    var it = try DirIter.init(gpa, src_fd);
-    defer it.deinit(gpa);
-    while (try it.next()) |e| {
-        const t = try entryType(src_fd, e);
+    var entries = try listBorrowed(gpa, src_fd, dir_buf);
+    defer freeListed(gpa, &entries);
+    for (entries.items) |e| {
+        const t = try entryType(src_fd, .{ .name = e.name, .type = e.type, .ino = e.ino });
         switch (t) {
             DT.REG => {
                 const opened = try openRegular(src_fd, e.name, false);
@@ -1521,7 +1556,7 @@ fn copyTreeWalk(
                     defer sys.last_errno = saved;
                     _ = publish_ops.close(ddir);
                 };
-                try copyTreeWalk(gpa, sdir, ddir, policy, seen, root);
+                try copyTreeWalk(gpa, sdir, ddir, policy, seen, root, dir_buf);
                 try setModeOwnerAndAcl(sdir, st, ddir, policy);
                 try sys.fsync(ddir);
                 dopen = false;
@@ -2355,6 +2390,8 @@ fn direntNameOk(name: []const u8) bool {
     return std.mem.indexOfScalar(u8, name, '/') == null;
 }
 
+const dir_iter_buf_len: usize = 64 * 1024;
+
 /// Directory entries, without "." and "..", in the order the file system
 /// returns them.
 pub const DirIter = struct {
@@ -2367,7 +2404,7 @@ pub const DirIter = struct {
     /// Iterate `fd` from its first entry, whatever an earlier iteration
     /// of the same descriptor left its offset at.
     pub fn init(gpa: Allocator, fd: fd_t) Allocator.Error!DirIter {
-        return initWithBufSize(gpa, fd, 64 * 1024);
+        return initWithBufSize(gpa, fd, dir_iter_buf_len);
     }
 
     /// Iterate `fd` with a custom-sized heap buffer (e.g. 128 KiB on GPFS/Lustre).
@@ -2431,11 +2468,13 @@ pub fn entryType(dir: fd_t, e: Entry) Error!u8 {
 /// `tempfile.TemporaryDirectory` does. Stops at the first error after
 /// that try.
 pub fn deleteTree(gpa: Allocator, dir: fd_t, name: []const u8) (Error || Allocator.Error)!void {
-    return removeTree(gpa, dir, name, false);
+    var dir_buf: ?[]align(8) u8 = null;
+    defer if (dir_buf) |buf| gpa.free(buf);
+    return removeTree(gpa, dir, name, false, &dir_buf);
 }
 
 /// `retried` is set for the one repeat after a directory mode was widened.
-fn removeTree(gpa: Allocator, dir: fd_t, name: []const u8, retried: bool) (Error || Allocator.Error)!void {
+fn removeTree(gpa: Allocator, dir: fd_t, name: []const u8, retried: bool, dir_buf: *?[]align(8) u8) (Error || Allocator.Error)!void {
     sys.unlinkat(dir, name, 0) catch |err| switch (err) {
         error.IsDir, error.AccessDenied => {
             const st = try statAt(dir, name, false);
@@ -2452,20 +2491,25 @@ fn removeTree(gpa: Allocator, dir: fd_t, name: []const u8, retried: bool) (Error
                 error.AccessDenied => {
                     if (retried) return oerr;
                     chmodOwned(dir, name);
-                    return removeTree(gpa, dir, name, true);
+                    return removeTree(gpa, dir, name, true, dir_buf);
                 },
                 else => return oerr,
             };
             {
                 defer sys.close(fd);
-                var it = try DirIter.init(gpa, fd);
-                defer it.deinit(gpa);
-                while (try it.next()) |e| {
-                    if (try entryType(fd, e) == DT.DIR) {
-                        removeTree(gpa, fd, e.name, false) catch |cerr| switch (cerr) {
+                const buf = dir_buf.* orelse blk: {
+                    const allocated = try gpa.alignedAlloc(u8, .@"8", dir_iter_buf_len);
+                    dir_buf.* = allocated;
+                    break :blk allocated;
+                };
+                var entries = try listBorrowed(gpa, fd, buf);
+                defer freeListed(gpa, &entries);
+                for (entries.items) |e| {
+                    if (try entryType(fd, .{ .name = e.name, .type = e.type, .ino = e.ino }) == DT.DIR) {
+                        removeTree(gpa, fd, e.name, false, dir_buf) catch |cerr| switch (cerr) {
                             error.AccessDenied => {
                                 try sys.fchmod(fd, 0o700);
-                                try removeTree(gpa, fd, e.name, false);
+                                try removeTree(gpa, fd, e.name, false, dir_buf);
                             },
                             else => return cerr,
                         };
@@ -2608,6 +2652,109 @@ fn chmodOwned(dir: fd_t, name: []const u8) void {
 fn setDirMode(dir: fd_t, name: []const u8, mode: linux.mode_t) !void {
     var zb: [sys.path_max:0]u8 = undefined;
     _ = try sys.call(linux.fchmodat, .{ dir, (try sys.z(&zb, name)).ptr, mode });
+}
+
+const DirBufCount = struct {
+    parent: Allocator,
+    n64: usize = 0,
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *DirBufCount = @ptrCast(@alignCast(ctx));
+        if (len == dir_iter_buf_len) self.n64 += 1;
+        return self.parent.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *DirBufCount = @ptrCast(@alignCast(ctx));
+        return self.parent.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *DirBufCount = @ptrCast(@alignCast(ctx));
+        return self.parent.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *DirBufCount = @ptrCast(@alignCast(ctx));
+        self.parent.rawFree(memory, alignment, ret_addr);
+    }
+
+    fn allocator(self: *DirBufCount) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+};
+
+fn putLongNames(dir: fd_t, n: usize) !void {
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        var name: [200]u8 = undefined;
+        @memset(&name, 'n');
+        _ = std.fmt.bufPrint(name[196..], "{d:0>4}", .{i}) catch unreachable;
+        try putBytes(dir, &name, "kept\n");
+    }
+}
+
+test "copyTreeWalk and removeTree reuse one directory buffer" {
+    const gpa = std.testing.allocator;
+    const scratch = try test_support.ScratchDir.init(gpa, "fsx-dir-buf");
+    defer scratch.deinit();
+    try mkdirAt(scratch.fd, "src");
+    try mkdirAt(scratch.fd, "src/nest");
+    try putBytes(scratch.fd, "src/leaf", "leaf\n");
+    try putBytes(scratch.fd, "src/nest/marker", "mark\n");
+    try mkdirAt(scratch.fd, "src/nest/inner");
+    try putBytes(scratch.fd, "src/nest/inner/f", "deep\n");
+    _ = try sys.call(linux.symlinkat, .{ "marker", scratch.fd, "src/nest/alias" });
+    // getdents64 aligns a 200-byte name to 224 bytes, so 320 names refill 64 KiB.
+    const nest = try openDir(scratch.fd, "src/nest", false);
+    defer sys.close(nest);
+    try putLongNames(nest, 320);
+    const src = try openDir(scratch.fd, "src", false);
+    defer sys.close(src);
+    try putLongNames(src, 320);
+    try mkdirAt(scratch.fd, "dst");
+    const dst = try openDir(scratch.fd, "dst", false);
+    defer sys.close(dst);
+
+    var copy_count = DirBufCount{ .parent = gpa };
+    try copyTreeContents(copy_count.allocator(), src, dst, .strict);
+    try std.testing.expectEqual(@as(usize, 1), copy_count.n64);
+    try expectText(gpa, scratch.fd, "dst/leaf", "leaf\n");
+    try expectText(gpa, scratch.fd, "dst/nest/marker", "mark\n");
+    try expectText(gpa, scratch.fd, "dst/nest/inner/f", "deep\n");
+    var link_buf: [16]u8 = undefined;
+    const link_n = try sys.call(linux.readlinkat, .{ dst, "nest/alias", &link_buf, link_buf.len });
+    try std.testing.expectEqualStrings("marker", link_buf[0..link_n]);
+
+    var i: usize = 0;
+    while (i < 320) : (i += 1) {
+        var name: [200]u8 = undefined;
+        @memset(&name, 'n');
+        _ = std.fmt.bufPrint(name[196..], "{d:0>4}", .{i}) catch unreachable;
+        var parent_path: [220]u8 = undefined;
+        const parent = try std.fmt.bufPrint(&parent_path, "dst/{s}", .{&name});
+        try expectText(gpa, scratch.fd, parent, "kept\n");
+        var child_path: [230]u8 = undefined;
+        const child = try std.fmt.bufPrint(&child_path, "dst/nest/{s}", .{&name});
+        try expectText(gpa, scratch.fd, child, "kept\n");
+    }
+
+    var remove_count = DirBufCount{ .parent = gpa };
+    try putBytes(scratch.fd, "one", "z\n");
+    try deleteTree(remove_count.allocator(), scratch.fd, "one");
+    try std.testing.expectEqual(@as(usize, 0), remove_count.n64);
+    try deleteTree(remove_count.allocator(), scratch.fd, "dst");
+    try std.testing.expectEqual(@as(usize, 1), remove_count.n64);
+    try std.testing.expectError(error.NotFound, statAt(scratch.fd, "dst", false));
+    try expectText(gpa, scratch.fd, "src/leaf", "leaf\n");
+    try expectText(gpa, scratch.fd, "src/nest/marker", "mark\n");
 }
 
 test "deleteTree removes a temporary directory that denies search" {
