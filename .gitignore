@@ -17,3 +17,7 @@ zig-out/
 /docs/**/__pycache__/
 /.pixi/
 /.lycheecache
+
+# Local Temporal Logic of Actions checker scratch.
+/states/
+formal/*_TTrace_*

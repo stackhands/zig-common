@@ -1,5 +1,48 @@
 const std = @import("std");
 
+fn addInventoryLean(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8, broken: bool) void {
+    const run = b.addSystemCommand(&.{ "lean", file });
+    run.setCwd(b.path("formal"));
+    run.has_side_effects = true;
+    run.step.dependOn(pin);
+    if (broken) {
+        run.expectExitCode(1);
+        run.expectStdOutMatch("Tactic `decide` proved that the proposition");
+    }
+    step.dependOn(&run.step);
+}
+
+fn addInventoryTlc(
+    b: *std.Build,
+    step: *std.Build.Step,
+    jar: []const u8,
+    config: []const u8,
+    metadir: []const u8,
+    exit_code: u8,
+    violation: []const u8,
+) void {
+    const run = b.addSystemCommand(&.{
+        "java",
+        "-cp",
+        jar,
+        "tlc2.TLC",
+        "-workers",
+        "1",
+        "-nowarning",
+        "-noGenerateSpecTE",
+        "-metadir",
+        metadir,
+        "-config",
+        config,
+        "formal/InventoryBuffer.tla",
+    });
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    if (exit_code != 0) run.expectExitCode(exit_code);
+    if (violation.len != 0) run.expectStdOutMatch(violation);
+    step.dependOn(&run.step);
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -114,4 +157,19 @@ pub fn build(b: *std.Build) void {
         .install_subdir = "docs",
     });
     b.step("docs", "Generate the API reference").dependOn(&docs.step);
+
+    const formal = b.step("formal", "Check the Lean 4 proofs and the Temporal Logic of Actions models in formal/");
+    // elan reads formal/lean-toolchain from the working directory.
+    // One lean --version installs the pin before any proof run starts.
+    const lean_pin = b.addSystemCommand(&.{ "lean", "--version" });
+    lean_pin.setCwd(b.path("formal"));
+    lean_pin.has_side_effects = true;
+    formal.dependOn(&lean_pin.step);
+    addInventoryLean(b, formal, &lean_pin.step, "InventoryBuffer.lean", false);
+    addInventoryLean(b, formal, &lean_pin.step, "broken/RecordedNameStays.lean", true);
+    addInventoryLean(b, formal, &lean_pin.step, "broken/OneBuffer.lean", true);
+    const tla_jar = b.option([]const u8, "tla2tools", "Path to tla2tools.jar") orelse "tla2tools.jar";
+    addInventoryTlc(b, formal, tla_jar, "formal/InventoryBuffer.cfg", ".zig-cache/tlc-inventory", 0, "");
+    addInventoryTlc(b, formal, tla_jar, "formal/InventoryBuffer-broken.cfg", ".zig-cache/tlc-inventory-broken", 12, "Invariant RecordedNameStays is violated");
+    addInventoryTlc(b, formal, tla_jar, "formal/InventoryBuffer-broken-reuse.cfg", ".zig-cache/tlc-inventory-buffer", 12, "Invariant OneBuffer is violated");
 }
