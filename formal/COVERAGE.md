@@ -31,3 +31,7 @@ Lean rejects that claim.
 `formal/broken/OneBuffer.lean` claims the fresh buffer count is 1.
 Lean rejects that claim.
 The `formal` build step requires each broken variant to fail on its intended property.
+
+`formal/SwapDirectories.lean` and `formal/SwapDirectories.tla` cover `swapDirectories` and `recoverInterrupted` in `src/swap.zig`.
+`formal/SwapDirectories.md` describes those checks.
+`zig build formal -Dtla2tools=/path/to/tla2tools.jar` runs the inventory checks and the swap checks together.

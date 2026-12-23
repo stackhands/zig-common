@@ -80,6 +80,9 @@ the entry and its hash.
 zig build test --summary all
 ```
 
+`zig build formal -Dtla2tools=/path/to/tla2tools.jar` runs the Lean 4 proofs and the Temporal Logic of Actions models in `formal/`.
+`formal/COVERAGE.md` lists those checks.
+
 ## Compatibility
 
 [COMPAT.md](https://github.com/stackhands/zig-common/blob/main/COMPAT.md) lists the library version, the Zig version, and the tool
