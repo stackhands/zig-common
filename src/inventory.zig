@@ -2388,7 +2388,7 @@ test "scanModulesDirs does not follow a module symlink or a directory cycle" {
     try std.testing.expectEqualStrings("1.0", inv.modules[0].version);
 }
 
-test "module and shard walks borrow one directory buffer" {
+test "each module and shard walk allocates its own directory buffer" {
     const BigCount = struct {
         parent: std.mem.Allocator,
         n: usize = 0,
@@ -2603,8 +2603,9 @@ test "a listed module name stays after the directory buffer refills" {
     const batch_n: usize = 280;
     const name_len: usize = 248;
     const names = try gpa.alloc([]u8, batch_n);
+    var filled: usize = 0;
     defer {
-        for (names) |n| gpa.free(n);
+        for (names[0..filled]) |n| gpa.free(n);
         gpa.free(names);
     }
 
@@ -2612,11 +2613,11 @@ test "a listed module name stays after the directory buffer refills" {
     defer sys.close(all_fd);
     for (names, 0..) |*slot, i| {
         const name = try gpa.alloc(u8, name_len);
-        errdefer gpa.free(name);
+        slot.* = name;
+        filled += 1;
         @memset(name, 'm');
         const suffix = try std.fmt.bufPrint(name[name_len - 4 ..], "{d:0>4}", .{i});
         try std.testing.expectEqual(@as(usize, 4), suffix.len);
-        slot.* = name;
 
         const dirp = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ all, name });
         defer gpa.free(dirp);
