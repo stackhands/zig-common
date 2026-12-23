@@ -1,3 +1,5 @@
+namespace SwapDirectories
+
 structure Id where
   dev : Nat
   ino : Nat
@@ -89,3 +91,5 @@ theorem hold_not_dir_is_none (live staged : Kind) :
 theorem both_dirs_with_hold_is_none :
     fallbackState .dir .dir .dir = .none := by
   decide
+
+end SwapDirectories

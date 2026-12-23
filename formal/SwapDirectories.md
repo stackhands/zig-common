@@ -7,7 +7,7 @@ The original pair proceeds.
 A foreign pair is a mismatch.
 An absent intent proceeds.
 `fallbackState` classifies an aside fallback and a swapped fallback.
-A hold that is not a directory is neither.
+A hold of any other kind is `none`.
 
 `formal/SwapDirectories.tla` covers the order of `swapDirectories` and `recoverInterrupted` in `src/swap.zig`.
 `TreesKept` keeps both original trees, and a tree already at the hold.

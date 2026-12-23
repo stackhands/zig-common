@@ -1,5 +1,4 @@
 ---- MODULE SwapDirectories ----
-
 EXTENDS Naturals
 
 CONSTANTS
@@ -132,6 +131,8 @@ ExchangeUnsupported ==
 
 ExchangeFails ==
     /\ pc = "exchange"
+    /\ live = "L"
+    /\ staged = "S"
     /\ pc' = "halt"
     /\ outcome' = "failed"
     /\ intent' = "none"
@@ -178,13 +179,9 @@ HoldToStaged ==
 
 FallbackFails ==
     /\ pc \in {"fb1", "fb2", "fb3"}
-    /\ IF RestoreOnRecover
-        THEN /\ live' = "L"
-             /\ staged' = "S"
-             /\ hold' = IF hold = "X" THEN "X" ELSE "none"
-        ELSE /\ live' = live
-             /\ staged' = staged
-             /\ hold' = hold
+    /\ live' = "L"
+    /\ staged' = "S"
+    /\ hold' = IF hold = "X" THEN "X" ELSE "none"
     /\ intent' = "none"
     /\ outcome' = "failed"
     /\ pc' = "halt"
