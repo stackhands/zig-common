@@ -1,6 +1,6 @@
 const std = @import("std");
 
-fn addInventoryLean(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8, broken: bool) void {
+fn addLeanFile(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8, broken: bool) void {
     const run = b.addSystemCommand(&.{ "lean", file });
     run.setCwd(b.path("formal"));
     run.has_side_effects = true;
@@ -75,6 +75,38 @@ fn addSwapTlc(
         "-config",
         config,
         "formal/SwapDirectories.tla",
+    });
+    run.setCwd(b.path("."));
+    run.has_side_effects = true;
+    run.expectExitCode(exit_code);
+    if (violation.len != 0) run.expectStdOutMatch(violation);
+    step.dependOn(&run.step);
+}
+
+fn addSpecTlc(
+    b: *std.Build,
+    step: *std.Build.Step,
+    jar: []const u8,
+    spec: []const u8,
+    config: []const u8,
+    metadir: []const u8,
+    exit_code: u8,
+    violation: []const u8,
+) void {
+    const run = b.addSystemCommand(&.{
+        "java",
+        "-cp",
+        jar,
+        "tlc2.TLC",
+        "-workers",
+        "1",
+        "-nowarning",
+        "-noGenerateSpecTE",
+        "-metadir",
+        metadir,
+        "-config",
+        config,
+        spec,
     });
     run.setCwd(b.path("."));
     run.has_side_effects = true;
@@ -206,9 +238,9 @@ pub fn build(b: *std.Build) void {
     lean_pin.has_side_effects = true;
     lean_pin.expectExitCode(0);
     formal.dependOn(&lean_pin.step);
-    addInventoryLean(b, formal, &lean_pin.step, "InventoryBuffer.lean", false);
-    addInventoryLean(b, formal, &lean_pin.step, "broken/RecordedNameStays.lean", true);
-    addInventoryLean(b, formal, &lean_pin.step, "broken/OneBuffer.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "InventoryBuffer.lean", false);
+    addLeanFile(b, formal, &lean_pin.step, "broken/RecordedNameStays.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/OneBuffer.lean", true);
     addSwapLean(b, formal, &lean_pin.step, "SwapDirectories.lean", false);
     addSwapLean(b, formal, &lean_pin.step, "broken/IdNeedsDevice.lean", true);
     addSwapLean(b, formal, &lean_pin.step, "broken/LandedPair.lean", true);
@@ -235,4 +267,10 @@ pub fn build(b: *std.Build) void {
     addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-late-fallback.cfg", ".zig-cache/tlc-swap-late-fallback", 12, "Invariant FailedRestored is violated");
     addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-staged-to-live.cfg", ".zig-cache/tlc-swap-staged-to-live", 12, "Invariant FailedRestored is violated");
     addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-hold-to-staged.cfg", ".zig-cache/tlc-swap-hold-to-staged", 12, "Invariant FailedRestored is violated");
+    addLeanFile(b, formal, &lean_pin.step, "RecoverBuffer.lean", false);
+    addLeanFile(b, formal, &lean_pin.step, "broken/NameLost.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/SecondBuffer.lean", true);
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverBuffer.tla", "formal/RecoverBuffer.cfg", ".zig-cache/tlc-recover", 0, "Model checking completed. No error has been found.");
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverBuffer.tla", "formal/RecoverBuffer-broken-name.cfg", ".zig-cache/tlc-recover-name", 12, "Invariant RecordedNameStays is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/RecoverBuffer.tla", "formal/RecoverBuffer-broken-buffer.cfg", ".zig-cache/tlc-recover-buffer", 12, "Invariant OneBuffer is violated");
 }
