@@ -1209,6 +1209,7 @@ pub fn scanModulesDirs(gpa: Allocator, modules_dirs: []const []const u8, opts: S
         als.deinit(gpa);
     }
 
+    // A getdents64 dirent name points into this buffer until the next refill.
     const sub_dir_buf = try gpa.alignedAlloc(u8, .@"8", 64 * 1024);
     defer gpa.free(sub_dir_buf);
 
@@ -1552,6 +1553,7 @@ pub fn loadInventoryDir(gpa: Allocator, inventory_dir: []const u8, opts: LoadOpt
 
     const trimmed_root = std.mem.trimEnd(u8, inventory_dir, "/");
 
+    // A getdents64 dirent name points into this buffer until the next refill.
     const dir_buf = try gpa.alignedAlloc(u8, .@"8", 64 * 1024);
     defer gpa.free(dir_buf);
 
@@ -2618,6 +2620,44 @@ test "a refill setup failure frees only stored names" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, storeTwoListedNames, .{});
 }
 
+const DirBufCount = struct {
+    parent: Allocator,
+    allocs: usize = 0,
+    frees: usize = 0,
+    const vtable = Allocator.VTable{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (len == 64 * 1024) self.allocs += 1;
+        return self.parent.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.parent.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.parent.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (memory.len == 64 * 1024) self.frees += 1;
+        self.parent.rawFree(memory, alignment, ret_addr);
+    }
+
+    fn allocator(self: *@This()) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+};
+
 test "a listed module name stays after the directory buffer refills" {
     const gpa = std.testing.allocator;
     const scratch = try @import("test_support.zig").ScratchDir.init(gpa, "inv-batch");
@@ -2671,12 +2711,16 @@ test "a listed module name stays after the directory buffer refills" {
         try sys.writeAll(fd, "help([[x]])\n");
     }
 
-    var inv = try scanModulesDirs(gpa, &.{all}, .{
+    var counter = DirBufCount{ .parent = gpa };
+    const alloc = counter.allocator();
+    var inv = try scanModulesDirs(alloc, &.{all}, .{
         .target = "zen",
         .shard = "s",
         .generated_at = "2026-12-15T10:00:00Z",
     });
-    defer inv.deinit(gpa);
+    defer inv.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), counter.allocs);
+    try std.testing.expectEqual(@as(usize, 1), counter.frees);
     try std.testing.expectEqual(batch_n + 1, inv.modules.len);
 
     var seen = try gpa.alloc(bool, batch_n);
