@@ -263,14 +263,19 @@ pub fn writeHeld(a: Allocator, dir: sys.fd_t, path: []const u8, data: []const u8
         return error.Refused;
     }
     var meta: ?atomic.Metadata = null;
+    var opened_perm: ?u32 = null;
     defer if (meta) |m| m.deinit(a);
-    if (sys.openat(dir, base, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0)) |src| {
+    // NONBLOCK: a FIFO of that name does not hold the open.
+    // NOCTTY: the open does not acquire a controlling terminal.
+    if (sys.openat(dir, base, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true }, 0)) |src| {
         defer sys.close(src);
         const info = fsx.fstat(src) catch |err| return osFail(a, err, path, why);
         if (info.isLink()) {
             why.* = try a.print("refusing to replace a symlink: {s}", .{path});
             return error.Refused;
         }
+        // A path stat can name a different inode than this descriptor.
+        opened_perm = info.perm();
         if (info.isReg()) {
             var inner: atomic.Why = .{};
             const acls = atomic.readAcls(a, src, &inner) catch |err| {
@@ -286,7 +291,7 @@ pub fn writeHeld(a: Allocator, dir: sys.fd_t, path: []const u8, data: []const u8
         error.NotFound => {},
         else => return osFail(a, err, path, why),
     }
-    const mode: u32 = if (meta) |m| m.info.perm() else atomic.fileMode(path);
+    const mode: u32 = opened_perm orelse atomic.fileMode(path);
     const tmp = std.fmt.allocPrint(a, ".{s}.{d}.{d}.held", .{ base, linux.getpid(), nextStamp() }) catch return error.OutOfMemory;
     defer a.free(tmp);
     const write_step = std.fmt.allocPrint(a, "{s}.write", .{step}) catch return error.OutOfMemory;
@@ -298,9 +303,14 @@ pub fn writeHeld(a: Allocator, dir: sys.fd_t, path: []const u8, data: []const u8
     var renamed = false;
     defer if (open) sys.close(fd);
     errdefer if (!renamed) unlinkAt(dir, tmp);
-    sys.fchmod(fd, @intCast(mode)) catch |err| return osFail(a, err, path, why);
+    // write(2) clears the set-user-ID bit, and clears the set-group-ID bit
+    // when the group-execute bit is set, unless the process holds CAP_FSETID.
     sys.writeAll(fd, data) catch |err| return osFail(a, err, path, why);
-    if (meta) |m| try restoreFile(a, fd, m, path, why);
+    if (meta) |m| {
+        try restoreFile(a, fd, m, path, why);
+    } else {
+        sys.fchmod(fd, @intCast(mode)) catch |err| return osFail(a, err, path, why);
+    }
     const sync_step = std.fmt.allocPrint(a, "{s}.fsync", .{step}) catch return error.OutOfMemory;
     defer a.free(sync_step);
     if (faults.fails(sync_step)) return injected(a, sync_step, why);
@@ -1543,4 +1553,171 @@ test "a journal for another inode is refused and a missing sibling does not bloc
     try std.testing.expectEqual(@as(u32, 0o700), (try fsx.statAt(fsx.cwd, bad, false)).perm());
     try std.testing.expect((try fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/.bad.ebsr-seal", .{root}), false)).isReg());
     try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, try std.fmt.allocPrint(a, "{s}/.good.ebsr-seal", .{root}), false));
+}
+
+test "writeHeld replaces a FIFO without waiting for a writer" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-dirseal-fifo-{d}", .{ cwd, linux.getpid() });
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try atomic.makedirs(root);
+    const dir = try fsx.openDir(fsx.cwd, root, false);
+    defer sys.close(dir);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(dir, "pipe", linux.S.IFIFO | 0o640, 0)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(dir, "pipe", 0o640)));
+    const before = try fsx.statAt(dir, "pipe", false);
+    try std.testing.expect(before.mode & linux.S.IFMT == linux.S.IFIFO);
+    try std.testing.expectEqual(@as(u32, 0o640), before.perm());
+    const target = try std.fmt.allocPrint(a, "{s}/pipe", .{root});
+    const pid: isize = @bitCast(linux.fork());
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        var why: []const u8 = "";
+        writeHeld(a, dir, target, "sealed\n", "test", .{}, &why) catch linux.exit_group(2);
+        const st = fsx.statAt(dir, "pipe", false) catch linux.exit_group(3);
+        if (!st.isReg()) linux.exit_group(4);
+        if (st.perm() != 0o640) linux.exit_group(5);
+        linux.exit_group(0);
+    }
+    var status: i32 = 0;
+    var waits: u32 = 0;
+    var finished = false;
+    while (waits < 200) : (waits += 1) {
+        const rc = linux.wait4(@intCast(pid), &status, linux.W.NOHANG, null);
+        if (linux.errno(rc) == .SUCCESS and rc != 0) {
+            finished = true;
+            break;
+        }
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    if (!finished) {
+        _ = linux.kill(@intCast(pid), .KILL);
+        while (linux.errno(linux.wait4(@intCast(pid), &status, 0, null)) == .INTR) {}
+        return error.Timeout;
+    }
+    try std.testing.expect(linux.W.IFEXITED(@bitCast(status)));
+    try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(@bitCast(status)));
+    const f = try fsx.openRegular(dir, "pipe", false);
+    defer sys.close(f.fd);
+    try std.testing.expectEqual(@as(u32, 0o640), f.stat.perm());
+    try std.testing.expectEqualStrings("sealed\n", try fsx.readAll(a, f.fd, 64));
+}
+
+test "writeHeld keeps the set-id mode of a replaced FIFO" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-dirseal-fifo-setid-{d}", .{ cwd, linux.getpid() });
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try atomic.makedirs(root);
+    const dir = try fsx.openDir(fsx.cwd, root, false);
+    defer sys.close(dir);
+    const target = try std.fmt.allocPrint(a, "{s}/pipe", .{root});
+    inline for ([_]u32{ 0o4640, 0o2750 }) |want| {
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(dir, "pipe", linux.S.IFIFO | want, 0)));
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(dir, "pipe", want)));
+        const before = try fsx.statAt(dir, "pipe", false);
+        try std.testing.expect(before.mode & linux.S.IFMT == linux.S.IFIFO);
+        try std.testing.expectEqual(want, before.perm());
+        const pid: isize = @bitCast(linux.fork());
+        if (pid < 0) return error.Unexpected;
+        if (pid == 0) {
+            var why: []const u8 = "";
+            writeHeld(a, dir, target, "sealed\n", "test", .{}, &why) catch linux.exit_group(2);
+            const st = fsx.statAt(dir, "pipe", false) catch linux.exit_group(3);
+            if (!st.isReg()) linux.exit_group(4);
+            if (st.perm() != want) linux.exit_group(5);
+            linux.exit_group(0);
+        }
+        var status: i32 = 0;
+        var waits: u32 = 0;
+        var finished = false;
+        while (waits < 200) : (waits += 1) {
+            const rc = linux.wait4(@intCast(pid), &status, linux.W.NOHANG, null);
+            if (linux.errno(rc) == .SUCCESS and rc != 0) {
+                finished = true;
+                break;
+            }
+            var ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+        }
+        if (!finished) {
+            _ = linux.kill(@intCast(pid), .KILL);
+            while (linux.errno(linux.wait4(@intCast(pid), &status, 0, null)) == .INTR) {}
+            return error.Timeout;
+        }
+        try std.testing.expect(linux.W.IFEXITED(@bitCast(status)));
+        try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(@bitCast(status)));
+        const f = try fsx.openRegular(dir, "pipe", false);
+        defer sys.close(f.fd);
+        try std.testing.expectEqual(want, f.stat.perm());
+        try std.testing.expectEqualStrings("sealed\n", try fsx.readAll(a, f.fd, 64));
+        unlinkAt(dir, "pipe");
+    }
+}
+
+test "writeHeld leaves a mode 000 FIFO in place" {
+    if (linux.geteuid() == 0) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-dirseal-fifo0-{d}", .{ cwd, linux.getpid() });
+    fsx.deleteTree(a, fsx.cwd, root) catch {};
+    defer fsx.deleteTree(a, fsx.cwd, root) catch {};
+    try atomic.makedirs(root);
+    const dir = try fsx.openDir(fsx.cwd, root, false);
+    defer sys.close(dir);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(dir, "pipe", linux.S.IFIFO, 0)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fchmodat(dir, "pipe", 0)));
+    const before = try fsx.statAt(dir, "pipe", false);
+    try std.testing.expect(before.mode & linux.S.IFMT == linux.S.IFIFO);
+    try std.testing.expectEqual(@as(u32, 0), before.perm());
+    const target = try std.fmt.allocPrint(a, "{s}/pipe", .{root});
+    const pid: isize = @bitCast(linux.fork());
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        var why: []const u8 = "";
+        if (writeHeld(a, dir, target, "sealed\n", "test", .{}, &why)) |_| {
+            linux.exit_group(2);
+        } else |err| {
+            if (err != error.Refused) linux.exit_group(3);
+            if (std.mem.indexOf(u8, why, "[Errno 13] Permission denied") == null) linux.exit_group(6);
+        }
+        const st = fsx.statAt(dir, "pipe", false) catch linux.exit_group(4);
+        if (st.mode & linux.S.IFMT != linux.S.IFIFO) linux.exit_group(5);
+        if (st.perm() != 0) linux.exit_group(7);
+        linux.exit_group(0);
+    }
+    var status: i32 = 0;
+    var waits: u32 = 0;
+    var finished = false;
+    while (waits < 200) : (waits += 1) {
+        const rc = linux.wait4(@intCast(pid), &status, linux.W.NOHANG, null);
+        if (linux.errno(rc) == .SUCCESS and rc != 0) {
+            finished = true;
+            break;
+        }
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    if (!finished) {
+        _ = linux.kill(@intCast(pid), .KILL);
+        while (linux.errno(linux.wait4(@intCast(pid), &status, 0, null)) == .INTR) {}
+        return error.Timeout;
+    }
+    try std.testing.expect(linux.W.IFEXITED(@bitCast(status)));
+    try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(@bitCast(status)));
+    const after = try fsx.statAt(dir, "pipe", false);
+    try std.testing.expect(after.mode & linux.S.IFMT == linux.S.IFIFO);
+    try std.testing.expectEqual(@as(u32, 0), after.perm());
 }

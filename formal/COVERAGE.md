@@ -40,7 +40,7 @@ The `formal` build step requires each broken variant to fail on its intended pro
 
 `formal/SwapDirectories.lean` and `formal/SwapDirectories.tla` cover `swapDirectories` and `recoverInterrupted` in `src/swap.zig`.
 `formal/SwapDirectories.md` describes those checks.
-`zig build formal -Dtla2tools=/path/to/tla2tools.jar` runs the inventory checks, the swap checks, the recovery checks, and the tree-walk checks together.
+`zig build formal -Dtla2tools=/path/to/tla2tools.jar` runs the inventory checks, the swap checks, the recovery checks, the tree-walk checks, the held-open checks, and the mode-order checks together.
 
 `formal/RecoverBuffer.lean` covers `recoverTree`, `sweepReady`, `namesOnInode` and `linksInTree` in `src/relocate.zig`.
 A copied name equals the name that was listed.
@@ -125,4 +125,100 @@ Lean rejects that claim.
 `formal/broken/TreeSecondBuffer.lean` claims the child buffer count is at most 1.
 Lean rejects that claim.
 `formal/broken/RawNamesFit.lean` claims the raw names need a refill.
+Lean rejects that claim.
+
+`formal/HeldOpen.lean` covers `writeHeld`, `openAt` and `requireNamedInode` in `src/dirseal.zig`.
+A read-only open with `O_NONBLOCK` does not block when the destination is a readable FIFO.
+That descriptor still reads a regular file, so `fgetxattr` keeps the file's access lists.
+A read open of a mode 000 FIFO returns `EACCES`, and `writeHeld` leaves that name in place.
+`O_PATH` also returns on a FIFO.
+`read` and `fgetxattr` on an `O_PATH` descriptor return `EBADF`, so an `O_PATH` open alone refuses a regular destination.
+An `O_PATH` classification followed by a read open replaces a mode 000 FIFO.
+`O_NOFOLLOW` without `O_PATH` fails with `ELOOP` when the destination is a symlink.
+`writeHeld` refuses a symlink and replaces a readable FIFO.
+The Temporal Logic of Actions model `formal/HeldOpen.tla` covers the order of that inspection.
+
+`formal/HeldOpen.cfg` sets `Nonblock` true, `KeepRegular` true, `ReplaceFifo` true, `FifoAsRegular` false, `PathMode` false, `PathOnly` false, and `RefuseSymlink` true.
+`readable` is chosen with the destination.
+`zig build formal` runs that config.
+That run generates 32 states, finds 24 distinct states, and reaches depth 4.
+
+`formal/HeldOpen-broken-fifo.cfg` sets `Nonblock` false.
+The counterexample leaves the inspection of a readable FIFO blocked.
+The model checker reports a violation of `OpenReturns`.
+In that trace `dest` is `fifo`, `readable` is true, and `phase` is `blocked`.
+
+`formal/HeldOpen-broken-meta.cfg` sets `KeepRegular` false.
+The counterexample drops the metadata of a readable regular destination.
+The model checker reports a violation of `RegularKeepsMetadata`.
+In that trace `dest` is `regular`, `readable` is true, `kept` is false, and `phase` is `classified`.
+
+`formal/HeldOpen-broken-replace.cfg` sets `ReplaceFifo` false.
+The counterexample refuses a readable FIFO after the open returns.
+The model checker reports a violation of `HeldWriteReturns`.
+In that trace `dest` is `fifo`, `readable` is true, and `phase` is `refused`.
+
+`formal/HeldOpen-broken-kind.cfg` sets `FifoAsRegular` true.
+The counterexample keeps metadata for a FIFO.
+The model checker reports a violation of `FifoIsOther`.
+In that trace `dest` is `fifo`, `readable` is true, `kept` is true, and `phase` is `classified`.
+
+`formal/HeldOpen-broken-path.cfg` sets `PathMode` true.
+The counterexample opens an unreadable FIFO.
+The model checker reports a violation of `UnreadableFifoStays`.
+In that trace `dest` is `fifo`, `readable` is false, and `phase` is `opened`.
+
+`formal/HeldOpen-broken-pathonly.cfg` sets `PathOnly` true.
+The counterexample denies a readable regular destination.
+The model checker reports a violation of `ReadableRegularReplaced`.
+In that trace `dest` is `regular`, `readable` is true, and `phase` is `denied`.
+
+`formal/HeldOpen-broken-symlink.cfg` sets `RefuseSymlink` false.
+The counterexample opens a symlink for publication.
+The model checker reports a violation of `SymlinkRefused`.
+In that trace `dest` is `symlink` and `phase` is `opened`.
+
+`formal/broken/HeldOpenBlocked.lean` claims a blocking inspection of a FIFO returns.
+Lean rejects that claim.
+`formal/broken/InspectReturns.lean` claims `inspect_returns` when a nonblocking inspection of a FIFO stays blocked.
+Lean rejects that claim.
+`formal/broken/HeldOpenMetadata.lean` claims a regular destination keeps its metadata when that destination is classified as other.
+Lean rejects that claim.
+`formal/broken/HeldWriteReturns.lean` claims `writeHeld` replaces a FIFO when the write refuses that FIFO.
+Lean rejects that claim.
+`formal/broken/FifoIsOther.lean` claims a nonblocking inspection of a FIFO is other when that inspection reports a regular file.
+Lean rejects that claim.
+`formal/broken/BlockingFifo.lean` claims a blocking read of a readable FIFO waits when that read returns.
+Lean rejects that claim.
+`formal/broken/UnreadableFifo.lean` claims a nonblocking read open denies an unreadable FIFO when that open replaces it.
+Lean rejects that claim.
+`formal/broken/PathOnlyRegular.lean` claims an `O_PATH` descriptor denies a readable regular file when that descriptor replaces it.
+Lean rejects that claim.
+`formal/broken/PathThenReadFifo.lean` claims an `O_PATH` classification followed by a read open replaces an unreadable FIFO when that open denies it.
+Lean rejects that claim.
+`formal/broken/DirectoryWaits.lean` claims `O_DIRECTORY` does not wait on a readable FIFO when that open waits.
+Lean rejects that claim.
+`formal/broken/ExclusiveCreateWaits.lean` claims `O_CREAT` with `O_EXCL` does not wait on a FIFO when that open waits.
+Lean rejects that claim.
+`formal/broken/SymlinkReplaced.lean` claims `writeHeld` refuses a symlink when it replaces that symlink.
+Lean rejects that claim.
+
+`formal/ModeOrder.lean` covers `writeHeld` and `restoreFile` in `src/dirseal.zig`.
+`write(2)` clears the set-user-ID bit, and clears the set-group-ID bit when the group-execute bit is set, unless the process holds `CAP_FSETID`.
+`chown(2)` clears those same bits.
+The temporary file is created with mode `0o600` and opened for writing.
+`writeHeld` applies the recorded mode after `writeAll` for an absent destination and for a FIFO.
+`restoreFile` applies the recorded mode after `writeAll` and `chown`.
+The Temporal Logic of Actions model `formal/ModeOrder.tla` covers the order of that mode application.
+
+`formal/ModeOrder.cfg` sets `ModeAfterWrite` true.
+`zig build formal` runs that config.
+That run generates 51 states, finds 39 distinct states, and reaches depth 5.
+
+`formal/ModeOrder-broken-order.cfg` sets `ModeAfterWrite` false.
+The counterexample applies the recorded mode of an absent destination before `writeAll`.
+The model checker reports a violation of `ModeKept`.
+In that trace `dest` is `absent`, `recorded` is `4640`, `current` is `640`, and `phase` is `published`.
+
+`formal/broken/HeldModeKept.lean` claims `held_mode_kept` when an absent destination or a FIFO receives the recorded mode before `writeAll`.
 Lean rejects that claim.
