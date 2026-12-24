@@ -734,7 +734,9 @@ fn loadIntent(a: Allocator, staged: []const u8, why: *Why) Error!?Intent {
     const pin = pinnedParent(path) catch |err|
         return fail(a, why, error.NeedsIntervention, "cannot pin swap intent {s}: {s}", .{ path, osErrorText(a, err, path) });
     defer sys.close(pin.fd);
-    const fd = sys.openat(pin.fd, pin.name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true }, 0) catch |err| switch (err) {
+    // NONBLOCK: a FIFO at the intent name does not hold the open.
+    // NOCTTY: the open does not acquire a controlling terminal.
+    const fd = sys.openat(pin.fd, pin.name, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true }, 0) catch |err| switch (err) {
         error.NotFound => return null,
         else => return fail(a, why, error.NeedsIntervention, "cannot read swap intent {s}: {s}", .{ path, osErrorText(a, err, path) }),
     };
@@ -1136,4 +1138,55 @@ test "a landed retry and a moved recovery return NeedsIntervention on failure" {
     try std.testing.expectEqualStrings("missing", lstatKind(live));
     try std.testing.expectEqualStrings("dir", lstatKind(try a.print("{s}/S", .{staged})));
     try std.testing.expectEqualStrings("dir", lstatKind(try a.print("{s}/L", .{hold})));
+}
+
+test "a FIFO swap intent is refused without waiting for a writer" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cwd_buf: [sys.path_max]u8 = undefined;
+    const cwd = try fsx.realpath(fsx.cwd, ".", &cwd_buf);
+    const base = try a.print("{s}/.zig-cache/zig-common-swap-fifo-{d}", .{ cwd, linux.getpid() });
+    fsx.deleteTree(a, fsx.cwd, base) catch {};
+    defer fsx.deleteTree(a, fsx.cwd, base) catch {};
+    const live = try a.print("{s}/live", .{base});
+    const staged = try a.print("{s}/staged", .{base});
+    const intent = try a.print("{s}" ++ swap_intent_suffix, .{staged});
+    try atomic.makedirs(live);
+    try atomic.makedirs(staged);
+    var zb: [sys.path_max:0]u8 = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(fsx.cwd, (try sys.z(&zb, intent)).ptr, linux.S.IFIFO | 0o600, 0)));
+    const pid: isize = @bitCast(linux.fork());
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        var why: Why = .{};
+        if (swapDirectories(a, live, staged, true, true, .{}, "swap", &why)) |_| {
+            linux.exit_group(2);
+        } else |err| {
+            if (err != error.NeedsIntervention) linux.exit_group(3);
+            if (std.mem.indexOf(u8, why.msg, "not a regular file") == null) linux.exit_group(6);
+        }
+        if (!std.mem.eql(u8, lstatKind(intent), "other")) linux.exit_group(4);
+        if (!std.mem.eql(u8, lstatKind(live), "dir") or !std.mem.eql(u8, lstatKind(staged), "dir")) linux.exit_group(5);
+        linux.exit_group(0);
+    }
+    var status: i32 = 0;
+    var waits: u32 = 0;
+    var finished = false;
+    while (waits < 200) : (waits += 1) {
+        const rc = linux.wait4(@intCast(pid), &status, linux.W.NOHANG, null);
+        if (linux.errno(rc) == .SUCCESS and rc != 0) {
+            finished = true;
+            break;
+        }
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    if (!finished) {
+        _ = linux.kill(@intCast(pid), .KILL);
+        while (linux.errno(linux.wait4(@intCast(pid), &status, 0, null)) == .INTR) {}
+        return error.Timeout;
+    }
+    try std.testing.expect(linux.W.IFEXITED(@bitCast(status)));
+    try std.testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(@bitCast(status)));
 }

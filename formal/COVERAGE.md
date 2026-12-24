@@ -40,7 +40,7 @@ The `formal` build step requires each broken variant to fail on its intended pro
 
 `formal/SwapDirectories.lean` and `formal/SwapDirectories.tla` cover `swapDirectories` and `recoverInterrupted` in `src/swap.zig`.
 `formal/SwapDirectories.md` describes those checks.
-`zig build formal -Dtla2tools=/path/to/tla2tools.jar` runs the inventory checks, the swap checks, the recovery checks, the tree-walk checks, the held-open checks, and the mode-order checks together.
+`zig build formal -Dtla2tools=/path/to/tla2tools.jar` runs the inventory checks, the swap checks, the recovery checks, the tree-walk checks, the held-open checks, the mode-order checks, and the intent-open checks together.
 
 `formal/RecoverBuffer.lean` covers `recoverTree`, `sweepReady`, `namesOnInode` and `linksInTree` in `src/relocate.zig`.
 A copied name equals the name that was listed.
@@ -222,3 +222,71 @@ In that trace `dest` is `absent`, `recorded` is `4640`, `current` is `640`, and 
 
 `formal/broken/HeldModeKept.lean` claims `held_mode_kept` when an absent destination or a FIFO receives the recorded mode before `writeAll`.
 Lean rejects that claim.
+
+`formal/IntentOpen.lean` covers `loadIntent`, `swapDirectories`, `dirId` and `writeNamedAtomic` in `src/swap.zig`.
+A read-only open of the swap intent with `O_NONBLOCK` and `O_NOCTTY` does not block when that name is a FIFO.
+`swapDirectories` refuses that intent with `NeedsIntervention`.
+An absent intent continues, and a regular intent is accepted.
+`O_PATH` also returns on a FIFO.
+`read` on an `O_PATH` descriptor returns `EBADF`, so a regular intent is refused.
+`O_NOFOLLOW` without `O_PATH` fails with `ELOOP` when the intent is a symlink.
+An `O_PATH` classification followed by a read open agrees with `O_RDONLY` and `O_NONBLOCK` on every intent in the model.
+`dirId` reads the directory type with `statx`, and `statx` does not open the name.
+The Temporal Logic of Actions model `formal/IntentOpen.tla` covers the order of that inspection.
+
+`formal/IntentOpen.cfg` sets `OpenMode` to `nonblock`, `RefuseFifo` true, `ContinueAbsent` true, and `AcceptSymlink` false.
+`zig build formal` runs that config.
+That run generates 14 states, finds 10 distinct states, and reaches depth 3.
+
+`formal/IntentOpen-broken-fifo.cfg` sets `OpenMode` to `blocking`.
+The counterexample leaves the inspection of a FIFO intent blocked.
+The model checker reports a violation of `IntentOpenReturns`.
+In that trace `intent` is `fifo` and `phase` is `blocked`.
+
+`formal/IntentOpen-broken-accept.cfg` sets `RefuseFifo` false.
+The counterexample lets a FIFO intent continue into the swap.
+The model checker reports a violation of `FifoIntentStops`.
+In that trace `intent` is `fifo` and `phase` is `proceed`.
+
+`formal/IntentOpen-broken-absent.cfg` sets `ContinueAbsent` false.
+The counterexample refuses a missing intent.
+The model checker reports a violation of `AbsentContinues`.
+In that trace `intent` is `absent` and `phase` is `refused`.
+
+`formal/IntentOpen-broken-opath.cfg` sets `OpenMode` to `opath`.
+The counterexample refuses a regular intent.
+The model checker reports a violation of `RegularAccepted`.
+In that trace `intent` is `regular` and `phase` is `refused`.
+
+`formal/IntentOpen-broken-symlink.cfg` sets `AcceptSymlink` true.
+The counterexample lets a symlink intent continue into the swap.
+The model checker reports a violation of `SymlinkIntentRefused`.
+In that trace `intent` is `symlink` and `phase` is `proceed`.
+
+`formal/broken/IntentOpenBlocked.lean` claims a blocking inspection of a FIFO intent returns.
+Lean rejects that claim.
+`formal/broken/IntentOpenReturns.lean` claims `intent_open_returns` when a nonblocking load of a FIFO stays blocked.
+Lean rejects that claim.
+`formal/broken/IntentOpenAccepted.lean` claims a FIFO intent stops the swap when that intent is accepted.
+Lean rejects that claim.
+`formal/broken/FifoIntentRefused.lean` claims a nonblocking load of a FIFO intent is refused when that load accepts the FIFO.
+Lean rejects that claim.
+`formal/broken/AbsentIntentContinues.lean` claims an absent intent lets the swap continue when an absent intent stops the swap.
+Lean rejects that claim.
+`formal/broken/RegularIntentRefused.lean` claims a regular intent is accepted when that intent is refused.
+Lean rejects that claim.
+`formal/broken/OpathAcceptsRegular.lean` claims an `O_PATH` descriptor refuses a regular intent when that descriptor accepts it.
+Lean rejects that claim.
+`formal/broken/OpathAcceptsFifo.lean` claims an `O_PATH` descriptor refuses a FIFO intent when that descriptor accepts it.
+Lean rejects that claim.
+`formal/broken/SymlinkIntentAccepted.lean` claims a symlink intent is refused when that intent is accepted.
+Lean rejects that claim.
+`formal/broken/IntentPathAgrees.lean` claims an `O_PATH` classification followed by a read open agrees with `O_NONBLOCK` when that open waits on a readable FIFO.
+Lean rejects that claim.
+`formal/broken/PathOnlyIntent.lean` claims an `O_PATH` descriptor refuses a readable regular intent when that descriptor accepts it.
+Lean rejects that claim.
+`formal/broken/BlockingIntent.lean` claims a blocking read of a readable FIFO intent waits when that read returns.
+Lean rejects that claim.
+`formal/broken/StatWaits.lean` claims `statx` does not wait on a readable FIFO when `statx` waits.
+Lean rejects that claim.
+`formal/broken/IntentCreateWaits.lean` claims `O_CREAT` with `O_EXCL` does not wait on a FIFO when that open waits.

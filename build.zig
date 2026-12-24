@@ -306,4 +306,25 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/HeldOpen.tla", "formal/HeldOpen-broken-symlink.cfg", ".zig-cache/tlc-held-symlink", 12, "Invariant SymlinkRefused is violated");
     addSpecTlc(b, formal, tla_jar, "formal/ModeOrder.tla", "formal/ModeOrder.cfg", ".zig-cache/tlc-mode-order", 0, "Model checking completed. No error has been found.");
     addSpecTlc(b, formal, tla_jar, "formal/ModeOrder.tla", "formal/ModeOrder-broken-order.cfg", ".zig-cache/tlc-mode-order-broken", 12, "Invariant ModeKept is violated");
+    addLeanFile(b, formal, &lean_pin.step, "IntentOpen.lean", false);
+    addLeanFile(b, formal, &lean_pin.step, "broken/IntentOpenBlocked.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/IntentOpenReturns.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/IntentOpenAccepted.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/FifoIntentRefused.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/AbsentIntentContinues.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/RegularIntentRefused.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/OpathAcceptsRegular.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/OpathAcceptsFifo.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/SymlinkIntentAccepted.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/IntentPathAgrees.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/PathOnlyIntent.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/BlockingIntent.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/StatWaits.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/IntentCreateWaits.lean", true);
+    addSpecTlc(b, formal, tla_jar, "formal/IntentOpen.tla", "formal/IntentOpen.cfg", ".zig-cache/tlc-intent", 0, "Model checking completed. No error has been found.");
+    addSpecTlc(b, formal, tla_jar, "formal/IntentOpen.tla", "formal/IntentOpen-broken-fifo.cfg", ".zig-cache/tlc-intent-fifo", 12, "Invariant IntentOpenReturns is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/IntentOpen.tla", "formal/IntentOpen-broken-accept.cfg", ".zig-cache/tlc-intent-accept", 12, "Invariant FifoIntentStops is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/IntentOpen.tla", "formal/IntentOpen-broken-absent.cfg", ".zig-cache/tlc-intent-absent", 12, "Invariant AbsentContinues is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/IntentOpen.tla", "formal/IntentOpen-broken-opath.cfg", ".zig-cache/tlc-intent-opath", 12, "Invariant RegularAccepted is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/IntentOpen.tla", "formal/IntentOpen-broken-symlink.cfg", ".zig-cache/tlc-intent-symlink", 12, "Invariant SymlinkIntentRefused is violated");
 }
