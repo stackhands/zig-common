@@ -21,3 +21,6 @@ zig-out/
 # Local Temporal Logic of Actions checker scratch.
 /states/
 formal/*_TTrace_*
+
+# Static manual badges
+!docs/source/_static/badges/*-badge.svg

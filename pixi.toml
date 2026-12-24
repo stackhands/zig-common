@@ -28,7 +28,7 @@ mkrst = { cmd = "emacs -Q --batch --load export.el", cwd = "docs" }
 mkapi = { cmd = "zig run docs/tools/zig_api.zig -- --module zig_common --root src/root.zig --out docs/source/reference/api/zig --source-url 'https://github.com/stackhands/zig-common/blob/{ref}/' --title 'Zig API'" }
 sphinxbld = { cmd = "sphinx-build -W -n --keep-going -d docs/build/doctrees -b html docs/source docs/build/html", depends-on = ["mkrst", "mkapi"] }
 # The Zig autodoc site, served beside the Sphinx pages at api/.
-autodoc = { cmd = "zig build docs --prefix docs/build/autodoc && rm -rf docs/build/html/api && cp -r docs/build/autodoc/docs docs/build/html/api", depends-on = ["sphinxbld"] }
+autodoc = { cmd = "zig build docs --prefix docs/build/autodoc && rm -rf docs/build/html/api && cp -r docs/build/autodoc/docs docs/build/html/api && python docs/tools/api_controls.py docs/build/html/api", depends-on = ["sphinxbld"] }
 # Every internal link and anchor resolves, and no page names a site. The
 # changelog may name what a release removed; its links are still checked.
 doccheck = { cmd = "python docs/tools/check_site.py docs/build/html --sources docs/orgmode --exempt changelog.html", depends-on = ["autodoc"] }
