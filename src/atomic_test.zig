@@ -2141,6 +2141,51 @@ test "dir close: fsyncDir publishes on EINTR" {
     try testing.expect(exists(dir_path));
 }
 
+test "fsyncDir refuses a FIFO without waiting for a writer" {
+    begin();
+    defer end();
+    const dir = tmpdir();
+    defer cleanup(dir);
+    const pipe = join(dir, "pipe");
+    const file = join(dir, "file");
+    writeFile(file, "x\n");
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(fsx.cwd, z(pipe).ptr, linux.S.IFIFO | 0o644, 0)));
+    const pid: isize = @bitCast(linux.fork());
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        atomic.fsyncDir(pipe) catch |open_err| {
+            if (open_err == error.NotDir and sys.last_errno == .NOTDIR) linux.exit_group(0);
+            linux.exit_group(2);
+        };
+        linux.exit_group(3);
+    }
+    var status: i32 = 0;
+    var waits: u32 = 0;
+    var finished = false;
+    while (waits < 200) : (waits += 1) {
+        const rc = linux.wait4(@intCast(pid), &status, linux.W.NOHANG, null);
+        if (linux.errno(rc) == .SUCCESS and rc != 0) {
+            finished = true;
+            break;
+        }
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    if (!finished) {
+        _ = linux.kill(@intCast(pid), .KILL);
+        while (linux.errno(linux.wait4(@intCast(pid), &status, 0, null)) == .INTR) {}
+        return error.Timeout;
+    }
+    try testing.expect(linux.W.IFEXITED(@bitCast(status)));
+    try testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(@bitCast(status)));
+    const st = statOf(pipe);
+    try testing.expect(st.mode & linux.S.IFMT == linux.S.IFIFO);
+    try testing.expectError(error.NotDir, atomic.fsyncDir(file));
+    try testing.expectEqual(linux.E.NOTDIR, sys.last_errno);
+    try testing.expect(exists(file));
+    try atomic.fsyncDir(dir);
+}
+
 test "dir close: atomicWrite parent returns EIO and keeps the published bytes" {
     begin();
     defer end();

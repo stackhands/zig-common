@@ -42,6 +42,7 @@ The `formal` build step requires each broken variant to fail on its intended pro
 `formal/SwapDirectories.md` describes those checks.
 `zig build formal -Dtla2tools=/path/to/tla2tools.jar` runs the inventory checks, the swap checks, the recovery checks, the tree-walk checks, the held-open checks, the mode-order checks, and the intent-open checks together.
 The same command runs the deferred-seal checks.
+The same command runs the directory-sync checks.
 
 `formal/RecoverBuffer.lean` covers `recoverTree`, `sweepReady`, `namesOnInode` and `linksInTree` in `src/relocate.zig`.
 A copied name equals the name that was listed.
@@ -315,4 +316,36 @@ In that trace `order` is `childFirst`, `flushes` is 2, and `phase` is `done`.
 `formal/broken/SealedOnce.lean` claims either order seals each directory once when the child-first order seals the parent twice.
 Lean rejects that claim.
 `formal/broken/NoEarlyFlush.lean` claims either order waits for the final flush when the child-first order flushes early.
+Lean rejects that claim.
+
+`formal/FsyncDir.lean` covers `fsyncDir` in `src/atomic.zig`.
+The open passes `O_DIRECTORY` and `O_NONBLOCK`.
+A FIFO returns `ENOTDIR`.
+A directory is synced.
+The Temporal Logic of Actions model `formal/FsyncDir.tla` covers that open.
+
+`formal/FsyncDir.cfg` sets `Directory` true, `Nonblock` true, and `SyncDirectory` true.
+`zig build formal` runs that config.
+That run generates 6 states, finds 4 distinct states, and reaches depth 2.
+
+`formal/FsyncDir-broken-block.cfg` sets `Directory` false and `Nonblock` false.
+The counterexample leaves the open of a FIFO blocked.
+The model checker reports a violation of `OpenReturns`.
+In that trace `node` is `fifo` and `phase` is `blocked`.
+
+`formal/FsyncDir-broken-fifo.cfg` sets `Directory` false and keeps `Nonblock` true.
+The counterexample opens a FIFO.
+The model checker reports a violation of `FifoRefused`.
+In that trace `node` is `fifo` and `phase` is `opened`.
+
+`formal/FsyncDir-broken-sync.cfg` sets `SyncDirectory` false.
+The counterexample skips the directory sync.
+The model checker reports a violation of `DirectorySynced`.
+In that trace `node` is `directory` and `phase` is `skipped`.
+
+`formal/broken/FsyncDirBlocked.lean` claims the guarded open returns when a FIFO blocks.
+Lean rejects that claim.
+`formal/broken/FsyncDirFifo.lean` claims a FIFO returns `ENOTDIR` when that open leaves the FIFO open.
+Lean rejects that claim.
+`formal/broken/FsyncDirDirectory.lean` claims a directory is synced when the open leaves that directory unsynced.
 Lean rejects that claim.

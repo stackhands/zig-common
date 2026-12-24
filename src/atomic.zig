@@ -512,13 +512,14 @@ pub fn fileMode(path: []const u8) u32 {
 }
 
 /// Open `path` read-only, fsync it and close it. For a directory, that
-/// makes a rename or a new name in it durable. A failed close is returned
-/// with `sys.last_errno` set. A close that EINTR interrupts is not retried
-/// and is not an error, as `sys.result` treats EINTR. The close goes
-/// through `ops.close`. On an earlier error the cleanup close is ignored
-/// and that errno is kept.
+/// makes a rename or a new name in it durable. The open passes
+/// `O_DIRECTORY` and `O_NONBLOCK`, so a FIFO returns `ENOTDIR`.
+/// A failed close is returned with `sys.last_errno` set.
+/// A close that EINTR interrupts is not retried and is not an error, as
+/// `sys.result` treats EINTR. The close goes through `ops.close`. On an
+/// earlier error the cleanup close is ignored and that errno is kept.
 pub fn fsyncDir(path: []const u8) sys.Error!void {
-    const fd = try sys.openat(fsx.cwd, path, .{}, 0);
+    const fd = try sys.openat(fsx.cwd, path, .{ .DIRECTORY = true, .NONBLOCK = true }, 0);
     try syncAndClose(fd);
 }
 

@@ -333,4 +333,12 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/DeferredSeal.tla", "formal/DeferredSeal.cfg", ".zig-cache/tlc-seal", 0, "Model checking completed. No error has been found.");
     addSpecTlc(b, formal, tla_jar, "formal/DeferredSeal.tla", "formal/DeferredSeal-broken-count.cfg", ".zig-cache/tlc-seal-count", 12, "Invariant SealedOnce is violated");
     addSpecTlc(b, formal, tla_jar, "formal/DeferredSeal.tla", "formal/DeferredSeal-broken-flush.cfg", ".zig-cache/tlc-seal-flush", 12, "Invariant NoEarlyFlush is violated");
+    addLeanFile(b, formal, &lean_pin.step, "FsyncDir.lean", false);
+    addLeanFile(b, formal, &lean_pin.step, "broken/FsyncDirBlocked.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/FsyncDirFifo.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/FsyncDirDirectory.lean", true);
+    addSpecTlc(b, formal, tla_jar, "formal/FsyncDir.tla", "formal/FsyncDir.cfg", ".zig-cache/tlc-fsyncdir", 0, "Model checking completed. No error has been found.");
+    addSpecTlc(b, formal, tla_jar, "formal/FsyncDir.tla", "formal/FsyncDir-broken-block.cfg", ".zig-cache/tlc-fsyncdir-block", 12, "Invariant OpenReturns is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FsyncDir.tla", "formal/FsyncDir-broken-fifo.cfg", ".zig-cache/tlc-fsyncdir-fifo", 12, "Invariant FifoRefused is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FsyncDir.tla", "formal/FsyncDir-broken-sync.cfg", ".zig-cache/tlc-fsyncdir-sync", 12, "Invariant DirectorySynced is violated");
 }
