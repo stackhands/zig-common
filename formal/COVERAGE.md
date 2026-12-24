@@ -41,6 +41,7 @@ The `formal` build step requires each broken variant to fail on its intended pro
 `formal/SwapDirectories.lean` and `formal/SwapDirectories.tla` cover `swapDirectories` and `recoverInterrupted` in `src/swap.zig`.
 `formal/SwapDirectories.md` describes those checks.
 `zig build formal -Dtla2tools=/path/to/tla2tools.jar` runs the inventory checks, the swap checks, the recovery checks, the tree-walk checks, the held-open checks, the mode-order checks, and the intent-open checks together.
+The same command runs the deferred-seal checks.
 
 `formal/RecoverBuffer.lean` covers `recoverTree`, `sweepReady`, `namesOnInode` and `linksInTree` in `src/relocate.zig`.
 A copied name equals the name that was listed.
@@ -290,3 +291,28 @@ Lean rejects that claim.
 `formal/broken/StatWaits.lean` claims `statx` does not wait on a readable FIFO when `statx` waits.
 Lean rejects that claim.
 `formal/broken/IntentCreateWaits.lean` claims `O_CREAT` with `O_EXCL` does not wait on a FIFO when that open waits.
+Lean rejects that claim.
+
+`formal/DeferredSeal.lean` covers the deferred window cache of `openWritable` and `armWith` in `src/relocate.zig`.
+A read-only parent is held before a child directory is armed.
+Each of those directories is sealed once, and that seal waits for the relocation's final flush.
+The Temporal Logic of Actions model `formal/DeferredSeal.tla` covers that order.
+
+`formal/DeferredSeal.cfg` sets `HoldParent` true.
+`zig build formal` runs that config.
+That run generates 6 states, finds 4 distinct states, and reaches depth 2.
+
+`formal/DeferredSeal-broken-count.cfg` sets `HoldParent` false.
+The counterexample seals the parent twice when the child is reached first.
+The model checker reports a violation of `SealedOnce`.
+In that trace `order` is `childFirst`, `chmods` is 6, and `phase` is `done`.
+
+`formal/DeferredSeal-broken-flush.cfg` sets `HoldParent` false.
+The counterexample flushes the parent seal before the relocation ends.
+The model checker reports a violation of `NoEarlyFlush`.
+In that trace `order` is `childFirst`, `flushes` is 2, and `phase` is `done`.
+
+`formal/broken/SealedOnce.lean` claims either order seals each directory once when the child-first order seals the parent twice.
+Lean rejects that claim.
+`formal/broken/NoEarlyFlush.lean` claims either order waits for the final flush when the child-first order flushes early.
+Lean rejects that claim.

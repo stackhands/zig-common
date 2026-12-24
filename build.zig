@@ -327,4 +327,10 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/IntentOpen.tla", "formal/IntentOpen-broken-absent.cfg", ".zig-cache/tlc-intent-absent", 12, "Invariant AbsentContinues is violated");
     addSpecTlc(b, formal, tla_jar, "formal/IntentOpen.tla", "formal/IntentOpen-broken-opath.cfg", ".zig-cache/tlc-intent-opath", 12, "Invariant RegularAccepted is violated");
     addSpecTlc(b, formal, tla_jar, "formal/IntentOpen.tla", "formal/IntentOpen-broken-symlink.cfg", ".zig-cache/tlc-intent-symlink", 12, "Invariant SymlinkIntentRefused is violated");
+    addLeanFile(b, formal, &lean_pin.step, "DeferredSeal.lean", false);
+    addLeanFile(b, formal, &lean_pin.step, "broken/SealedOnce.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/NoEarlyFlush.lean", true);
+    addSpecTlc(b, formal, tla_jar, "formal/DeferredSeal.tla", "formal/DeferredSeal.cfg", ".zig-cache/tlc-seal", 0, "Model checking completed. No error has been found.");
+    addSpecTlc(b, formal, tla_jar, "formal/DeferredSeal.tla", "formal/DeferredSeal-broken-count.cfg", ".zig-cache/tlc-seal-count", 12, "Invariant SealedOnce is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/DeferredSeal.tla", "formal/DeferredSeal-broken-flush.cfg", ".zig-cache/tlc-seal-flush", 12, "Invariant NoEarlyFlush is violated");
 }

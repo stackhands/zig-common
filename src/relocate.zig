@@ -620,7 +620,22 @@ fn openWritable(a: Allocator, anchor: Anchor, directory: []const u8, flush: dirs
     return openWindow(a, anchor, directory, flush, why);
 }
 
+/// `holdReadOnlyParent` holds a read-only parent of `directory` in the
+/// deferred window cache before `openWindow` arms `directory`. That parent
+/// is sealed once, and the seal waits for the relocation's final flush.
+fn holdReadOnlyParent(a: Allocator, anchor: Anchor, directory: []const u8, flush: dirseal.Flush, why: *[]const u8) Error!void {
+    if (anchor.windows == null) return;
+    const slash = std.mem.lastIndexOfScalar(u8, directory, '/') orelse return;
+    if (slash == 0) return;
+    const parent = directory[0..slash];
+    _ = relOf(anchor, parent) catch return;
+    const st = statAnchored(anchor, parent, false) catch return;
+    if (!st.isDir() or st.perm() & 0o200 != 0) return;
+    _ = try openWritable(a, anchor, parent, flush, why);
+}
+
 fn openWindow(a: Allocator, anchor: Anchor, directory: []const u8, flush: dirseal.Flush, why: *[]const u8) Error!Window {
+    try holdReadOnlyParent(a, anchor, directory, flush, why);
     const fd = openAnchored(anchor, directory, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0) catch |err| return failOs(a, why, err, directory);
     const parent = openParent(directory) catch |err| {
         sys.close(fd);
@@ -2047,22 +2062,27 @@ const SealCount = struct {
     }
 };
 
-fn sealedTree(a: Allocator, root: []const u8, files: usize, pycs: usize) !void {
+fn sealedTree(a: Allocator, root: []const u8, files: usize, pycs: usize, pycs_first: bool) !void {
     var zb: [sys.path_max:0]u8 = undefined;
     const lib = try std.fmt.allocPrint(a, "{s}/lib", .{root});
     const py = try std.fmt.allocPrint(a, "{s}/lib/__pycache__", .{root});
     try atomic.makedirs(py);
-    for (0..files) |i| {
-        const p = try std.fmt.allocPrint(a, "{s}/f{d}.txt", .{ lib, i });
-        const fd = try sys.openat(fsx.cwd, p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
-        defer sys.close(fd);
-        try sys.writeAll(fd, "prefix=/home/a/eb/lib\n");
-    }
-    for (0..pycs) |i| {
-        const p = try std.fmt.allocPrint(a, "{s}/m{d}.cpython-312.pyc", .{ py, i });
-        const fd = try sys.openat(fsx.cwd, p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
-        defer sys.close(fd);
-        try sys.writeAll(fd, "magic\x00/home/a/eb/lib/m.py\x00");
+    for ([2]bool{ pycs_first, !pycs_first }) |pycs_now| {
+        if (pycs_now) {
+            for (0..pycs) |i| {
+                const p = try std.fmt.allocPrint(a, "{s}/m{d}.cpython-312.pyc", .{ py, i });
+                const fd = try sys.openat(fsx.cwd, p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+                defer sys.close(fd);
+                try sys.writeAll(fd, "magic\x00/home/a/eb/lib/m.py\x00");
+            }
+        } else {
+            for (0..files) |i| {
+                const p = try std.fmt.allocPrint(a, "{s}/f{d}.txt", .{ lib, i });
+                const fd = try sys.openat(fsx.cwd, p, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+                defer sys.close(fd);
+                try sys.writeAll(fd, "prefix=/home/a/eb/lib\n");
+            }
+        }
     }
     _ = try sys.result(linux.fchmodat(fsx.cwd, (try sys.z(&zb, py)).ptr, 0o555));
     _ = try sys.result(linux.fchmodat(fsx.cwd, (try sys.z(&zb, lib)).ptr, 0o555));
@@ -2096,7 +2116,7 @@ test "a deferred relocation seals each read-only directory once and flushes once
     for ([_]dirseal.Flush{ .each, .deferred }, 0..) |flush, k| {
         const root = try std.fmt.allocPrint(a, "{s}/.zig-cache/zig-common-relocate-flush-{d}-{d}", .{ cwd, linux.getpid(), k });
         defer unsealTree(a, root);
-        try sealedTree(a, root, files, 10);
+        try sealedTree(a, root, files, 10, false);
         SealCount.dir_chmods = 0;
         SealCount.fsyncs = 0;
         var why: []const u8 = "";
@@ -2125,6 +2145,21 @@ test "a deferred relocation seals each read-only directory once and flushes once
             try std.fmt.allocPrint(a, "{s}/.__pycache__.ebsr-seal", .{lib}),
         };
         for (journals) |j| try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, j, false));
+        if (flush == .deferred) {
+            unsealTree(a, root);
+            try sealedTree(a, root, files, 10, true);
+            SealCount.dir_chmods = 0;
+            SealCount.fsyncs = 0;
+            relocateTree(a, root, "/home/a/eb", "/apps/x/eb", .{ .drop_stale_pycache = true, .flush = flush }, &why) catch |err| {
+                std.debug.print("relocate (deferred, child first): {s}\n", .{why});
+                return err;
+            };
+            try std.testing.expectEqual(@as(usize, 4), SealCount.dir_chmods);
+            try std.testing.expectEqual(@as(usize, 0), SealCount.fsyncs);
+            try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, lib, false)).perm());
+            try std.testing.expectEqual(@as(u32, 0o555), (try fsx.statAt(fsx.cwd, py, false)).perm());
+            try std.testing.expectError(error.NotFound, fsx.statAt(fsx.cwd, pyc, false));
+        }
     }
     // Each rewrite or delete opened its own window: two directory chmods
     // apiece. Deferred: two per directory, and no per-seal flush.
