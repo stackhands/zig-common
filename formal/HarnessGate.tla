@@ -4,7 +4,7 @@
 \* Joining a path onto the scratch root keeps a leading slash inside that root.
 EXTENDS Naturals
 
-CONSTANTS Gate
+CONSTANTS Gate, LoseType
 
 VARIABLES site, kind, phase, escaped
 
@@ -23,7 +23,7 @@ Init ==
 
 Open ==
     /\ phase = "start"
-    /\ phase' = IF (Gate /\ Escapes) THEN "refused" ELSE "opened"
+    /\ phase' = IF LoseType THEN "lost" ELSE IF (Gate /\ Escapes) THEN "refused" ELSE "opened"
     /\ escaped' = (~Gate /\ Escapes)
     /\ UNCHANGED <<site, kind>>
 

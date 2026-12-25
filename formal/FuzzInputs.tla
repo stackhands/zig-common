@@ -5,7 +5,7 @@
 \* stays beneath it.
 EXTENDS Naturals, Sequences
 
-CONSTANTS Mode, Limit, GzipKeeps, NormDrops, RefuseUp, ReplayEmpty
+CONSTANTS Mode, Limit, GzipKeeps, NormDrops, RefuseUp, ReplayEmpty, LoseType
 
 VARIABLES phase, payload, archive, path, walked, replayed, mode, limit
 
@@ -64,7 +64,7 @@ Init ==
 Compress ==
     /\ phase = "start"
     /\ archive' = [payload |-> IF GzipKeeps THEN payload ELSE "empty", intact |-> TRUE]
-    /\ phase' = "compressed"
+    /\ phase' = IF LoseType THEN "lost" ELSE "compressed"
     /\ UNCHANGED <<payload, path, walked, replayed, mode, limit>>
 
 Replay ==

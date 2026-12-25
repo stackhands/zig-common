@@ -34,7 +34,7 @@ lake env comparator ComparatorChallenges/Gzip.json
 
 ## Fallback
 
-When Comparator is not installed, `formal/comparator_check.zig` uses a fallback.
+When Comparator is absent from `PATH`, `formal/comparator_check.zig` uses a fallback.
 The fallback builds both modules with `lake build`.
 It then exports each challenged theorem from the challenge module and from the solution module with `formal/ExportStatement.lean`.
 The export holds the theorem's type, the declarations that type uses, and the axioms its proof uses.
@@ -42,7 +42,7 @@ The fallback compares the two statements line by line and refuses any axiom outs
 The exports are written to `.zig-cache/comparator-fallback/`.
 
 `zig build comparator -Dcomparator-mode=fallback` forces the fallback.
-`zig build comparator -Dcomparator-mode=comparator` fails when Comparator is not installed.
+`zig build comparator -Dcomparator-mode=comparator` exits 1 when Comparator is absent from `PATH`.
 
 The fallback trusts the Lean kernel that built the solution.
 Comparator is the stronger check and is used whenever it is installed.

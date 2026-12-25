@@ -366,10 +366,11 @@ Each of the eight theorems has a broken file in `formal/broken/`.
 
 `formal/FuzzInputs.tla` covers gzip, normPath, the walk beneath a root, the safe bounded fuzz step and the corpus replay.
 `formal/FuzzInputs.cfg` satisfies those invariants.
-Each of its six invariants has a broken config.
+Each of its seven invariants has a broken config.
 
 `formal/HarnessGate.tla` is the Temporal Logic of Actions model of `staysRelative` and `joinsInside` in `src/fuzz_paths_test.zig`.
 The gate refuses a descriptor-relative absolute path and any climb.
 A slash joined onto the scratch root stays inside that root.
 `formal/HarnessGate.cfg` satisfies `HarnessStaysInside`.
 `formal/HarnessGate-broken-open.cfg` violates `HarnessStaysInside`.
+`formal/HarnessGate-broken-type.cfg` violates `TypeOK`.
