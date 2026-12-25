@@ -1,3 +1,5 @@
+//! Build steps of zig-common: the library tests, the bounded fuzz run, the
+//! parity probes and the formal checks.
 const std = @import("std");
 
 fn addLeanFile(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8, broken: bool) void {
@@ -9,6 +11,17 @@ fn addLeanFile(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file:
         run.expectExitCode(1);
         run.expectStdOutMatch("Tactic `decide` proved that the proposition");
     }
+    step.dependOn(&run.step);
+}
+
+// FuzzInputs imports ComparatorChallenges.Model.
+// `lake lean` builds that import. Plain `lean` does not search the package.
+fn addLakeLeanFile(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8) void {
+    const run = b.addSystemCommand(&.{ "lake", "lean", file });
+    run.setCwd(b.path("formal"));
+    run.has_side_effects = true;
+    run.step.dependOn(pin);
+    run.expectExitCode(0);
     step.dependOn(&run.step);
 }
 
@@ -135,6 +148,42 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = mod });
     const run_tests = b.addRunArtifact(tests);
     b.step("test", "Run the library tests").dependOn(&run_tests.step);
+
+    // Debug mode in Zig 0.17.1 can stop the fuzzer with "pcs_len was zero",
+    // so the fuzz tests are compiled in safe optimization.
+    const fuzz_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .safe,
+    });
+    fuzz_mod.addOptions("zig_common_options", options);
+    const fuzz_tests = b.addTest(.{ .root_module = fuzz_mod });
+    const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
+    b.step("fuzz-tests", "Run the library tests in safe optimization, fuzzing under --fuzz").dependOn(&run_fuzz_tests.step);
+
+    const fuzz_limit = b.option(u32, "fuzz-limit", "Iterations of zig build fuzz, from 1 to 1000000") orelse 1000;
+    if (fuzz_limit == 0 or fuzz_limit > 1_000_000) {
+        std.debug.print("-Dfuzz-limit must be from 1 to 1000000, found {d}\n", .{fuzz_limit});
+        std.process.exit(1);
+    }
+    const fuzz_run = b.addSystemCommand(&.{
+        b.graph.zig_exe,
+        "build",
+        "fuzz-tests",
+        "-Doptimize=safe",
+        b.fmt("--fuzz={d}", .{fuzz_limit}),
+        "--summary",
+        "all",
+    });
+    if (!target.query.isNative()) {
+        const triple = target.result.zigTriple(b.allocator) catch @panic("out of memory");
+        fuzz_run.addArg(b.fmt("-Dtarget={s}", .{triple}));
+    }
+    if (test_ops) fuzz_run.addArg("-Dtest-ops=true");
+    fuzz_run.setCwd(b.path("."));
+    fuzz_run.has_side_effects = true;
+    fuzz_run.expectExitCode(0);
+    b.step("fuzz", "Fuzz the library tests in safe optimization with a bounded --fuzz limit").dependOn(&fuzz_run.step);
 
     // The parity probe, whose output tests/test_json_pytext_parity.py
     // compares byte for byte with Python's json and text calls.
@@ -341,4 +390,43 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/FsyncDir.tla", "formal/FsyncDir-broken-block.cfg", ".zig-cache/tlc-fsyncdir-block", 12, "Invariant OpenReturns is violated");
     addSpecTlc(b, formal, tla_jar, "formal/FsyncDir.tla", "formal/FsyncDir-broken-fifo.cfg", ".zig-cache/tlc-fsyncdir-fifo", 12, "Invariant FifoRefused is violated");
     addSpecTlc(b, formal, tla_jar, "formal/FsyncDir.tla", "formal/FsyncDir-broken-sync.cfg", ".zig-cache/tlc-fsyncdir-sync", 12, "Invariant DirectorySynced is violated");
+    addLakeLeanFile(b, formal, &lean_pin.step, "FuzzInputs.lean");
+    addLeanFile(b, formal, &lean_pin.step, "broken/GzipRoundTrip.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/DamagedGzipRefused.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/NormIdempotent.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/BeneathStaysInside.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/FuzzStepIsSafe.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/FuzzStepIsBounded.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/CorpusThenEmptyReplayed.lean", true);
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs.tla", "formal/FuzzInputs.cfg", ".zig-cache/tlc-fuzz", 0, "Model checking completed. No error has been found.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs.tla", "formal/FuzzInputs-broken-safe.cfg", ".zig-cache/tlc-fuzz-safe", 12, "Invariant FuzzUsesSafe is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs.tla", "formal/FuzzInputs-broken-bound.cfg", ".zig-cache/tlc-fuzz-bound", 12, "Invariant FuzzBounded is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs.tla", "formal/FuzzInputs-broken-gzip.cfg", ".zig-cache/tlc-fuzz-gzip", 12, "Invariant GzipRoundTrip is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs.tla", "formal/FuzzInputs-broken-norm.cfg", ".zig-cache/tlc-fuzz-norm", 12, "Invariant NormIdempotent is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs.tla", "formal/FuzzInputs-broken-beneath.cfg", ".zig-cache/tlc-fuzz-beneath", 12, "Invariant BeneathInside is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs.tla", "formal/FuzzInputs-broken-corpus.cfg", ".zig-cache/tlc-fuzz-corpus", 12, "Invariant CorpusReplayed is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs.tla", "formal/FuzzInputs-broken-type.cfg", ".zig-cache/tlc-fuzz-type", 12, "Invariant TypeOK is violated");
+    addLeanFile(b, formal, &lean_pin.step, "broken/HarnessGateStaysInside.lean", true);
+    addSpecTlc(b, formal, tla_jar, "formal/HarnessGate.tla", "formal/HarnessGate.cfg", ".zig-cache/tlc-harness-gate", 0, "Model checking completed. No error has been found.");
+    addSpecTlc(b, formal, tla_jar, "formal/HarnessGate.tla", "formal/HarnessGate-broken-open.cfg", ".zig-cache/tlc-harness-gate-open", 12, "Invariant HarnessStaysInside is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/HarnessGate.tla", "formal/HarnessGate-broken-type.cfg", ".zig-cache/tlc-harness-gate-type", 12, "Invariant TypeOK is violated");
+
+    const comparator_mode = b.option([]const u8, "comparator-mode", "auto, comparator or fallback") orelse "auto";
+    const comparator_mod = b.createModule(.{
+        .root_source_file = b.path("formal/comparator_check.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+    });
+    const comparator_exe = b.addExecutable(.{ .name = "comparator-check", .root_module = comparator_mod });
+    const comparator_run = b.addRunArtifact(comparator_exe);
+    comparator_run.addArg(comparator_mode);
+    comparator_run.setCwd(b.path("formal"));
+    comparator_run.has_side_effects = true;
+    comparator_run.expectExitCode(0);
+    comparator_run.step.dependOn(&lean_pin.step);
+    const comparator_unit = b.addRunArtifact(b.addTest(.{ .root_module = comparator_mod }));
+    const comparator = b.step("comparator", "Check the Lean 4 solutions against formal/ComparatorChallenges/");
+    comparator.dependOn(&comparator_unit.step);
+    comparator.dependOn(&comparator_run.step);
+    formal.dependOn(comparator);
 }

@@ -38,6 +38,7 @@ jobs:
           fi
       - run: zig fmt --check build.zig build.zig.zon src tests
       - run: zig build test --summary all
+      - run: zig build fuzz
       # 32-bit Linux takes the llseek path. The x86_64 runner executes
       # that i386 binary itself.
       - name: test 32-bit linux

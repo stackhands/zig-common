@@ -52,7 +52,8 @@ fn quoted(a: Allocator, text: []const u8, pos: *usize) Allocator.Error!?[]u8 {
     const q = text[pos.*];
     if (q != '"' and q != '\'') return null;
     var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(a);
+    // `null` is not an error. `toOwnedSlice` empties the list before returning.
+    defer out.deinit(a);
     var i = pos.* + 1;
     while (i < text.len) : (i += 1) {
         const ch = text[i];
@@ -320,6 +321,39 @@ test "parsePython reads sets, removals, and Lua %q escapes" {
     try std.testing.expectEqualStrings("two\nlines", got[3].value.?);
     try std.testing.expectEqualStrings("LAST", got[4].name);
     try std.testing.expectEqualStrings("a\tb\t1\r\\", got[5].value.?);
+}
+
+test "parsePython frees a quote it cannot finish" {
+    const gpa = std.testing.allocator;
+    const rejected = [_][]const u8{
+        "del os.environ[\"H",
+        "os.environ[\"PATH\"] = \"/bin",
+        "os.environ[\"A\"] = \"\\",
+        "os.environ[\"N\"] = \"\\999\"",
+        "os.environ[\"\\999\"] = \"x\"",
+    };
+    for (rejected) |text| {
+        const got = try parsePython(gpa, text);
+        defer {
+            for (got) |c| {
+                gpa.free(c.name);
+                if (c.value) |v| gpa.free(v);
+            }
+            gpa.free(got);
+        }
+        try std.testing.expectEqual(@as(usize, 0), got.len);
+    }
+    const kept = try parsePython(gpa, "os.environ[\"PATH\"] = \"/bin\"\ndel os.environ[\"HO");
+    defer {
+        for (kept) |c| {
+            gpa.free(c.name);
+            if (c.value) |v| gpa.free(v);
+        }
+        gpa.free(kept);
+    }
+    try std.testing.expectEqual(@as(usize, 1), kept.len);
+    try std.testing.expectEqualStrings("PATH", kept[0].name);
+    try std.testing.expectEqualStrings("/bin", kept[0].value.?);
 }
 
 test "applyChanges mutates env.Builder and flags __LMOD_LAST_ERROR" {

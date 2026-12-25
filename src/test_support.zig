@@ -11,7 +11,8 @@ const proc = @import("proc.zig");
 /// `TMPDIR` (moving scratch I/O onto tmpfs when available instead of a slow
 /// encrypted or parallel filesystem), falling back to `<cwd>/.zig-cache`.
 pub fn scratchRoot(buf: *[sys.path_max]u8) ![]const u8 {
-    const process_env = env.Env.fromEnvp(std.testing.environ.block.slice.ptr);
+    // The fuzz runner fills the I/O instance and leaves `testing.environ` unset.
+    const process_env = env.Env.fromEnvp(std.testing.io_instance.environ.process_environ.block.slice.ptr);
     const candidates = [_]?[]const u8{
         process_env.get("ZIG_TEST_TMPDIR"),
         process_env.get("TMPDIR"),

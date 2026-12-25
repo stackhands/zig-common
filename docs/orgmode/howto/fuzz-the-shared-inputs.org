@@ -1,0 +1,29 @@
+#+TITLE: Fuzz the shared inputs
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* Fuzz the shared inputs
+
+Use this to run the fuzz tests of zig-common.
+The tests feed arbitrary bytes to gzip, to path and descriptor handling, and to the byte parsers and decoders.
+The path tests keep unguarded opens inside their scratch tree.
+
+** Steps
+
+1. Run the bounded fuzz step:
+
+   #+begin_src sh
+   zig build fuzz
+   #+end_src
+
+   The step compiles the library tests in =safe= optimization and passes =--fuzz=1000=.
+   =-Dfuzz-limit=N= changes that limit, from 1 to 1000000.
+
+2. Run each fuzz test once over its corpus:
+
+   #+begin_src sh
+   zig build test
+   #+end_src
+
+The seed inputs are in =src/fuzz_corpus/=.
+=src/fuzz_corpus.zig= frames each seed for =std.testing.Smith.slice=.
