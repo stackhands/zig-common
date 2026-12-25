@@ -1,0 +1,2 @@
+os.environ["PATH"] = "/bin"
+del os.environ["HOME"]

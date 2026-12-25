@@ -21,4 +21,5 @@ The title names the task.
    read-an-elf-file
    shard-inventory
    upgrade-zig-common
+   fuzz-the-shared-inputs
 #+end_export

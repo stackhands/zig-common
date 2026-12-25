@@ -1,0 +1,15 @@
+{
+  "challenge_module": "ComparatorChallenges.Gzip",
+  "solution_module": "FuzzInputs",
+  "theorem_names": [
+    "FuzzInputs.gzip_round_trip",
+    "FuzzInputs.damaged_gzip_refused"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

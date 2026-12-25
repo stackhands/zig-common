@@ -20,6 +20,7 @@ zig-out/
 
 # Local Temporal Logic of Actions checker scratch.
 /states/
+/formal/.lake/
 formal/*_TTrace_*
 
 # Static manual badges

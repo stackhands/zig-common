@@ -1,0 +1,4 @@
+[targets.zen4]
+label = "Zen 4"
+tree = "/cvmfs/x"
+partitions = ["a"]

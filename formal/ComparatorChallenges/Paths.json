@@ -1,0 +1,15 @@
+{
+  "challenge_module": "ComparatorChallenges.Paths",
+  "solution_module": "FuzzInputs",
+  "theorem_names": [
+    "FuzzInputs.norm_idempotent",
+    "FuzzInputs.beneath_stays_inside"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

@@ -349,3 +349,20 @@ Lean rejects that claim.
 Lean rejects that claim.
 `formal/broken/FsyncDirDirectory.lean` claims a directory is synced when the open leaves that directory unsynced.
 Lean rejects that claim.
+
+`formal/FuzzInputs.lean` covers the fuzz tests in `src/fuzz_bytes_test.zig` and `src/fuzz_paths_test.zig` and the `zig build fuzz` step.
+`gunzip` undoes `gzip`, and a damaged archive is refused.
+`norm` is idempotent on paths of three parts.
+A walk beneath a root that refuses `..` stays beneath that root.
+The fuzz step uses safe optimization and stops at a limit of 1000.
+The corpus replay ends with the empty input.
+Each of the seven theorems has a broken file in `formal/broken/`.
+
+`formal/ComparatorChallenges/Model.lean` defines the vocabulary the statements and the proofs share.
+`formal/ComparatorChallenges/` holds the trusted statements of those theorems.
+`zig build comparator` runs Comparator when it is installed and otherwise the export fallback in `formal/comparator_check.zig`.
+`formal/ComparatorChallenges/README.md` describes both.
+
+`formal/FuzzInputs.tla` covers the same properties.
+`formal/FuzzInputs.cfg` satisfies those invariants.
+Each of its six invariants has a broken config.

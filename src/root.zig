@@ -69,4 +69,6 @@ test {
     _ = @import("proc_test.zig");
     _ = @import("argparse_test.zig");
     _ = @import("elfinfo_test.zig");
+    _ = @import("fuzz_bytes_test.zig");
+    _ = @import("fuzz_paths_test.zig");
 }
