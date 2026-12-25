@@ -356,13 +356,20 @@ Lean rejects that claim.
 A walk beneath a root that refuses `..` stays beneath that root.
 The fuzz step uses safe optimization and stops at a limit of 1000.
 The corpus replay ends with the empty input.
-Each of the seven theorems has a broken file in `formal/broken/`.
+`staysRelative` and `joinsInside` in `src/fuzz_paths_test.zig` keep an unguarded open inside the scratch root.
+Each of the eight theorems has a broken file in `formal/broken/`.
 
 `formal/ComparatorChallenges/Model.lean` defines the vocabulary the statements and the proofs share.
 `formal/ComparatorChallenges/` holds the trusted statements of those theorems.
 `zig build comparator` runs Comparator when it is installed and otherwise the export fallback in `formal/comparator_check.zig`.
 `formal/ComparatorChallenges/README.md` describes both.
 
-`formal/FuzzInputs.tla` covers the same properties.
+`formal/FuzzInputs.tla` covers gzip, normPath, the walk beneath a root, the safe bounded fuzz step and the corpus replay.
 `formal/FuzzInputs.cfg` satisfies those invariants.
 Each of its six invariants has a broken config.
+
+`formal/HarnessGate.tla` is the Temporal Logic of Actions model of `staysRelative` and `joinsInside` in `src/fuzz_paths_test.zig`.
+The gate refuses a descriptor-relative absolute path and any climb.
+A slash joined onto the scratch root stays inside that root.
+`formal/HarnessGate.cfg` satisfies `HarnessStaysInside`.
+`formal/HarnessGate-broken-open.cfg` violates `HarnessStaysInside`.

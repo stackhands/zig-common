@@ -405,6 +405,9 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs.tla", "formal/FuzzInputs-broken-norm.cfg", ".zig-cache/tlc-fuzz-norm", 12, "Invariant NormIdempotent is violated");
     addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs.tla", "formal/FuzzInputs-broken-beneath.cfg", ".zig-cache/tlc-fuzz-beneath", 12, "Invariant BeneathInside is violated");
     addSpecTlc(b, formal, tla_jar, "formal/FuzzInputs.tla", "formal/FuzzInputs-broken-corpus.cfg", ".zig-cache/tlc-fuzz-corpus", 12, "Invariant CorpusReplayed is violated");
+    addLeanFile(b, formal, &lean_pin.step, "broken/HarnessGateStaysInside.lean", true);
+    addSpecTlc(b, formal, tla_jar, "formal/HarnessGate.tla", "formal/HarnessGate.cfg", ".zig-cache/tlc-harness-gate", 0, "Model checking completed. No error has been found.");
+    addSpecTlc(b, formal, tla_jar, "formal/HarnessGate.tla", "formal/HarnessGate-broken-open.cfg", ".zig-cache/tlc-harness-gate-open", 12, "Invariant HarnessStaysInside is violated");
 
     const comparator_mode = b.option([]const u8, "comparator-mode", "auto, comparator or fallback") orelse "auto";
     const comparator_mod = b.createModule(.{

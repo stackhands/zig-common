@@ -2,6 +2,7 @@
   Shared vocabulary for the fuzz input theorems.
   The challenge modules and `FuzzInputs` import this file
   so both elaborate the same declarations.
+  `harnessOpen` and `harnessEscapes` model `staysRelative` and `joinsInside` in `src/fuzz_paths_test.zig`.
 -/
 
 namespace FuzzInputs
@@ -59,6 +60,21 @@ def escapes (depth : Nat) : List Step → Bool
   | .down :: rest => escapes (depth + 1) rest
   | .here :: rest => escapes depth rest
   | .up :: rest => depth == 0 || escapes (depth - 1) rest
+
+inductive OpenKind where
+  | absolute
+  | relative
+  deriving DecidableEq, Repr
+
+def harnessOpen (gate : Bool) (kind : OpenKind) (steps : List Step) : Option Nat :=
+  match kind with
+  | .absolute => if gate then none else some 0
+  | .relative => walk gate 0 steps
+
+def harnessEscapes (kind : OpenKind) (steps : List Step) : Bool :=
+  match kind with
+  | .absolute => true
+  | .relative => escapes 0 steps
 
 inductive Mode where
   | debug

@@ -178,6 +178,53 @@ const Tree = struct {
     }
 };
 
+/// True when `rel` stays under the directory it is opened against.
+/// An absolute path ignores that directory.
+/// A NUL byte, a `..` that leaves the directory, and `link` are refused.
+/// `link` is the scratch symlink to `..`.
+fn staysRelative(rel: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, rel, 0) != null) return false;
+    if (rel.len > 0 and rel[0] == '/') return false;
+    var depth: usize = 0;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (depth == 0) return false;
+            depth -= 1;
+        } else {
+            if (std.mem.eql(u8, part, "link")) return false;
+            depth += 1;
+        }
+    }
+    return true;
+}
+
+/// True when `root/rel` normalizes to `root` or to a path inside it.
+/// A NUL byte and a `..` that leaves `root` are refused.
+/// `link` is the scratch symlink to `..`, so it is refused.
+fn joinsInside(root: []const u8, rel: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, rel, 0) != null) return false;
+    var base: usize = 0;
+    var root_it = std.mem.splitScalar(u8, root, '/');
+    while (root_it.next()) |part| {
+        if (part.len != 0) base += 1;
+    }
+    var depth = base;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (depth <= base) return false;
+            depth -= 1;
+        } else {
+            if (std.mem.eql(u8, part, "link")) return false;
+            depth += 1;
+        }
+    }
+    return true;
+}
+
 fn walkBeneath(t: Tree, rel: []const u8) !void {
     const dir = t.scratch.fd;
     if (fsx.openBeneath(dir, rel, .{ .PATH = true }, 0, false)) |fd| {
@@ -192,14 +239,20 @@ fn walkBeneath(t: Tree, rel: []const u8) !void {
         defer sys.close(fd);
         try t.holds(fd);
     } else |_| {}
+    if (!staysRelative(rel)) return;
     if (fsx.openRegular(dir, rel, false)) |opened| {
-        sys.close(opened.fd);
+        defer sys.close(opened.fd);
+        try t.holds(opened.fd);
     } else |_| {}
     if (fsx.openDir(dir, rel, false)) |fd| {
-        sys.close(fd);
+        defer sys.close(fd);
+        try t.holds(fd);
     } else |_| {}
     if (state.openPrivate(dir, rel, false)) |maybe| {
-        if (maybe) |fd| sys.close(fd);
+        if (maybe) |fd| {
+            defer sys.close(fd);
+            try t.holds(fd);
+        }
     } else |_| {}
     if (state.readPrivate(testing.allocator, dir, rel, 64)) |maybe| {
         if (maybe) |bytes| testing.allocator.free(bytes);
@@ -223,12 +276,17 @@ fn fuzzBeneath(_: void, smith: *Smith) anyerror!void {
         var spelled_buf: [max_path]u8 = undefined;
         try walkBeneath(t, spell(raw, &spelled_buf));
 
-        const joined = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ t.root, raw });
-        defer gpa.free(joined);
-        _ = state.preflightRoot(joined) catch {};
-        if (dirseal.openDirLong(joined, false)) |fd| sys.close(fd) else |_| {}
-        var real_buf: [sys.path_max]u8 = undefined;
-        _ = fsx.realpath(fsx.cwd, joined, &real_buf) catch {};
+        if (joinsInside(t.root, raw)) {
+            const joined = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ t.root, raw });
+            defer gpa.free(joined);
+            _ = state.preflightRoot(joined) catch {};
+            if (dirseal.openDirLong(joined, false)) |fd| {
+                defer sys.close(fd);
+                try t.holds(fd);
+            } else |_| {}
+            var real_buf: [sys.path_max]u8 = undefined;
+            _ = fsx.realpath(fsx.cwd, joined, &real_buf) catch {};
+        }
     }
     const after = try test_support.fdCount(gpa);
     try testing.expectEqual(before, after);
@@ -258,6 +316,7 @@ fn walkAnchor(root: *anchor.Root, t: Tree, rel: []const u8) !void {
         defer c.deinit();
         try t.holds(c.fd);
     } else |_| {}
+    if (!staysRelative(rel)) return;
     _ = anchor.statAt(root.fd, rel) catch {};
     _ = anchor.slotAt(root.fd, rel) catch {};
     if (anchor.readLink(testing.allocator, root.fd, rel)) |target| {
@@ -283,14 +342,17 @@ fn fuzzAnchor(_: void, smith: *Smith) anyerror!void {
         try walkAnchor(&root, t, spell(raw, &spelled_buf));
         try testing.expect(try anchor.identical(&root));
 
-        const joined = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ t.root, raw });
-        defer gpa.free(joined);
-        var other_note: []u8 = &.{};
-        if (anchor.open(gpa, joined, .{}, &other_note)) |other| {
-            var o = other;
-            o.deinit();
-        } else |_| {}
-        if (other_note.len > 0) gpa.free(other_note);
+        if (joinsInside(t.root, raw)) {
+            const joined = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ t.root, raw });
+            defer gpa.free(joined);
+            var other_note: []u8 = &.{};
+            if (anchor.open(gpa, joined, .{}, &other_note)) |other| {
+                var o = other;
+                defer o.deinit();
+                try t.holds(o.fd);
+            } else |_| {}
+            if (other_note.len > 0) gpa.free(other_note);
+        }
     }
     const after = try test_support.fdCount(gpa);
     try testing.expectEqual(before, after);
@@ -328,4 +390,21 @@ fn fuzzDirIter(_: void, smith: *Smith) anyerror!void {
 
 test "fuzz anchor list names every entry of a directory" {
     try testing.fuzz({}, fuzzDirIter, .{ .corpus = &path_seeds });
+}
+
+test "path fuzz gates keep absolute and climbing paths out of unguarded opens" {
+    try testing.expect(!staysRelative("/"));
+    try testing.expect(!staysRelative("/etc/passwd"));
+    try testing.expect(!staysRelative(".."));
+    try testing.expect(!staysRelative("d/../.."));
+    try testing.expect(!staysRelative("link"));
+    try testing.expect(staysRelative("a"));
+    try testing.expect(staysRelative("d/b"));
+    try testing.expect(staysRelative("d/../a"));
+    try testing.expect(!joinsInside("/scratch", ".."));
+    try testing.expect(!joinsInside("/scratch", "../../../etc/passwd"));
+    try testing.expect(!joinsInside("/scratch", "//a/../.."));
+    try testing.expect(!joinsInside("/scratch", "link"));
+    try testing.expect(joinsInside("/scratch", "/"));
+    try testing.expect(joinsInside("/scratch", "d/b"));
 }

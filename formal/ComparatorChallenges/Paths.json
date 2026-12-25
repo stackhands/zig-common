@@ -3,7 +3,8 @@
   "solution_module": "FuzzInputs",
   "theorem_names": [
     "FuzzInputs.norm_idempotent",
-    "FuzzInputs.beneath_stays_inside"
+    "FuzzInputs.beneath_stays_inside",
+    "FuzzInputs.harness_gate_stays_inside"
   ],
   "definition_names": [],
   "permitted_axioms": [

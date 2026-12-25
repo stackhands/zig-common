@@ -8,7 +8,7 @@ Each challenge module imports it and states its theorems with `sorry`.
 | Challenge | Theorems |
 |---|---|
 | `Gzip.lean` | `gzip_round_trip`, `damaged_gzip_refused` |
-| `Paths.lean` | `norm_idempotent`, `beneath_stays_inside` |
+| `Paths.lean` | `norm_idempotent`, `beneath_stays_inside`, `harness_gate_stays_inside` |
 | `FuzzStep.lean` | `fuzz_step_is_safe`, `fuzz_step_is_bounded`, `corpus_then_empty_replayed` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
