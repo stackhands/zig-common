@@ -1,3 +1,18 @@
+{% if api_path is defined %}
+<link rel="canonical" href="https://stackhands.github.io/zig-common/{{ api_path }}">
+{% if not api_description %}
+<meta name="description" content="Use the Linux file, I/O and search routines behind the Stackhands Zig tools. The manual covers descriptor checks, batching and filesystem support.">
+{% endif %}
+<meta property="og:url" content="https://stackhands.github.io/zig-common/{{ api_path }}">
+<meta property="og:type" content="website">
+<meta property="og:title" content="{{ api_title or 'zig-common Zig API' }}">
+<meta property="og:description" content="{{ api_description or 'Use the Linux file, I/O and search routines behind the Stackhands Zig tools. The manual covers descriptor checks, batching and filesystem support.' }}">
+<meta property="og:image" content="https://stackhands.github.io/zig-common/_static/preview.png">
+<meta property="og:image:alt" content="zig-common Zig API">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://stackhands.github.io/zig-common/_static/preview.png">
+<meta name="twitter:image:alt" content="zig-common Zig API">
+{% else %}
 {% if pagename in ("search", "genindex", "py-modindex") %}
   {% include "components/meta-opengraph.html" %}
 {% endif %}
@@ -18,6 +33,7 @@
   "codeRepository": "https://github.com/stackhands/zig-common"
 }
 </script>
+{% endif %}
 {% endif %}
 <!-- antics:begin -->
 <script defer src="https://antics-api.turtletech.us/antics.js" data-token="df89eff31bb4431eadc3568722559eb1" data-errors="true"></script>
