@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://stackhands.github.io/zig-common/sitemap.xml

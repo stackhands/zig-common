@@ -1,0 +1,12 @@
+# zig-common
+
+> Use the Linux file, I/O and search routines behind the Stackhands Zig tools. The manual covers descriptor checks, batching and filesystem support.
+
+## Documentation
+
+- [Overview](https://stackhands.github.io/zig-common/)
+- [Tutorials](https://stackhands.github.io/zig-common/tutorials/index.html)
+- [How-to guides](https://stackhands.github.io/zig-common/howto/index.html)
+- [Reference](https://stackhands.github.io/zig-common/reference/index.html)
+- [Design](https://stackhands.github.io/zig-common/explanation/index.html)
+- [Source](https://github.com/stackhands/zig-common)
