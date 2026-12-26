@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-labelledby="title desc">
+  <title id="title">zig-common</title>
+  <desc id="desc">Use the Linux file, I/O and search routines behind the Stackhands Zig tools. The manual covers descriptor checks, batching and filesystem support.</desc>
+  <rect width="1200" height="630" fill="#092a31"/>
+  <path d="M802 0H1200V630H802Z" fill="#99f6e4"/>
+  <g fill="#f0fdfa" font-family="DejaVu Sans, sans-serif">
+    <text x="60" y="85" font-size="25" letter-spacing="4" font-weight="bold" fill="#99f6e4">STACKHANDS</text>
+    <text x="54" y="278" font-size="97" letter-spacing="-2" font-weight="bold">zig-common</text>
+    <text x="60" y="385" font-size="41">Linux primitives</text>
+    <text x="60" y="438" font-size="41">for Zig programs</text>
+    <path d="M60 512H738" stroke="#40737b" stroke-width="2"/>
+    <text x="60" y="568" font-size="22" font-family="DejaVu Sans, sans-serif" fill="#99f6e4">stackhands.github.io/zig-common</text>
+  </g>
+  <image x="848" y="162" width="306" height="306" xlink:href="mark.svg"/>
+</svg>
