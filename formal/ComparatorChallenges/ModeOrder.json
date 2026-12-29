@@ -1,0 +1,14 @@
+{
+  "challenge_module": "ComparatorChallenges.ModeOrder",
+  "solution_module": "ModeOrder",
+  "theorem_names": [
+    "held_mode_kept"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

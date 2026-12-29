@@ -1,0 +1,15 @@
+{
+  "challenge_module": "ComparatorChallenges.DeferredSeal",
+  "solution_module": "DeferredSeal",
+  "theorem_names": [
+    "sealed_once",
+    "no_early_flush"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

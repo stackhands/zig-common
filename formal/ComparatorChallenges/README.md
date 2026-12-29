@@ -1,8 +1,15 @@
 # Comparator challenges
 
-`formal/ComparatorChallenges/Model.lean` is the shared vocabulary.
-Each challenge module imports it and states its theorems with `sorry`.
-`formal/FuzzInputs.lean` imports the same vocabulary and proves those statements.
+`formal/ComparatorChallenges/Model.lean` is the vocabulary of the fuzz input theorems.
+`formal/ComparatorChallenges/FsyncDirModel.lean` is the vocabulary of `formal/FsyncDir.lean`.
+`formal/ComparatorChallenges/DeferredSealModel.lean` is the vocabulary of `formal/DeferredSeal.lean`.
+`formal/ComparatorChallenges/ModeOrderModel.lean` is the vocabulary of `formal/ModeOrder.lean`.
+`formal/ComparatorChallenges/HeldOpenModel.lean` is the vocabulary of `formal/HeldOpen.lean`.
+Each challenge module imports its vocabulary and states its theorems with `sorry`.
+`formal/FuzzInputs.lean` imports `formal/ComparatorChallenges/Model.lean`.
+It is the solution module of `Gzip.lean`, `Paths.lean` and `FuzzStep.lean`.
+`formal/FsyncDir.lean`, `formal/DeferredSeal.lean`, `formal/ModeOrder.lean` and `formal/HeldOpen.lean` import their own vocabulary modules.
+Each of them is the solution module of the challenge module with the same name.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems and that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
 | Challenge | Theorems |
@@ -10,6 +17,10 @@ Each challenge module imports it and states its theorems with `sorry`.
 | `Gzip.lean` | `gzip_round_trip`, `damaged_gzip_refused` |
 | `Paths.lean` | `norm_idempotent`, `beneath_stays_inside`, `harness_gate_stays_inside` |
 | `FuzzStep.lean` | `fuzz_step_is_safe`, `fuzz_step_is_bounded`, `corpus_then_empty_replayed` |
+| `FsyncDir.lean` | `open_returns`, `fifo_is_refused`, `directory_is_synced` |
+| `DeferredSeal.lean` | `sealed_once`, `no_early_flush` |
+| `ModeOrder.lean` | `held_mode_kept` |
+| `HeldOpen.lean` | `inspect_returns`, `held_write_returns`, `regular_keeps_metadata`, `fifo_is_other`, `blocking_readable_fifo_waits`, `nonblock_denies_unreadable_fifo`, `path_only_denies_readable_regular`, `path_then_read_replaces_unreadable_fifo`, `directory_open_does_not_wait`, `exclusive_create_does_not_wait`, `symlink_is_refused` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 
@@ -19,7 +30,8 @@ Each `.json` file names the challenge module, the solution module, the theorem n
 zig build comparator
 ```
 
-`zig build formal` runs the same check after the existing Lean 4 and Temporal Logic of Actions checks.
+`zig build formal` runs the same check.
+Lake has no build lock, so `zig build formal` runs that check first and then each `lake lean` solution check, one at a time.
 
 Install `comparator`, `landrun` and `lean4export` on `PATH` to use Comparator.
 Lean 4.34.1 is the pinned toolchain, so use the standalone Comparator.

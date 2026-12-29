@@ -14,15 +14,25 @@ fn addLeanFile(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file:
     step.dependOn(&run.step);
 }
 
-// FuzzInputs imports ComparatorChallenges.Model.
+const LakeChain = struct {
+    head: ?*std.Build.Step = null,
+    prev: ?*std.Build.Step = null,
+};
+
+// A solution module imports its vocabulary from ComparatorChallenges.
 // `lake lean` builds that import. Plain `lean` does not search the package.
-fn addLakeLeanFile(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, file: []const u8) void {
+// leanprover/lean4#2445 removed Lake's build lock, so each `lake` run waits
+// for the previous one. The comparator step does not depend on these runs.
+fn addLakeLeanFile(b: *std.Build, step: *std.Build.Step, pin: *std.Build.Step, chain: *LakeChain, file: []const u8) void {
     const run = b.addSystemCommand(&.{ "lake", "lean", file });
     run.setCwd(b.path("formal"));
     run.has_side_effects = true;
     run.step.dependOn(pin);
+    if (chain.prev) |prev| run.step.dependOn(prev);
     run.expectExitCode(0);
     step.dependOn(&run.step);
+    if (chain.head == null) chain.head = &run.step;
+    chain.prev = &run.step;
 }
 
 fn addInventoryTlc(
@@ -330,7 +340,8 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/TreeBuffer.tla", "formal/TreeBuffer-broken-name.cfg", ".zig-cache/tlc-tree-name", 12, "Invariant RecordedNameStays is violated");
     addSpecTlc(b, formal, tla_jar, "formal/TreeBuffer.tla", "formal/TreeBuffer-broken-buffer.cfg", ".zig-cache/tlc-tree-buffer", 12, "Invariant OneBuffer is violated");
     addSpecTlc(b, formal, tla_jar, "formal/TreeBuffer.tla", "formal/TreeBuffer-broken-size.cfg", ".zig-cache/tlc-tree-size", 12, "Invariant NeedsRefill is violated");
-    addLeanFile(b, formal, &lean_pin.step, "HeldOpen.lean", false);
+    var lakes: LakeChain = .{};
+    addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "HeldOpen.lean");
     addLeanFile(b, formal, &lean_pin.step, "broken/HeldOpenBlocked.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/InspectReturns.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/HeldOpenMetadata.lean", true);
@@ -343,7 +354,7 @@ pub fn build(b: *std.Build) void {
     addLeanFile(b, formal, &lean_pin.step, "broken/DirectoryWaits.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/ExclusiveCreateWaits.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/SymlinkReplaced.lean", true);
-    addLeanFile(b, formal, &lean_pin.step, "ModeOrder.lean", false);
+    addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "ModeOrder.lean");
     addLeanFile(b, formal, &lean_pin.step, "broken/HeldModeKept.lean", true);
     addSpecTlc(b, formal, tla_jar, "formal/HeldOpen.tla", "formal/HeldOpen.cfg", ".zig-cache/tlc-held", 0, "Model checking completed. No error has been found.");
     addSpecTlc(b, formal, tla_jar, "formal/HeldOpen.tla", "formal/HeldOpen-broken-fifo.cfg", ".zig-cache/tlc-held-fifo", 12, "Invariant OpenReturns is violated");
@@ -376,13 +387,13 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/IntentOpen.tla", "formal/IntentOpen-broken-absent.cfg", ".zig-cache/tlc-intent-absent", 12, "Invariant AbsentContinues is violated");
     addSpecTlc(b, formal, tla_jar, "formal/IntentOpen.tla", "formal/IntentOpen-broken-opath.cfg", ".zig-cache/tlc-intent-opath", 12, "Invariant RegularAccepted is violated");
     addSpecTlc(b, formal, tla_jar, "formal/IntentOpen.tla", "formal/IntentOpen-broken-symlink.cfg", ".zig-cache/tlc-intent-symlink", 12, "Invariant SymlinkIntentRefused is violated");
-    addLeanFile(b, formal, &lean_pin.step, "DeferredSeal.lean", false);
+    addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "DeferredSeal.lean");
     addLeanFile(b, formal, &lean_pin.step, "broken/SealedOnce.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/NoEarlyFlush.lean", true);
     addSpecTlc(b, formal, tla_jar, "formal/DeferredSeal.tla", "formal/DeferredSeal.cfg", ".zig-cache/tlc-seal", 0, "Model checking completed. No error has been found.");
     addSpecTlc(b, formal, tla_jar, "formal/DeferredSeal.tla", "formal/DeferredSeal-broken-count.cfg", ".zig-cache/tlc-seal-count", 12, "Invariant SealedOnce is violated");
     addSpecTlc(b, formal, tla_jar, "formal/DeferredSeal.tla", "formal/DeferredSeal-broken-flush.cfg", ".zig-cache/tlc-seal-flush", 12, "Invariant NoEarlyFlush is violated");
-    addLeanFile(b, formal, &lean_pin.step, "FsyncDir.lean", false);
+    addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "FsyncDir.lean");
     addLeanFile(b, formal, &lean_pin.step, "broken/FsyncDirBlocked.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/FsyncDirFifo.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/FsyncDirDirectory.lean", true);
@@ -390,7 +401,7 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/FsyncDir.tla", "formal/FsyncDir-broken-block.cfg", ".zig-cache/tlc-fsyncdir-block", 12, "Invariant OpenReturns is violated");
     addSpecTlc(b, formal, tla_jar, "formal/FsyncDir.tla", "formal/FsyncDir-broken-fifo.cfg", ".zig-cache/tlc-fsyncdir-fifo", 12, "Invariant FifoRefused is violated");
     addSpecTlc(b, formal, tla_jar, "formal/FsyncDir.tla", "formal/FsyncDir-broken-sync.cfg", ".zig-cache/tlc-fsyncdir-sync", 12, "Invariant DirectorySynced is violated");
-    addLakeLeanFile(b, formal, &lean_pin.step, "FuzzInputs.lean");
+    addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "FuzzInputs.lean");
     addLeanFile(b, formal, &lean_pin.step, "broken/GzipRoundTrip.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/DamagedGzipRefused.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/NormIdempotent.lean", true);
@@ -424,6 +435,7 @@ pub fn build(b: *std.Build) void {
     comparator_run.has_side_effects = true;
     comparator_run.expectExitCode(0);
     comparator_run.step.dependOn(&lean_pin.step);
+    if (lakes.head) |head| head.dependOn(&comparator_run.step);
     const comparator_unit = b.addRunArtifact(b.addTest(.{ .root_module = comparator_mod }));
     const comparator = b.step("comparator", "Check the Lean 4 solutions against formal/ComparatorChallenges/");
     comparator.dependOn(&comparator_unit.step);

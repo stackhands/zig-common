@@ -1,3 +1,5 @@
+import ComparatorChallenges.HeldOpenModel
+
 /-
   Data invariants for writeHeld, openAt, and requireNamedInode in src/dirseal.zig.
   A read open waits on a readable FIFO.
@@ -7,39 +9,6 @@
   fgetxattr fails on an O_PATH descriptor, so that descriptor cannot load ACLs.
   O_NOFOLLOW without O_PATH fails with ELOOP when the destination is a symlink.
 -/
-
-inductive Dest where
-  | absent
-  | regular
-  | fifo
-  deriving DecidableEq, Repr
-
-inductive Seen where
-  | absent
-  | regular
-  | other
-  | blocked
-  deriving DecidableEq, Repr
-
-def inspect (nonblock : Bool) (d : Dest) : Seen :=
-  match d with
-  | .absent => .absent
-  | .regular => .regular
-  | .fifo => if nonblock then .other else .blocked
-
-inductive Outcome where
-  | replaced
-  | refused
-  | blocked
-  deriving DecidableEq, Repr
-
-def writeHeld (nonblock : Bool) (d : Dest) : Outcome :=
-  match inspect nonblock d with
-  | .blocked => .blocked
-  | _ => .replaced
-
-def keepsMetadata (nonblock : Bool) (d : Dest) : Bool :=
-  inspect nonblock d == .regular
 
 theorem inspect_returns (d : Dest) : inspect true d ≠ .blocked := by
   cases d <;> decide
@@ -52,40 +21,6 @@ theorem regular_keeps_metadata : keepsMetadata true .regular = true := by
 
 theorem fifo_is_other : inspect true .fifo = .other := by
   decide
-
-inductive Probe where
-  | blocking
-  | nonblock
-  | pathOnly
-  | pathThenRead
-  deriving DecidableEq, Repr
-
-inductive Result where
-  | replaced
-  | denied
-  | blocked
-  deriving DecidableEq, Repr
-
-structure View where
-  result : Result
-  kept : Bool
-  deriving DecidableEq, Repr
-
-def view (p : Probe) (d : Dest) (readable : Bool) : View :=
-  match d with
-  | .absent => { result := .replaced, kept := false }
-  | .regular =>
-    match p with
-    | .blocking => if readable then { result := .replaced, kept := true } else { result := .denied, kept := false }
-    | .nonblock => if readable then { result := .replaced, kept := true } else { result := .denied, kept := false }
-    | .pathOnly => { result := .denied, kept := false }
-    | .pathThenRead => if readable then { result := .replaced, kept := true } else { result := .denied, kept := false }
-  | .fifo =>
-    match p with
-    | .blocking => if readable then { result := .blocked, kept := false } else { result := .denied, kept := false }
-    | .nonblock => if readable then { result := .replaced, kept := false } else { result := .denied, kept := false }
-    | .pathOnly => { result := .replaced, kept := false }
-    | .pathThenRead => { result := .replaced, kept := false }
 
 theorem blocking_readable_fifo_waits :
     (view .blocking .fifo true).result = .blocked := by
@@ -103,20 +38,6 @@ theorem path_then_read_replaces_unreadable_fifo :
     (view .pathThenRead .fifo false).result = .replaced := by
   decide
 
-inductive NameOpen where
-  | read
-  | nonblock
-  | directory
-  | createExcl
-  deriving DecidableEq, Repr
-
-def waitsOnReadableFifo (o : NameOpen) : Bool :=
-  match o with
-  | .read => true
-  | .nonblock => false
-  | .directory => false
-  | .createExcl => false
-
 theorem directory_open_does_not_wait :
     waitsOnReadableFifo .directory = false := by
   decide
@@ -124,18 +45,6 @@ theorem directory_open_does_not_wait :
 theorem exclusive_create_does_not_wait :
     waitsOnReadableFifo .createExcl = false := by
   decide
-
-inductive Node where
-  | symlink
-  | fifo
-  | regular
-  deriving DecidableEq, Repr
-
-def nodeOutcome (n : Node) : Outcome :=
-  match n with
-  | .symlink => .refused
-  | .fifo => .replaced
-  | .regular => .replaced
 
 theorem symlink_is_refused : nodeOutcome .symlink = .refused := by
   decide
