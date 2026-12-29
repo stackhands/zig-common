@@ -25,5 +25,11 @@ The path tests keep unguarded opens inside their scratch tree.
    zig build test
    #+end_src
 
-The seed inputs are in =src/fuzz_corpus/=.
+The =.bin= and =.gz= seed inputs are byte literals and strings in =src/fuzz_corpus.zig=.
+The plain-text seed inputs stay in =src/fuzz_corpus/=.
 =src/fuzz_corpus.zig= frames each seed for =std.testing.Smith.slice=.
+
+=zig build test= and =zig build fuzz= check =src/fuzz_corpus/= before the tests run.
+The check fails on a binary file, on a name that ends in =.bin= or =.gz= in any letter case, and on a directory or a symlink.
+Write a new binary seed as a byte literal or a string in =src/fuzz_corpus.zig=.
+=zig build fuzz-corpus-check= runs that check alone.

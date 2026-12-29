@@ -5,10 +5,11 @@
 `formal/ComparatorChallenges/DeferredSealModel.lean` is the vocabulary of `formal/DeferredSeal.lean`.
 `formal/ComparatorChallenges/ModeOrderModel.lean` is the vocabulary of `formal/ModeOrder.lean`.
 `formal/ComparatorChallenges/HeldOpenModel.lean` is the vocabulary of `formal/HeldOpen.lean`.
+`formal/ComparatorChallenges/FuzzSeedsModel.lean` is the vocabulary of `formal/FuzzSeeds.lean`.
 Each challenge module imports its vocabulary and states its theorems with `sorry`.
 `formal/FuzzInputs.lean` imports `formal/ComparatorChallenges/Model.lean`.
 It is the solution module of `Gzip.lean`, `Paths.lean` and `FuzzStep.lean`.
-`formal/FsyncDir.lean`, `formal/DeferredSeal.lean`, `formal/ModeOrder.lean` and `formal/HeldOpen.lean` import their own vocabulary modules.
+`formal/FsyncDir.lean`, `formal/DeferredSeal.lean`, `formal/ModeOrder.lean`, `formal/HeldOpen.lean` and `formal/FuzzSeeds.lean` import their own vocabulary modules.
 Each of them is the solution module of the challenge module with the same name.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems and that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
@@ -21,6 +22,7 @@ Each of them is the solution module of the challenge module with the same name.
 | `DeferredSeal.lean` | `sealed_once`, `no_early_flush` |
 | `ModeOrder.lean` | `held_mode_kept` |
 | `HeldOpen.lean` | `inspect_returns`, `held_write_returns`, `regular_keeps_metadata`, `fifo_is_other`, `blocking_readable_fifo_waits`, `nonblock_denies_unreadable_fifo`, `path_only_denies_readable_regular`, `path_then_read_replaces_unreadable_fifo`, `directory_open_does_not_wait`, `exclusive_create_does_not_wait`, `symlink_is_refused` |
+| `FuzzSeeds.lean` | `moved_seed_keeps_bytes`, `moved_seed_is_in_source`, `binary_name_refused`, `binary_content_refused`, `plain_file_accepted`, `tests_wait_for_corpus` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 
