@@ -39,6 +39,10 @@ zig build formal -Dtla2tools=/path/to/tla2tools.jar
 
 =formal/COVERAGE.md= lists the properties those checks cover.
 
+=zig build comparator= checks the Lean 4 solutions against the statements in =formal/ComparatorChallenges/=.
+=zig build formal= runs that check too.
+=formal/ComparatorChallenges/README.md= lists each challenge and the theorems it states.
+
 ** Build the documentation
 
 The documentation toolchain is pinned in =pixi.lock=: Emacs, Sphinx, lychee, and the tools that read the code.

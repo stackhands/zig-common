@@ -1,0 +1,24 @@
+{
+  "challenge_module": "ComparatorChallenges.HeldOpen",
+  "solution_module": "HeldOpen",
+  "theorem_names": [
+    "inspect_returns",
+    "held_write_returns",
+    "regular_keeps_metadata",
+    "fifo_is_other",
+    "blocking_readable_fifo_waits",
+    "nonblock_denies_unreadable_fifo",
+    "path_only_denies_readable_regular",
+    "path_then_read_replaces_unreadable_fifo",
+    "directory_open_does_not_wait",
+    "exclusive_create_does_not_wait",
+    "symlink_is_refused"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

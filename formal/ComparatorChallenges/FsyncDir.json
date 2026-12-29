@@ -1,0 +1,16 @@
+{
+  "challenge_module": "ComparatorChallenges.FsyncDir",
+  "solution_module": "FsyncDir",
+  "theorem_names": [
+    "open_returns",
+    "fifo_is_refused",
+    "directory_is_synced"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

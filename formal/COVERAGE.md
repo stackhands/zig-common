@@ -359,8 +359,17 @@ The corpus replay ends with the empty input.
 `staysRelative` and `joinsInside` in `src/fuzz_paths_test.zig` keep an unguarded open inside the scratch root.
 Each of the eight theorems has a broken file in `formal/broken/`.
 
-`formal/ComparatorChallenges/Model.lean` defines the vocabulary the statements and the proofs share.
+`formal/ComparatorChallenges/Model.lean` defines the vocabulary the statements and the proofs of `formal/FuzzInputs.lean` share.
+`formal/ComparatorChallenges/FsyncDirModel.lean` defines the vocabulary of `formal/FsyncDir.lean`.
+`formal/ComparatorChallenges/FsyncDir.lean` states its three theorems for Comparator.
+`formal/ComparatorChallenges/DeferredSealModel.lean` defines the vocabulary of `formal/DeferredSeal.lean`.
+`formal/ComparatorChallenges/DeferredSeal.lean` states its two theorems for Comparator.
+`formal/ComparatorChallenges/ModeOrderModel.lean` defines the vocabulary of `formal/ModeOrder.lean`.
+`formal/ComparatorChallenges/ModeOrder.lean` states its one theorem for Comparator.
+`formal/ComparatorChallenges/HeldOpenModel.lean` defines the vocabulary of `formal/HeldOpen.lean`.
+`formal/ComparatorChallenges/HeldOpen.lean` states its eleven theorems for Comparator.
 `formal/ComparatorChallenges/` holds the trusted statements of those theorems.
+`zig build formal` checks each solution module with `lake lean`.
 `zig build comparator` runs Comparator when it is installed and otherwise the export fallback in `formal/comparator_check.zig`.
 `formal/ComparatorChallenges/README.md` describes both.
 

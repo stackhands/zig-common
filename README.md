@@ -88,6 +88,7 @@ The first Lean run needs the network to fetch that pin.
 Install `java` for the Temporal Logic of Actions model checker.
 The `-Dtla2tools` option names `tla2tools.jar`.
 `formal/COVERAGE.md` lists those checks.
+`zig build comparator` checks the Lean 4 solutions against the statements in `formal/ComparatorChallenges/`.
 
 ## Compatibility
 
