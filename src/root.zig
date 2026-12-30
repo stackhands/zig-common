@@ -71,4 +71,5 @@ test {
     _ = @import("elfinfo_test.zig");
     _ = @import("fuzz_bytes_test.zig");
     _ = @import("fuzz_paths_test.zig");
+    _ = @import("fuzz_corpus_test.zig");
 }

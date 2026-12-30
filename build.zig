@@ -155,8 +155,21 @@ pub fn build(b: *std.Build) void {
     });
     mod.addOptions("zig_common_options", options);
 
+    const corpus_mod = b.createModule(.{
+        .root_source_file = b.path("src/fuzz_corpus_check.zig"),
+        .target = b.graph.host,
+        .optimize = .safe,
+    });
+    const corpus_exe = b.addExecutable(.{ .name = "fuzz-corpus-check", .root_module = corpus_mod });
+    const corpus_run = b.addRunArtifact(corpus_exe);
+    corpus_run.setCwd(b.path("."));
+    corpus_run.has_side_effects = true;
+    corpus_run.expectExitCode(0);
+    b.step("fuzz-corpus-check", "Check that src/fuzz_corpus/ holds only plain-text files").dependOn(&corpus_run.step);
+
     const tests = b.addTest(.{ .root_module = mod });
     const run_tests = b.addRunArtifact(tests);
+    run_tests.step.dependOn(&corpus_run.step);
     b.step("test", "Run the library tests").dependOn(&run_tests.step);
 
     // Debug mode in Zig 0.17.1 can stop the fuzzer with "pcs_len was zero",
@@ -169,6 +182,7 @@ pub fn build(b: *std.Build) void {
     fuzz_mod.addOptions("zig_common_options", options);
     const fuzz_tests = b.addTest(.{ .root_module = fuzz_mod });
     const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
+    run_fuzz_tests.step.dependOn(&corpus_run.step);
     b.step("fuzz-tests", "Run the library tests in safe optimization, fuzzing under --fuzz").dependOn(&run_fuzz_tests.step);
 
     const fuzz_limit = b.option(u32, "fuzz-limit", "Iterations of zig build fuzz, from 1 to 1000000") orelse 1000;
@@ -421,6 +435,19 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/HarnessGate.tla", "formal/HarnessGate.cfg", ".zig-cache/tlc-harness-gate", 0, "Model checking completed. No error has been found.");
     addSpecTlc(b, formal, tla_jar, "formal/HarnessGate.tla", "formal/HarnessGate-broken-open.cfg", ".zig-cache/tlc-harness-gate-open", 12, "Invariant HarnessStaysInside is violated");
     addSpecTlc(b, formal, tla_jar, "formal/HarnessGate.tla", "formal/HarnessGate-broken-type.cfg", ".zig-cache/tlc-harness-gate-type", 12, "Invariant TypeOK is violated");
+    addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "FuzzSeeds.lean");
+    addLeanFile(b, formal, &lean_pin.step, "broken/MovedSeedKeepsBytes.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/MovedSeedIsInSource.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/BinaryNameRefused.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/BinaryContentRefused.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/PlainFileAccepted.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/TestsWaitForCorpus.lean", true);
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds.tla", "formal/FuzzSeeds.cfg", ".zig-cache/tlc-fuzz-seeds", 0, "Model checking completed. No error has been found.");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds.tla", "formal/FuzzSeeds-broken-bytes.cfg", ".zig-cache/tlc-fuzz-seeds-bytes", 12, "Invariant SeedKept is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds.tla", "formal/FuzzSeeds-broken-name.cfg", ".zig-cache/tlc-fuzz-seeds-name", 12, "Invariant BinaryNameRefused is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds.tla", "formal/FuzzSeeds-broken-content.cfg", ".zig-cache/tlc-fuzz-seeds-content", 12, "Invariant BinaryContentRefused is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds.tla", "formal/FuzzSeeds-broken-gate.cfg", ".zig-cache/tlc-fuzz-seeds-gate", 12, "Invariant TestsAfterCleanCorpus is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds.tla", "formal/FuzzSeeds-broken-type.cfg", ".zig-cache/tlc-fuzz-seeds-type", 12, "Invariant TypeOK is violated");
 
     const comparator_mode = b.option([]const u8, "comparator-mode", "auto, comparator or fallback") orelse "auto";
     const comparator_mod = b.createModule(.{

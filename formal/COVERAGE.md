@@ -368,6 +368,8 @@ Each of the eight theorems has a broken file in `formal/broken/`.
 `formal/ComparatorChallenges/ModeOrder.lean` states its one theorem for Comparator.
 `formal/ComparatorChallenges/HeldOpenModel.lean` defines the vocabulary of `formal/HeldOpen.lean`.
 `formal/ComparatorChallenges/HeldOpen.lean` states its eleven theorems for Comparator.
+`formal/ComparatorChallenges/FuzzSeedsModel.lean` defines the vocabulary of `formal/FuzzSeeds.lean`.
+`formal/ComparatorChallenges/FuzzSeeds.lean` states its six theorems for Comparator.
 `formal/ComparatorChallenges/` holds the trusted statements of those theorems.
 `zig build formal` checks each solution module with `lake lean`.
 `zig build comparator` runs Comparator when it is installed and otherwise the export fallback in `formal/comparator_check.zig`.
@@ -383,3 +385,20 @@ A slash joined onto the scratch root stays inside that root.
 `formal/HarnessGate.cfg` satisfies `HarnessStaysInside`.
 `formal/HarnessGate-broken-open.cfg` violates `HarnessStaysInside`.
 `formal/HarnessGate-broken-type.cfg` violates `TypeOK`.
+
+`formal/FuzzSeeds.lean` covers `raw`, `checkFile` and `checkDir` in `src/fuzz_corpus.zig` and the corpus check in `build.zig`.
+A seed moved into source keeps its bytes.
+The moved seed is stored in source.
+`checkFile` refuses a binary name and binary content and accepts a plain-text file.
+The library tests run only when every corpus file is accepted.
+Each of the six theorems has a broken file in `formal/broken/`.
+
+`formal/FuzzSeeds.tla` is the Temporal Logic of Actions model of that seed move and corpus check.
+The model bounds the corpus directory to two files.
+`formal/FuzzSeeds.cfg` satisfies `SeedKept`, `BinaryNameRefused`, `BinaryContentRefused` and `TestsAfterCleanCorpus`.
+That run generates 648 states, finds 540 distinct states, and reaches depth 5.
+`formal/FuzzSeeds-broken-bytes.cfg` violates `SeedKept`.
+`formal/FuzzSeeds-broken-name.cfg` violates `BinaryNameRefused`.
+`formal/FuzzSeeds-broken-content.cfg` violates `BinaryContentRefused`.
+`formal/FuzzSeeds-broken-gate.cfg` violates `TestsAfterCleanCorpus`.
+`formal/FuzzSeeds-broken-type.cfg` violates `TypeOK`.

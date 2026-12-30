@@ -1,6 +1,6 @@
 name = "zig_common_formal"
 version = "0.1.0"
-defaultTargets = ["FuzzInputs", "FsyncDir", "DeferredSeal", "ModeOrder", "HeldOpen", "ComparatorChallenges"]
+defaultTargets = ["FuzzInputs", "FsyncDir", "DeferredSeal", "ModeOrder", "HeldOpen", "FuzzSeeds", "ComparatorChallenges"]
 
 [[lean_lib]]
 name = "FuzzInputs"
@@ -16,6 +16,9 @@ name = "ModeOrder"
 
 [[lean_lib]]
 name = "HeldOpen"
+
+[[lean_lib]]
+name = "FuzzSeeds"
 
 [[lean_lib]]
 name = "ComparatorChallenges"
