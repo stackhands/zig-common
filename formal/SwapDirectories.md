@@ -13,6 +13,8 @@ A successful parent flush on that retry continues.
 If the names are not the original pair, `recoverInterrupted` turns a `Failed` return from `restoreFallback` into `NeedsIntervention`.
 When the names are the original pair, `recoverInterrupted` keeps that `Failed` return.
 A fallback failure after a fallback rename has landed is `NeedsIntervention`.
+`formal/ComparatorChallenges/SwapDirectoriesModel.lean` defines the vocabulary of `formal/SwapDirectories.lean`.
+`formal/ComparatorChallenges/SwapDirectories.lean` states its nineteen theorems for Comparator.
 
 `formal/SwapDirectories.tla` covers the order of `swapDirectories` and `recoverInterrupted` in `src/swap.zig`.
 `TreesKept` keeps both original trees, and a tree already at the hold.

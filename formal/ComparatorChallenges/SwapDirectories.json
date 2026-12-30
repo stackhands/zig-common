@@ -1,0 +1,32 @@
+{
+  "challenge_module": "ComparatorChallenges.SwapDirectories",
+  "solution_module": "SwapDirectories",
+  "theorem_names": [
+    "SwapDirectories.id_eql_both_fields",
+    "SwapDirectories.id_eql_needs_inode",
+    "SwapDirectories.id_eql_needs_device",
+    "SwapDirectories.absent_intent_proceeds",
+    "SwapDirectories.landed_pair_is_already_landed",
+    "SwapDirectories.original_pair_proceeds",
+    "SwapDirectories.foreign_pair_is_mismatch",
+    "SwapDirectories.aside_is_live_missing",
+    "SwapDirectories.swapped_is_staged_missing",
+    "SwapDirectories.hold_not_dir_is_none",
+    "SwapDirectories.both_dirs_with_hold_is_none",
+    "SwapDirectories.landed_retry_sync_is_intervention",
+    "SwapDirectories.landed_retry_sync_continues",
+    "SwapDirectories.recovery_aside_is_intervention",
+    "SwapDirectories.recovery_swapped_is_intervention",
+    "SwapDirectories.recovery_original_stays_failed",
+    "SwapDirectories.recovery_keeps_intervention",
+    "SwapDirectories.fallback_landed_is_intervention",
+    "SwapDirectories.fallback_unlanded_is_failed"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

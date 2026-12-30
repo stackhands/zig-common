@@ -1,0 +1,26 @@
+{
+  "challenge_module": "ComparatorChallenges.IntentOpen",
+  "solution_module": "IntentOpen",
+  "theorem_names": [
+    "intent_open_returns",
+    "fifo_intent_is_refused",
+    "fifo_intent_stops_swap",
+    "absent_intent_continues",
+    "regular_intent_is_accepted",
+    "opath_refuses_regular_intent",
+    "opath_refuses_fifo_intent",
+    "symlink_intent_is_refused",
+    "path_then_read_agrees",
+    "path_only_refuses_readable_regular",
+    "blocking_readable_intent_waits",
+    "stat_does_not_wait",
+    "exclusive_create_does_not_wait"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}
