@@ -1,0 +1,24 @@
+{
+  "challenge_module": "ComparatorChallenges.RecoverBuffer",
+  "solution_module": "RecoverBuffer",
+  "theorem_names": [
+    "copied_name_ignores_refill",
+    "copied_handle_ignores_buffer",
+    "one_buffer_is_reused",
+    "fresh_buffer_adds_one",
+    "map_read_copied",
+    "copied_walk_survives_refill",
+    "record_copied_stays",
+    "record_copied_all",
+    "copied_walk_keeps_name",
+    "borrowed_walk_loses_name",
+    "fresh_walk_two_buffers"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

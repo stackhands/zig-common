@@ -311,7 +311,8 @@ pub fn build(b: *std.Build) void {
     lean_pin.has_side_effects = true;
     lean_pin.expectExitCode(0);
     formal.dependOn(&lean_pin.step);
-    addLeanFile(b, formal, &lean_pin.step, "InventoryBuffer.lean", false);
+    var lakes: LakeChain = .{};
+    addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "InventoryBuffer.lean");
     addLeanFile(b, formal, &lean_pin.step, "broken/RecordedNameStays.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/OneBuffer.lean", true);
     addSwapLean(b, formal, &lean_pin.step, "SwapDirectories.lean", false);
@@ -340,7 +341,7 @@ pub fn build(b: *std.Build) void {
     addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-late-fallback.cfg", ".zig-cache/tlc-swap-late-fallback", 12, "Invariant FailedRestored is violated");
     addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-staged-to-live.cfg", ".zig-cache/tlc-swap-staged-to-live", 12, "Invariant FailedRestored is violated");
     addSwapTlc(b, formal, tla_jar, "formal/SwapDirectories-broken-hold-to-staged.cfg", ".zig-cache/tlc-swap-hold-to-staged", 12, "Invariant FailedRestored is violated");
-    addLeanFile(b, formal, &lean_pin.step, "RecoverBuffer.lean", false);
+    addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "RecoverBuffer.lean");
     addLeanFile(b, formal, &lean_pin.step, "broken/NameLost.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/SecondBuffer.lean", true);
     addSpecTlc(b, formal, tla_jar, "formal/RecoverBuffer.tla", "formal/RecoverBuffer.cfg", ".zig-cache/tlc-recover", 0, "Model checking completed. No error has been found.");
@@ -354,7 +355,6 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/TreeBuffer.tla", "formal/TreeBuffer-broken-name.cfg", ".zig-cache/tlc-tree-name", 12, "Invariant RecordedNameStays is violated");
     addSpecTlc(b, formal, tla_jar, "formal/TreeBuffer.tla", "formal/TreeBuffer-broken-buffer.cfg", ".zig-cache/tlc-tree-buffer", 12, "Invariant OneBuffer is violated");
     addSpecTlc(b, formal, tla_jar, "formal/TreeBuffer.tla", "formal/TreeBuffer-broken-size.cfg", ".zig-cache/tlc-tree-size", 12, "Invariant NeedsRefill is violated");
-    var lakes: LakeChain = .{};
     addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "HeldOpen.lean");
     addLeanFile(b, formal, &lean_pin.step, "broken/HeldOpenBlocked.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/InspectReturns.lean", true);

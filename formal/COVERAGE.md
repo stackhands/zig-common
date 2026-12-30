@@ -370,6 +370,10 @@ Each of the eight theorems has a broken file in `formal/broken/`.
 `formal/ComparatorChallenges/HeldOpen.lean` states its eleven theorems for Comparator.
 `formal/ComparatorChallenges/FuzzSeedsModel.lean` defines the vocabulary of `formal/FuzzSeeds.lean`.
 `formal/ComparatorChallenges/FuzzSeeds.lean` states its six theorems for Comparator.
+`formal/ComparatorChallenges/InventoryBufferModel.lean` defines the vocabulary of `formal/InventoryBuffer.lean`.
+`formal/ComparatorChallenges/InventoryBuffer.lean` states its eleven theorems for Comparator.
+`formal/ComparatorChallenges/RecoverBufferModel.lean` defines the vocabulary of `formal/RecoverBuffer.lean`.
+`formal/ComparatorChallenges/RecoverBuffer.lean` states its eleven theorems for Comparator.
 `formal/ComparatorChallenges/` holds the trusted statements of those theorems.
 `zig build formal` checks each solution module with `lake lean`.
 `zig build comparator` runs Comparator when it is installed and otherwise the export fallback in `formal/comparator_check.zig`.
