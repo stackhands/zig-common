@@ -1,0 +1,33 @@
+{
+  "challenge_module": "ComparatorChallenges.TreeBuffer",
+  "solution_module": "TreeBuffer",
+  "theorem_names": [
+    "copied_name_ignores_refill",
+    "copied_handle_ignores_buffer",
+    "one_buffer_is_reused",
+    "fresh_buffer_adds_one",
+    "map_read_copied",
+    "copied_walk_survives_refill",
+    "record_copied_stays",
+    "record_copied_all",
+    "copied_walk_keeps_name",
+    "copied_walk_one_buffer",
+    "borrowed_walk_loses_name",
+    "child_buffer_is_second",
+    "rec_len_is_224",
+    "dot_records_are_24",
+    "fit_is_292",
+    "first_batch_bytes",
+    "second_batch_bytes",
+    "record_bytes_are_71728",
+    "names_need_a_refill",
+    "raw_names_fit_without_headers"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

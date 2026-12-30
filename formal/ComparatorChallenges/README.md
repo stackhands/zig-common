@@ -10,10 +10,11 @@
 `formal/ComparatorChallenges/RecoverBufferModel.lean` is the vocabulary of `formal/RecoverBuffer.lean`.
 `formal/ComparatorChallenges/IntentOpenModel.lean` is the vocabulary of `formal/IntentOpen.lean`.
 `formal/ComparatorChallenges/SwapDirectoriesModel.lean` is the vocabulary of `formal/SwapDirectories.lean`.
+`formal/ComparatorChallenges/TreeBufferModel.lean` is the vocabulary of `formal/TreeBuffer.lean`.
 Each challenge module imports its vocabulary and states its theorems with `sorry`.
 `formal/FuzzInputs.lean` imports `formal/ComparatorChallenges/Model.lean`.
 It is the solution module of `Gzip.lean`, `Paths.lean` and `FuzzStep.lean`.
-`formal/FsyncDir.lean`, `formal/DeferredSeal.lean`, `formal/ModeOrder.lean`, `formal/HeldOpen.lean`, `formal/FuzzSeeds.lean`, `formal/InventoryBuffer.lean`, `formal/RecoverBuffer.lean`, `formal/IntentOpen.lean` and `formal/SwapDirectories.lean` import their own vocabulary modules.
+`formal/FsyncDir.lean`, `formal/DeferredSeal.lean`, `formal/ModeOrder.lean`, `formal/HeldOpen.lean`, `formal/FuzzSeeds.lean`, `formal/InventoryBuffer.lean`, `formal/RecoverBuffer.lean`, `formal/IntentOpen.lean`, `formal/SwapDirectories.lean` and `formal/TreeBuffer.lean` import their own vocabulary modules.
 Each of them is the solution module of the challenge module with the same name.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems and that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
@@ -31,6 +32,7 @@ Each of them is the solution module of the challenge module with the same name.
 | `RecoverBuffer.lean` | `copied_name_ignores_refill`, `copied_handle_ignores_buffer`, `one_buffer_is_reused`, `fresh_buffer_adds_one`, `map_read_copied`, `copied_walk_survives_refill`, `record_copied_stays`, `record_copied_all`, `copied_walk_keeps_name`, `borrowed_walk_loses_name`, `fresh_walk_two_buffers` |
 | `IntentOpen.lean` | `intent_open_returns`, `fifo_intent_is_refused`, `fifo_intent_stops_swap`, `absent_intent_continues`, `regular_intent_is_accepted`, `opath_refuses_regular_intent`, `opath_refuses_fifo_intent`, `symlink_intent_is_refused`, `path_then_read_agrees`, `path_only_refuses_readable_regular`, `blocking_readable_intent_waits`, `stat_does_not_wait`, `exclusive_create_does_not_wait` |
 | `SwapDirectories.lean` | `id_eql_both_fields`, `id_eql_needs_inode`, `id_eql_needs_device`, `absent_intent_proceeds`, `landed_pair_is_already_landed`, `original_pair_proceeds`, `foreign_pair_is_mismatch`, `aside_is_live_missing`, `swapped_is_staged_missing`, `hold_not_dir_is_none`, `both_dirs_with_hold_is_none`, `landed_retry_sync_is_intervention`, `landed_retry_sync_continues`, `recovery_aside_is_intervention`, `recovery_swapped_is_intervention`, `recovery_original_stays_failed`, `recovery_keeps_intervention`, `fallback_landed_is_intervention`, `fallback_unlanded_is_failed` |
+| `TreeBuffer.lean` | `copied_name_ignores_refill`, `copied_handle_ignores_buffer`, `one_buffer_is_reused`, `fresh_buffer_adds_one`, `map_read_copied`, `copied_walk_survives_refill`, `record_copied_stays`, `record_copied_all`, `copied_walk_keeps_name`, `copied_walk_one_buffer`, `borrowed_walk_loses_name`, `child_buffer_is_second`, `rec_len_is_224`, `dot_records_are_24`, `fit_is_292`, `first_batch_bytes`, `second_batch_bytes`, `record_bytes_are_71728`, `names_need_a_refill`, `raw_names_fit_without_headers` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 

@@ -378,6 +378,8 @@ Each of the eight theorems has a broken file in `formal/broken/`.
 `formal/ComparatorChallenges/IntentOpen.lean` states its thirteen theorems for Comparator.
 `formal/ComparatorChallenges/SwapDirectoriesModel.lean` defines the vocabulary of `formal/SwapDirectories.lean`.
 `formal/ComparatorChallenges/SwapDirectories.lean` states its nineteen theorems for Comparator.
+`formal/ComparatorChallenges/TreeBufferModel.lean` defines the vocabulary of `formal/TreeBuffer.lean`.
+`formal/ComparatorChallenges/TreeBuffer.lean` states its twenty theorems for Comparator.
 `formal/ComparatorChallenges/` holds the trusted statements of those theorems.
 `zig build formal` checks each solution module with `lake lean`.
 `zig build comparator` runs Comparator when it is installed and otherwise the export fallback in `formal/comparator_check.zig`.
