@@ -74,6 +74,13 @@ the entry and its hash.
 | `cli` | messages to stdout and stderr that ignore a closed stream, exit code 2 for a refused invocation, the version line |
 | `argparse` | a declarative argument parser compatible with Python 3.14 argparse, with a lenient policy preset for Slurm TaskProlog tools |
 
+## The stackhands command
+
+`zig build stackhands` builds the static `stackhands` binary.
+`stackhands TOOL ARGS...` runs `eb-local`, `eb-pipeline`, `eb-staged-rebuild`, `eessi-arch-guard` or `eb-keep-logs` from `PATH` with those arguments.
+`stackhands mcp` serves ten fixed read-only commands of those tools over the Model Context Protocol on stdin and stdout.
+`docs/orgmode/reference/stackhands.org` describes both.
+
 ## Test
 
 ```bash

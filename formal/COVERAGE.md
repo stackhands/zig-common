@@ -412,3 +412,43 @@ That run generates 648 states, finds 540 distinct states, and reaches depth 5.
 `formal/FuzzSeeds-broken-content.cfg` violates `BinaryContentRefused`.
 `formal/FuzzSeeds-broken-gate.cfg` violates `TestsAfterCleanCorpus`.
 `formal/FuzzSeeds-broken-type.cfg` violates `TypeOK`.
+
+`formal/FrontDoor.lean` covers `parseCommand`, `exec`, `Framer.next`, `Session.handle` and `Runner.run` in `src/frontdoor.zig`.
+Each of its ten theorems checks one predicate over fixed sample values with `decide`.
+The five known tools are accepted and one other word is refused.
+Each known tool is recorded with the argument list given, for the lists `[]`, `[1]` and `[1, 2]`.
+Success, failure and a signal are recorded unchanged.
+An unlisted name, a call with one or two arguments, and a call in a closed session record no run.
+A listed call with no arguments in an open session records a run.
+The model bounds message length, output and running time at 2 and tries values from 0 to 4.
+`formal/ComparatorChallenges/FrontDoorModel.lean` defines the vocabulary of `formal/FrontDoor.lean`.
+`formal/ComparatorChallenges/FrontDoor.lean` states its ten theorems for Comparator.
+
+`formal/broken/OnlyKnownToolsDispatch.lean` keeps `only_known_tools_dispatch` with a model that accepts the unknown word.
+`formal/broken/ArgsPassThrough.lean` keeps `args_pass_through` with a model that reverses the arguments.
+`formal/broken/StatusPassesThrough.lean` keeps `status_passes_through` with a model that reports a signal as a failure.
+`formal/broken/UnlistedCallRefused.lean` keeps `unlisted_call_refused` with a model that finds the unlisted name.
+`formal/broken/ArgumentsRefused.lean` keeps `arguments_refused` with a model that ignores the argument count.
+`formal/broken/ClosedSessionRefused.lean` keeps `closed_session_refused` with a model that ignores whether the session is open.
+`formal/broken/ListedCallRuns.lean` keeps `listed_call_runs` with a model that misses the listed name.
+`formal/broken/FrameBounded.lean` keeps `frame_bounded` with a model that accepts a message of any length.
+`formal/broken/OutputBounded.lean` keeps `output_bounded` with a model that returns output of any length.
+`formal/broken/TimeBounded.lean` keeps `time_bounded` with a model that never times out.
+Lean rejects each of those ten files.
+
+`formal/FrontDoor.tla` is the Temporal Logic of Actions model of one invocation.
+The invocation dispatches once or serves up to three messages.
+The model bounds output and running time at 2.
+`formal/FrontDoor.cfg` satisfies `TypeOK`, `OnlyKnownDispatch`, `ArgsKept`, `StatusKept`, `OnlyListedRuns`, `NoArgumentsRun`, `OpenBeforeRun`, `ListedRuns`, `FrameCapped`, `OutputCapped` and `TimeCapped`.
+That run generates 617 states, finds 197 distinct states, and reaches depth 11.
+`formal/FrontDoor-broken-tool.cfg` sets `CheckTool` false and violates `OnlyKnownDispatch`.
+`formal/FrontDoor-broken-args.cfg` sets `KeepArgs` false and violates `ArgsKept`.
+`formal/FrontDoor-broken-status.cfg` sets `KeepStatus` false and violates `StatusKept`.
+`formal/FrontDoor-broken-list.cfg` sets `CheckList` false and violates `OnlyListedRuns`.
+`formal/FrontDoor-broken-extra.cfg` sets `CheckArgs` false and violates `NoArgumentsRun`.
+`formal/FrontDoor-broken-open.cfg` sets `CheckOpen` false and violates `OpenBeforeRun`.
+`formal/FrontDoor-broken-listed.cfg` sets `RunListed` false and violates `ListedRuns`.
+`formal/FrontDoor-broken-frame.cfg` sets `CapFrame` false and violates `FrameCapped`.
+`formal/FrontDoor-broken-output.cfg` sets `CapOutput` false and violates `OutputCapped`.
+`formal/FrontDoor-broken-time.cfg` sets `CapTime` false and violates `TimeCapped`.
+`formal/FrontDoor-broken-type.cfg` sets `LoseType` true and violates `TypeOK`.

@@ -1,0 +1,137 @@
+#+TITLE: The stackhands command
+#+OPTIONS: toc:nil todo:nil num:nil author:nil title:nil
+#+STARTUP: content
+
+* The stackhands command
+
+=stackhands= is one program in front of five stackhands tools.
+It runs a tool with the arguments that follow the tool's name, or serves a fixed list of read-only commands over the Model Context Protocol (MCP).
+The tools themselves are separate programs and must be installed on =PATH=.
+
+** Build
+
+#+begin_src sh
+zig build stackhands -Doptimize=safe
+#+end_src
+
+The step writes a statically linked binary to =zig-out/bin/stackhands=.
+=zig build stackhands-test= runs the tests of that binary.
+=zig build test= runs those tests with the library tests.
+
+** Synopsis
+
+#+begin_example
+stackhands TOOL [ARGS...]
+stackhands mcp
+stackhands --help
+stackhands --version
+#+end_example
+
+=TOOL= is =eb-local=, =eb-pipeline=, =eb-staged-rebuild=, =eessi-arch-guard= or =eb-keep-logs=.
+=-h= is the same as =--help=.
+=--version= prints =stackhands 0.1.0=.
+Arguments after =--help= or =--version= are ignored.
+
+** Dispatch
+
+=stackhands= looks for =TOOL= in the entries of =PATH= that start with =/=.
+It skips an entry whose file is the running =stackhands= binary when =/proc/self/exe= can be read.
+It then replaces its own process with the tool's file through =execve=.
+=stackhands= starts no shell.
+
+- The tool receives =TOOL= as its first argument and =ARGS= unchanged after it.
+- The environment, the working directory and the open descriptors that =execve= keeps stay as they were.
+- Ignored signals, the signal mask and the stack limit stay as they were.
+- The exit status, or the signal that ends the tool, is what the caller of =stackhands= sees.
+
+If =execve= fails for the tool, =stackhands= exits 127 for =ENOENT= and 126 for any other error.
+
+** Exit status
+
+| Status | Meaning                                                                                                                 |
+|--------+-------------------------------------------------------------------------------------------------------------------------|
+| 0      | =--help= or =--version= was printed, or =mcp= reached the end of its input outside a line                               |
+| 1      | Writing =--help= or =--version= failed, or =mcp= stopped on a read, write or memory error or on an unfinished last line |
+| 2      | No argument, an unknown =TOOL=, an argument after =mcp=, or no memory before dispatch or before =mcp= starts            |
+| 126    | =execve= failed with another error                                                                                      |
+| 127    | =TOOL= was not found on =PATH=, or =execve= returned =ENOENT=                                                           |
+
+After a successful =execve= the status is the tool's own.
+
+** MCP server
+
+=stackhands mcp= reads one JSON-RPC 2.0 message per line on stdin and writes one reply per line on stdout.
+It answers one message at a time.
+
+| Method       | Answer                                                                      |
+|--------------+-----------------------------------------------------------------------------|
+| =initialize= | Opens the session. =protocolVersion= is required                            |
+| =ping=       | An empty result, also before =initialize=                                   |
+| =tools/list= | The commands below, each with an empty input schema and =readOnlyHint= true |
+| =tools/call= | Runs one of the commands below                                              |
+
+The accepted protocol versions are =2025-11-25=, =2025-06-18= and =2024-11-05=.
+Any other requested version gets =2025-11-25=.
+A blank line and a valid message without =id= get no reply and run nothing.
+An =id= is a string or an integer.
+
+** Commands served over MCP
+
+| Name                            | Command                           | Reads                                                                               |
+|---------------------------------+-----------------------------------+-------------------------------------------------------------------------------------|
+| =eb-local_readiness=            | =eb-local readiness=              | The mount table, =MODULEPATH= and the environment                                   |
+| =eb-local_profiles=             | =eb-local profiles=               | The eb-local configuration files                                                    |
+| =eb-pipeline_schema=            | =eb-pipeline schema=              | Nothing                                                                             |
+| =eb-pipeline_targets=           | =eb-pipeline targets=             | The site file that =EB_PIPELINE_SITE= names                                         |
+| =eb-staged-rebuild_status=      | =eb-staged-rebuild status=        | The journals under =EB_STAGED_REBUILD_STATE_ROOT=                                   |
+| =eb-staged-rebuild_list=        | =eb-staged-rebuild list=          | The journals under =EB_STAGED_REBUILD_STATE_ROOT= and the generations still on disk |
+| =eessi-arch-guard_check-mount=  | =eessi-arch-guard --check-mount=  | The mount table and =MODULEPATH=                                                    |
+| =eessi-arch-guard_check-config= | =eessi-arch-guard --check-config= | The default eessi-arch-guard configuration file                                     |
+| =eb-keep-logs_why=              | =eb-keep-logs why --latest=       | The newest run under the working directory                                          |
+| =eb-keep-logs_failures=         | =eb-keep-logs failures=           | The runs under the working directory                                                |
+
+Each command has fixed arguments.
+=tools/call= accepts the parameters =name=, =arguments= and =_meta=.
+=arguments= is absent or an empty object, and =_meta= is ignored.
+The server takes no path, option or argument from the client.
+
+The command runs in a new session with stdin on =/dev/null=.
+It inherits the working directory and the environment of the server, except =EB_LOCAL_EESSI_EXTEND=.
+A value of that variable other than empty or 0 makes every argument of =eb-local= an EasyBuild argument.
+Start the server with the variables and in the directory that the commands need.
+
+** Results
+
+A result has one text item.
+The text is the command's stdout followed by its stderr.
+When both have content and stdout ends in a byte other than a newline, a newline goes between them.
+Bytes that are not UTF-8 become the replacement character.
+
+=isError= is true in these cases:
+
+- A nonzero exit or a signal ends the text with =TOOL exited with status N=, where N is the exit code, or 128 plus the signal number.
+- The tool was not found on =PATH=, or running it failed, for example because it could not be started or its status was lost.
+- Past an output limit or the time limit, the text is a message about that limit in place of the output.
+
+** Limits
+
+| Limit                            | Value  | Past the limit                                    |
+|----------------------------------+--------+---------------------------------------------------|
+| One message, without its newline | 64 KiB | Error -32600, and the server reads the next line  |
+| stdout of one command            | 1 MiB  | The command is stopped and the result is an error |
+| stderr of one command            | 64 KiB | The result is an error once the command ends      |
+| Running time of one command      | 30 s   | The command is stopped and the result is an error |
+
+A stopped command's process group gets =SIGTERM=, and =SIGKILL= when the command is still running 2 seconds later.
+When the command ends, the rest of its process group is killed.
+=SIGINT=, =SIGTERM= or =SIGHUP= to the server kills the running command's process group, unless the server started with that signal ignored.
+
+** Protocol errors
+
+| Code   | Cause                                                                                                                                                                                                |
+|--------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| -32700 | The JSON parser refuses the line, for example for invalid JSON or a repeated key                                                                                                                     |
+| -32600 | The line is too long, is not a JSON-RPC 2.0 request, has an invalid =id=, or repeats =initialize=                                                                                                    |
+| -32601 | Unknown method                                                                                                                                                                                       |
+| -32602 | =params= has a type other than object, =protocolVersion= or =name= is missing or not a string, the name is not listed, a parameter is unknown, or =arguments= is anything other than an empty object |
+| -32002 | =tools/list= or =tools/call= before =initialize=                                                                                                                                                     |

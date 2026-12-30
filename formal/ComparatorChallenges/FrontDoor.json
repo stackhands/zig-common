@@ -1,0 +1,23 @@
+{
+  "challenge_module": "ComparatorChallenges.FrontDoor",
+  "solution_module": "FrontDoor",
+  "theorem_names": [
+    "FrontDoor.only_known_tools_dispatch",
+    "FrontDoor.args_pass_through",
+    "FrontDoor.status_passes_through",
+    "FrontDoor.unlisted_call_refused",
+    "FrontDoor.arguments_refused",
+    "FrontDoor.closed_session_refused",
+    "FrontDoor.listed_call_runs",
+    "FrontDoor.frame_bounded",
+    "FrontDoor.output_bounded",
+    "FrontDoor.time_bounded"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

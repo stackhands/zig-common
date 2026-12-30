@@ -170,7 +170,8 @@ pub fn build(b: *std.Build) void {
     const tests = b.addTest(.{ .root_module = mod });
     const run_tests = b.addRunArtifact(tests);
     run_tests.step.dependOn(&corpus_run.step);
-    b.step("test", "Run the library tests").dependOn(&run_tests.step);
+    const test_step = b.step("test", "Run the library tests");
+    test_step.dependOn(&run_tests.step);
 
     // Debug mode in Zig 0.17.1 can stop the fuzzer with "pcs_len was zero",
     // so the fuzz tests are compiled in safe optimization.
@@ -281,6 +282,47 @@ pub fn build(b: *std.Build) void {
     });
     const install_where = b.addInstallArtifact(where_exe, .{});
     b.step("eb-where", "Build the standalone static eb-where CLI binary").dependOn(&install_where.step);
+
+    // Standalone static stackhands program. With a stack size of 0 the Zig
+    // startup code leaves RLIMIT_STACK as it is before dispatch.
+    const door_mod = b.createModule(.{
+        .root_source_file = b.path("src/stackhands.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    door_mod.addOptions("zig_common_options", options);
+    const door_exe = b.addExecutable(.{
+        .name = "stackhands",
+        .root_module = door_mod,
+        .linkage = .static,
+    });
+    door_exe.stack_size = 0;
+    const install_door = b.addInstallArtifact(door_exe, .{});
+    b.step("stackhands", "Build the standalone static stackhands CLI binary").dependOn(&install_door.step);
+
+    const door_double_mod = b.createModule(.{
+        .root_source_file = b.path("src/frontdoor_double.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    door_double_mod.addOptions("zig_common_options", options);
+    const door_double = b.addExecutable(.{ .name = "frontdoor-double", .root_module = door_double_mod, .linkage = .static });
+    door_double.stack_size = 0;
+    const door_paths = b.addOptions();
+    door_paths.addOptionPath("bin", door_exe.getEmittedBin());
+    door_paths.addOptionPath("double", door_double.getEmittedBin());
+    const door_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/frontdoor_cli_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    door_test_mod.addOptions("zig_common_options", options);
+    door_test_mod.addOptions("frontdoor_paths", door_paths);
+    const run_door_tests = b.addRunArtifact(b.addTest(.{ .root_module = door_test_mod }));
+    run_door_tests.setCwd(b.path("."));
+    run_door_tests.has_side_effects = true;
+    test_step.dependOn(&run_door_tests.step);
+    b.step("stackhands-test", "Run the tests of the built stackhands binary").dependOn(&run_door_tests.step);
 
     // The TOML 1.0 parity probe, whose output tests/test_toml_parity.py
     // compares against Python's stdlib `tomllib`.
@@ -448,6 +490,29 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds.tla", "formal/FuzzSeeds-broken-content.cfg", ".zig-cache/tlc-fuzz-seeds-content", 12, "Invariant BinaryContentRefused is violated");
     addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds.tla", "formal/FuzzSeeds-broken-gate.cfg", ".zig-cache/tlc-fuzz-seeds-gate", 12, "Invariant TestsAfterCleanCorpus is violated");
     addSpecTlc(b, formal, tla_jar, "formal/FuzzSeeds.tla", "formal/FuzzSeeds-broken-type.cfg", ".zig-cache/tlc-fuzz-seeds-type", 12, "Invariant TypeOK is violated");
+    addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "FrontDoor.lean");
+    addLeanFile(b, formal, &lean_pin.step, "broken/OnlyKnownToolsDispatch.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/ArgsPassThrough.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/StatusPassesThrough.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/UnlistedCallRefused.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/ArgumentsRefused.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/ClosedSessionRefused.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/ListedCallRuns.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/FrameBounded.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/OutputBounded.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/TimeBounded.lean", true);
+    addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor.cfg", ".zig-cache/tlc-frontdoor", 0, "Model checking completed. No error has been found.");
+    addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor-broken-tool.cfg", ".zig-cache/tlc-frontdoor-tool", 12, "Invariant OnlyKnownDispatch is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor-broken-args.cfg", ".zig-cache/tlc-frontdoor-args", 12, "Invariant ArgsKept is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor-broken-status.cfg", ".zig-cache/tlc-frontdoor-status", 12, "Invariant StatusKept is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor-broken-list.cfg", ".zig-cache/tlc-frontdoor-list", 12, "Invariant OnlyListedRuns is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor-broken-extra.cfg", ".zig-cache/tlc-frontdoor-extra", 12, "Invariant NoArgumentsRun is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor-broken-open.cfg", ".zig-cache/tlc-frontdoor-open", 12, "Invariant OpenBeforeRun is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor-broken-listed.cfg", ".zig-cache/tlc-frontdoor-listed", 12, "Invariant ListedRuns is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor-broken-frame.cfg", ".zig-cache/tlc-frontdoor-frame", 12, "Invariant FrameCapped is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor-broken-output.cfg", ".zig-cache/tlc-frontdoor-output", 12, "Invariant OutputCapped is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor-broken-time.cfg", ".zig-cache/tlc-frontdoor-time", 12, "Invariant TimeCapped is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor-broken-type.cfg", ".zig-cache/tlc-frontdoor-type", 12, "Invariant TypeOK is violated");
 
     const comparator_mode = b.option([]const u8, "comparator-mode", "auto, comparator or fallback") orelse "auto";
     const comparator_mod = b.createModule(.{
