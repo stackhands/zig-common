@@ -315,7 +315,7 @@ pub fn build(b: *std.Build) void {
     addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "InventoryBuffer.lean");
     addLeanFile(b, formal, &lean_pin.step, "broken/RecordedNameStays.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/OneBuffer.lean", true);
-    addSwapLean(b, formal, &lean_pin.step, "SwapDirectories.lean", false);
+    addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "SwapDirectories.lean");
     addSwapLean(b, formal, &lean_pin.step, "broken/IdNeedsDevice.lean", true);
     addSwapLean(b, formal, &lean_pin.step, "broken/LandedPair.lean", true);
     addSwapLean(b, formal, &lean_pin.step, "broken/ForeignPair.lean", true);
@@ -380,7 +380,7 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/HeldOpen.tla", "formal/HeldOpen-broken-symlink.cfg", ".zig-cache/tlc-held-symlink", 12, "Invariant SymlinkRefused is violated");
     addSpecTlc(b, formal, tla_jar, "formal/ModeOrder.tla", "formal/ModeOrder.cfg", ".zig-cache/tlc-mode-order", 0, "Model checking completed. No error has been found.");
     addSpecTlc(b, formal, tla_jar, "formal/ModeOrder.tla", "formal/ModeOrder-broken-order.cfg", ".zig-cache/tlc-mode-order-broken", 12, "Invariant ModeKept is violated");
-    addLeanFile(b, formal, &lean_pin.step, "IntentOpen.lean", false);
+    addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "IntentOpen.lean");
     addLeanFile(b, formal, &lean_pin.step, "broken/IntentOpenBlocked.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/IntentOpenReturns.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/IntentOpenAccepted.lean", true);
