@@ -46,7 +46,7 @@ fn words(a: Allocator, s: []const u8) ![]const []const u8 {
     return out.items;
 }
 
-const Row = struct { device: []const u8, root: []const u8, target: []const u8 };
+const Row = struct { device: []const u8, root: []const u8, target: []const u8, super_options: ?[]const u8 };
 
 fn rowsReference(a: Allocator, text: []const u8) ![]const Row {
     var out: std.ArrayList(Row) = .empty;
@@ -62,6 +62,7 @@ fn rowsReference(a: Allocator, text: []const u8) ![]const Row {
             .device = head[2],
             .root = try unescapeReference(a, head[3]),
             .target = try unescapeReference(a, head[4]),
+            .super_options = if (tail.len >= 3) tail[2] else null,
         });
     }
     return out.items;
@@ -108,6 +109,11 @@ fn checkLookup(a: Allocator, list: []const mountinfo.Entry, path: []const u8) !v
     try testing.expectEqualStrings(want.device, found.mount.device);
     try testing.expectEqualStrings(want.root, found.mount.root);
     try testing.expectEqualStrings(want.target, found.mount.target);
+    if (want.super_options) |ws| {
+        try testing.expectEqualStrings(ws, found.mount.super_options orelse return error.TestUnexpectedResult);
+    } else {
+        try testing.expect(found.mount.super_options == null);
+    }
     var end = want.root.len;
     while (end > 0 and want.root[end - 1] == '/') end -= 1;
     var expected: std.ArrayList(u8) = .empty;
@@ -128,6 +134,11 @@ fn checkTable(a: Allocator, table: []const u8, path: []const u8) !void {
         try testing.expectEqualStrings(row.device, e.device);
         try testing.expectEqualStrings(row.root, e.root);
         try testing.expectEqualStrings(row.target, e.target);
+        if (row.super_options) |rs| {
+            try testing.expectEqualStrings(rs, e.super_options orelse return error.TestUnexpectedResult);
+        } else {
+            try testing.expect(e.super_options == null);
+        }
     }
     try checkLookup(a, list, path);
 }

@@ -6,7 +6,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 /// One mount entry. `options` is null when the line has no sixth field before
-/// the ` - ` separator.
+/// the ` - ` separator; `super_options` is null when the line has no third
+/// field after it.
 pub const Entry = struct {
     mount_id: u64 = 0,
     /// The `major:minor` device number as written, or empty in an `Entry`
@@ -17,6 +18,9 @@ pub const Entry = struct {
     options: ?[]const u8,
     fstype: []const u8,
     source: []const u8,
+    /// Per-superblock mount options (the third field after ` - `), kept as
+    /// written, or null when absent or omitted in a constructed `Entry`.
+    super_options: ?[]const u8 = null,
 };
 
 /// Decode kernel `\ooo` octal escapes (three octal digits, the first at most
@@ -75,6 +79,7 @@ pub fn entries(a: Allocator, text: []const u8) Allocator.Error![]const Entry {
         var tail = std.mem.tokenizeScalar(u8, line[sep + 3 ..], ' ');
         const fstype = tail.next() orelse continue;
         const source = tail.next() orelse continue;
+        const super_options = tail.next();
         try list.append(a, .{
             .mount_id = std.fmt.parseInt(u64, fields[0], 10) catch 0,
             .device = fields[2],
@@ -83,6 +88,7 @@ pub fn entries(a: Allocator, text: []const u8) Allocator.Error![]const Entry {
             .options = if (n >= 6) fields[5] else null,
             .fstype = fstype,
             .source = try unescape(a, source),
+            .super_options = super_options,
         });
     }
     return list.items;
@@ -329,6 +335,33 @@ test "entries keeps the device field as written" {
     try std.testing.expectEqualStrings("259:65535", findById(list, 41).?.device);
     const built: Entry = .{ .root = "/", .target = "/", .options = null, .fstype = "tmpfs", .source = "tmpfs" };
     try std.testing.expectEqualStrings("", built.device);
+    try std.testing.expect(built.super_options == null);
+}
+
+test "entries keeps per-superblock options as written" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text =
+        \\29 1 0:26 /@ / rw,noatime shared:1 - btrfs /dev/mapper/cryptroot rw,compress=zstd:3,ssd,discard=async,space_cache=v2,user_subvol_rm_allowed,subvolid=256,subvol=/@
+        \\30 29 0:27 / /bare rw - tmpfs tmpfs
+        \\
+    ;
+    const list = try entries(a, text);
+    try std.testing.expectEqual(@as(usize, 2), list.len);
+    try std.testing.expectEqualStrings(
+        "rw,compress=zstd:3,ssd,discard=async,space_cache=v2,user_subvol_rm_allowed,subvolid=256,subvol=/@",
+        list[0].super_options.?,
+    );
+    try std.testing.expect(list[1].super_options == null);
+    try std.testing.expectEqualStrings(
+        list[0].super_options.?,
+        holdingMount(list, "/etc/fstab").?.super_options.?,
+    );
+    try std.testing.expectEqualStrings(
+        list[0].super_options.?,
+        findById(list, 29).?.super_options.?,
+    );
 }
 
 fn expectDevicePath(list: []const Entry, path: []const u8, device: []const u8, want: []const u8) !void {
