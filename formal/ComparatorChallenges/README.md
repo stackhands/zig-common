@@ -13,10 +13,11 @@
 `formal/ComparatorChallenges/TreeBufferModel.lean` is the vocabulary of `formal/TreeBuffer.lean`.
 `formal/ComparatorChallenges/FrontDoorModel.lean` is the vocabulary of `formal/FrontDoor.lean`.
 `formal/ComparatorChallenges/MountInfoModel.lean` is the vocabulary of `formal/MountInfo.lean`.
+`formal/ComparatorChallenges/ChallengeDiscoveryModel.lean` is the vocabulary of `formal/ChallengeDiscovery.lean`.
 Each challenge module imports its vocabulary and states its theorems with `sorry`.
 `formal/FuzzInputs.lean` imports `formal/ComparatorChallenges/Model.lean`.
 It is the solution module of `Gzip.lean`, `Paths.lean` and `FuzzStep.lean`.
-`formal/FsyncDir.lean`, `formal/DeferredSeal.lean`, `formal/ModeOrder.lean`, `formal/HeldOpen.lean`, `formal/FuzzSeeds.lean`, `formal/InventoryBuffer.lean`, `formal/RecoverBuffer.lean`, `formal/IntentOpen.lean`, `formal/SwapDirectories.lean`, `formal/TreeBuffer.lean`, `formal/FrontDoor.lean` and `formal/MountInfo.lean` import their own vocabulary modules.
+`formal/FsyncDir.lean`, `formal/DeferredSeal.lean`, `formal/ModeOrder.lean`, `formal/HeldOpen.lean`, `formal/FuzzSeeds.lean`, `formal/InventoryBuffer.lean`, `formal/RecoverBuffer.lean`, `formal/IntentOpen.lean`, `formal/SwapDirectories.lean`, `formal/TreeBuffer.lean`, `formal/FrontDoor.lean`, `formal/MountInfo.lean` and `formal/ChallengeDiscovery.lean` import their own vocabulary modules.
 Each of them is the solution module of the challenge module with the same name.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems and that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
@@ -37,8 +38,15 @@ Each of them is the solution module of the challenge module with the same name.
 | `TreeBuffer.lean` | `copied_name_ignores_refill`, `copied_handle_ignores_buffer`, `one_buffer_is_reused`, `fresh_buffer_adds_one`, `map_read_copied`, `copied_walk_survives_refill`, `record_copied_stays`, `record_copied_all`, `copied_walk_keeps_name`, `copied_walk_one_buffer`, `borrowed_walk_loses_name`, `child_buffer_is_second`, `rec_len_is_224`, `dot_records_are_24`, `fit_is_292`, `first_batch_bytes`, `second_batch_bytes`, `record_bytes_are_71728`, `names_need_a_refill`, `raw_names_fit_without_headers` |
 | `FrontDoor.lean` | `only_known_tools_dispatch`, `args_pass_through`, `status_passes_through`, `unlisted_call_refused`, `arguments_refused`, `closed_session_refused`, `listed_call_runs`, `frame_bounded`, `output_bounded`, `time_bounded` |
 | `MountInfo.lean` | `octal_escape_decodes`, `high_byte_survives`, `bad_escape_stays`, `device_kept`, `unseparated_line_skipped`, `deepest_mount_wins`, `later_equal_mount_wins`, `device_path_joins_root`, `device_path_resolves_up`, `uncovered_path_is_none` |
+| `ChallengeDiscovery.lean` | `every_json_found`, `other_entries_skipped`, `found_in_name_order`, `empty_set_refused`, `unnamed_challenge_refused`, `checked_equals_found`, `build_before_check` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
+`formal/comparator_check.zig` discovers its challenges from the JSON files in `formal/ComparatorChallenges/`.
+It takes every `*.json` file directly in `formal/ComparatorChallenges/`, in the byte order of the file names, and skips names that start with a dot.
+It fails when that directory is missing or has no such file.
+The check also fails when no JSON file names one of the challenge modules as its `challenge_module`.
+Every `*.lean` file directly in that directory is a challenge module, except vocabulary files, whose names end in `Model.lean`.
+A new challenge therefore needs no edit to `formal/comparator_check.zig`.
 
 ## Run the check
 
@@ -47,6 +55,7 @@ zig build comparator
 ```
 
 `zig build formal` runs the same check.
+In both modes, the check builds the challenge module and the solution module of each challenge with `lake build` before it checks that challenge.
 Lake has no build lock, so `zig build formal` runs that check first and then each `lake lean` solution check, one at a time.
 
 Install `comparator`, `landrun` and `lean4export` on `PATH` to use Comparator.
@@ -63,8 +72,7 @@ lake env comparator ComparatorChallenges/Gzip.json
 ## Fallback
 
 When Comparator is absent from `PATH`, `formal/comparator_check.zig` uses a fallback.
-The fallback builds both modules with `lake build`.
-It then exports each challenged theorem from the challenge module and from the solution module with `formal/ExportStatement.lean`.
+The fallback exports each challenged theorem from the challenge module and from the solution module with `formal/ExportStatement.lean`.
 The export holds the theorem's type, the declarations that type uses, and the axioms its proof uses.
 The fallback compares the two statements line by line and refuses any axiom outside the permitted list.
 The exports are written to `.zig-cache/comparator-fallback/`.
@@ -74,3 +82,8 @@ The exports are written to `.zig-cache/comparator-fallback/`.
 
 The fallback trusts the Lean kernel that built the solution.
 Comparator is the stronger check and is used whenever it is installed.
+
+## Shared checker
+
+`formal/comparator_check.zig` in this repository is the canonical copy of the checker.
+Another stackhands repository that shares this checker is meant to copy `formal/comparator_check.zig` unchanged and to record its SHA-256 beside the copy.

@@ -532,6 +532,22 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-later.cfg", ".zig-cache/tlc-mountinfo-later", 12, "Invariant LaterChosen is violated");
     addSpecTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-root.cfg", ".zig-cache/tlc-mountinfo-root", 12, "Invariant RootJoined is violated");
     addSpecTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-type.cfg", ".zig-cache/tlc-mountinfo-type", 12, "Invariant TypeOK is violated");
+    addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "ChallengeDiscovery.lean");
+    addLeanFile(b, formal, &lean_pin.step, "broken/EveryJsonFound.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/OtherEntriesSkipped.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/FoundInNameOrder.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/EmptySetRefused.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/UnnamedChallengeRefused.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/CheckedEqualsFound.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/BuildBeforeCheck.lean", true);
+    addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery.cfg", ".zig-cache/tlc-challengediscovery", 0, "Model checking completed. No error has been found.");
+    addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-broken-found.cfg", ".zig-cache/tlc-challengediscovery-found", 12, "Invariant EveryChallengeFound is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-broken-others.cfg", ".zig-cache/tlc-challengediscovery-others", 12, "Invariant OnlyChallengesFound is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-broken-empty.cfg", ".zig-cache/tlc-challengediscovery-empty", 12, "Invariant EmptyRefused is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-broken-orphan.cfg", ".zig-cache/tlc-challengediscovery-orphan", 12, "Invariant OrphanRefused is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-broken-checked.cfg", ".zig-cache/tlc-challengediscovery-checked", 12, "Invariant CheckedEqualsDisk is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-broken-build.cfg", ".zig-cache/tlc-challengediscovery-build", 12, "Invariant BuiltBeforeCheck is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-broken-type.cfg", ".zig-cache/tlc-challengediscovery-type", 12, "Invariant TypeOK is violated");
 
     const comparator_mode = b.option([]const u8, "comparator-mode", "auto, comparator or fallback") orelse "auto";
     const comparator_mod = b.createModule(.{

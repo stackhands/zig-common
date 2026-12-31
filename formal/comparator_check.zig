@@ -3,27 +3,23 @@
 //! Comparator runs when it is installed. Otherwise the fallback exports
 //! the challenge and the solution with `ExportStatement.lean` and compares
 //! the exported statements and the axioms the solution uses.
+//! The challenges are the `*.json` files found in that directory.
 //! Run from `formal/`.
+//! The canonical copy of this file is `formal/comparator_check.zig` in
+//! stackhands/zig-common. Other repositories copy it unchanged.
 const std = @import("std");
 const Io = std.Io;
 
-const configs = [_][]const u8{
-    "ComparatorChallenges/Gzip.json",
-    "ComparatorChallenges/Paths.json",
-    "ComparatorChallenges/FuzzStep.json",
-    "ComparatorChallenges/FsyncDir.json",
-    "ComparatorChallenges/DeferredSeal.json",
-    "ComparatorChallenges/ModeOrder.json",
-    "ComparatorChallenges/HeldOpen.json",
-    "ComparatorChallenges/FuzzSeeds.json",
-    "ComparatorChallenges/InventoryBuffer.json",
-    "ComparatorChallenges/RecoverBuffer.json",
-    "ComparatorChallenges/IntentOpen.json",
-    "ComparatorChallenges/SwapDirectories.json",
-    "ComparatorChallenges/TreeBuffer.json",
-    "ComparatorChallenges/FrontDoor.json",
-    "ComparatorChallenges/MountInfo.json",
-};
+/// A challenge file is a `*.json` name in `ComparatorChallenges/`, which is `formal/ComparatorChallenges/` when the working directory is `formal/`.
+fn challengeJson(name: []const u8) bool {
+    return name.len > ".json".len and std.mem.endsWith(u8, name, ".json") and name[0] != '.';
+}
+
+/// A challenge module is a `*.lean` name in `ComparatorChallenges/`.
+/// Vocabulary modules end in `Model.lean` and are not challenges.
+fn challengeLean(name: []const u8) bool {
+    return name.len > ".lean".len and std.mem.endsWith(u8, name, ".lean") and name[0] != '.' and !std.mem.endsWith(u8, name, "Model.lean");
+}
 
 const permitted = [_][]const u8{ "propext", "Quot.sound", "Classical.choice" };
 
@@ -164,6 +160,67 @@ fn runFallback(ctx: Ctx, cfg: Config, index: usize) !void {
     std.debug.print("comparator-check: fallback accepted {s} against {s}\n", .{ cfg.solution_module, cfg.challenge_module });
 }
 
+/// Every `ComparatorChallenges/*.json`, sorted by file name.
+/// The build sets the working directory to `formal/`, so the scan is `formal/ComparatorChallenges/*.json`.
+fn discoverChallenges(ctx: Ctx) ![]const []const u8 {
+    return challengePaths(ctx, "ComparatorChallenges");
+}
+
+/// Every name directly in `dir_path` that `wanted` accepts, sorted by name.
+/// Subdirectories are skipped.
+fn namesIn(ctx: Ctx, dir_path: []const u8, comptime wanted: fn ([]const u8) bool) ![]const []const u8 {
+    var dir = try Io.Dir.cwd().openDir(ctx.io, dir_path, .{ .iterate = true });
+    defer dir.close(ctx.io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(ctx.io)) |ent| {
+        if (!wanted(ent.name)) continue;
+        if (ent.kind == .directory) continue;
+        try names.append(ctx.gpa, try ctx.gpa.dupe(u8, ent.name));
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
+            return std.mem.lessThan(u8, lhs, rhs);
+        }
+    }.less);
+    return names.items;
+}
+
+/// Every challenge `*.json` directly in `dir_path`, sorted by file name.
+/// An empty result is `error.MissingChallenge`.
+fn challengePaths(ctx: Ctx, dir_path: []const u8) ![]const []const u8 {
+    const names = try namesIn(ctx, dir_path, challengeJson);
+    if (names.len == 0) {
+        std.debug.print("comparator-check: formal/ComparatorChallenges holds no JSON challenge\n", .{});
+        return error.MissingChallenge;
+    }
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (names) |name| {
+        try paths.append(ctx.gpa, try std.fs.path.join(ctx.gpa, &.{ dir_path, name }));
+    }
+    return paths.items;
+}
+
+/// Refuse a challenge module in `dir_path` that no config names as its
+/// `challenge_module`, so that a lost JSON file fails the check.
+fn requireConfigs(ctx: Ctx, dir_path: []const u8, configs: []const Config) !void {
+    for (try namesIn(ctx, dir_path, challengeLean)) |name| {
+        const module = try std.fmt.allocPrint(ctx.gpa, "ComparatorChallenges.{s}", .{name[0 .. name.len - ".lean".len]});
+        const named = for (configs) |cfg| {
+            if (std.mem.eql(u8, cfg.challenge_module, module)) break true;
+        } else false;
+        if (!named) {
+            std.debug.print("comparator-check: no JSON challenge names {s}\n", .{module});
+            return error.MissingChallenge;
+        }
+    }
+}
+
+/// The `lake build` command for the two modules of one challenge.
+fn buildArgv(cfg: Config) [4][]const u8 {
+    return .{ "lake", "build", cfg.challenge_module, cfg.solution_module };
+}
+
 /// `comparator-check [auto|comparator|fallback]`.
 pub fn main(init: std.process.Init) !void {
     const ctx: Ctx = .{ .gpa = init.arena.allocator(), .io = init.io, .env = init.environ_map };
@@ -175,16 +232,20 @@ pub fn main(init: std.process.Init) !void {
     const named = ctx.env.get("COMPARATOR") orelse "comparator";
     const comparator = if (mode == .fallback) null else try findProgram(ctx, named);
     if (mode == .comparator and comparator == null) {
-        std.debug.print("comparator-check: {s} is not installed\n", .{named});
+        std.debug.print("comparator-check: {s} is absent from PATH\n", .{named});
         return error.ComparatorMissing;
     }
 
-    if (comparator == null) {
-        _ = try runChecked(ctx, &.{ "lake", "build", "FuzzInputs", "FsyncDir", "DeferredSeal", "ModeOrder", "HeldOpen", "FuzzSeeds", "InventoryBuffer", "RecoverBuffer", "IntentOpen", "SwapDirectories", "TreeBuffer", "FrontDoor", "MountInfo", "ComparatorChallenges" });
+    const paths = try discoverChallenges(ctx);
+    const configs = try ctx.gpa.alloc(Config, paths.len);
+    for (paths, configs) |path, *cfg| {
+        cfg.* = try readConfig(ctx, path);
+        try checkConfigAxioms(cfg.*);
     }
-    for (configs, 0..) |path, i| {
-        const cfg = try readConfig(ctx, path);
-        try checkConfigAxioms(cfg);
+    try requireConfigs(ctx, "ComparatorChallenges", configs);
+    for (paths, configs, 0..) |path, cfg, i| {
+        const argv = buildArgv(cfg);
+        _ = try runChecked(ctx, &argv);
         if (comparator) |c| {
             try runComparator(ctx, c, path);
         } else {
@@ -205,4 +266,69 @@ test "only propext, Quot.sound and Classical.choice are permitted" {
     try std.testing.expect(isPermitted("Quot.sound"));
     try std.testing.expect(isPermitted("Classical.choice"));
     try std.testing.expect(!isPermitted("sorryAx"));
+}
+
+test "a challenge file is a JSON name in ComparatorChallenges" {
+    try std.testing.expect(challengeJson("First.json"));
+    try std.testing.expect(!challengeJson("First.lean"));
+    try std.testing.expect(challengeJson("Second.json"));
+    try std.testing.expect(!challengeJson("Second.lean"));
+    try std.testing.expect(!challengeJson("README.md"));
+    try std.testing.expect(!challengeJson(".hidden.json"));
+    try std.testing.expect(!challengeJson(".json"));
+    try std.testing.expect(!challengeJson("json"));
+}
+
+test "challenge json files are discovered in name order and an empty set is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    const ctx: Ctx = .{ .gpa = a, .io = std.testing.io, .env = &env };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    try std.testing.expectError(error.FileNotFound, challengePaths(ctx, try std.fs.path.join(a, &.{ dir_path, "absent" })));
+    try std.testing.expectError(error.MissingChallenge, challengePaths(ctx, dir_path));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.json", .data = "{}\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.json", .data = "{}\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "skip.md", .data = "x\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".hidden.json", .data = "{}\n" });
+    try tmp.dir.createDirPath(std.testing.io, "dir.json");
+    const found = try challengePaths(ctx, dir_path);
+    try std.testing.expectEqual(@as(usize, 2), found.len);
+    try std.testing.expect(std.mem.endsWith(u8, found[0], "/a.json"));
+    try std.testing.expect(std.mem.endsWith(u8, found[1], "/b.json"));
+}
+
+test "a challenge module without a JSON challenge is refused" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    const ctx: Ctx = .{ .gpa = a, .io = std.testing.io, .env = &env };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path[0..]});
+    for ([_][]const u8{ "Model.lean", "FirstModel.lean", "First.json", "FirstPart.json", "First.lean", "README.md" }) |name| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "\n" });
+    }
+    const first: Config = .{ .challenge_module = "ComparatorChallenges.First", .solution_module = "Shared", .theorem_names = &.{}, .permitted_axioms = &.{} };
+    const part: Config = .{ .challenge_module = "ComparatorChallenges.FirstPart", .solution_module = "Shared", .theorem_names = &.{}, .permitted_axioms = &.{} };
+    try requireConfigs(ctx, dir_path, &.{first});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "FirstPart.lean", .data = "\n" });
+    try std.testing.expectError(error.MissingChallenge, requireConfigs(ctx, dir_path, &.{first}));
+    try requireConfigs(ctx, dir_path, &.{ first, part });
+}
+
+test "each challenge builds its own two modules" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const text =
+        \\{"challenge_module": "ComparatorChallenges.FirstPart", "solution_module": "Shared", "theorem_names": ["t"], "permitted_axioms": []}
+    ;
+    const cfg = try std.json.parseFromSliceLeaky(Config, arena.allocator(), text, .{});
+    const argv = buildArgv(cfg);
+    const want = [_][]const u8{ "lake", "build", "ComparatorChallenges.FirstPart", "Shared" };
+    for (want, argv) |w, g| try std.testing.expectEqualStrings(w, g);
 }

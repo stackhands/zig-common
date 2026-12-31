@@ -1,0 +1,41 @@
+import ComparatorChallenges.ChallengeDiscoveryModel
+
+/-
+  Trusted statements for ChallengeDiscovery.
+  The solution module ChallengeDiscovery proves these statements.
+-/
+
+namespace ChallengeDiscovery
+
+theorem every_json_found :
+    discover [⟨4, .json⟩, ⟨2, .json⟩, ⟨7, .json⟩] = some [2, 4, 7] := by
+  sorry
+
+theorem other_entries_skipped :
+    discover [⟨1, .hidden⟩, ⟨2, .folder⟩, ⟨3, .other⟩, ⟨4, .vocabulary⟩, ⟨5, .json⟩] = some [5] := by
+  sorry
+
+theorem found_in_name_order :
+    discover [⟨2, .json⟩, ⟨3, .json⟩, ⟨1, .json⟩] = discover [⟨1, .json⟩, ⟨3, .json⟩, ⟨2, .json⟩] ∧
+    discover [⟨3, .json⟩, ⟨1, .json⟩, ⟨2, .json⟩] = some [1, 2, 3] := by
+  sorry
+
+theorem empty_set_refused :
+    discover [] = none ∧ discover [⟨1, .other⟩, ⟨2, .vocabulary⟩] = none := by
+  sorry
+
+theorem unnamed_challenge_refused :
+    discover [⟨1, .json⟩, ⟨1, .challenge⟩, ⟨2, .challenge⟩] = none ∧
+    discover [⟨1, .json⟩, ⟨1, .challenge⟩, ⟨2, .vocabulary⟩] = some [1] := by
+  sorry
+
+theorem checked_equals_found :
+    (runAll sample).map checked = some [1, 2, 3] := by
+  sorry
+
+theorem build_before_check :
+    runAll [⟨2, .json⟩, ⟨1, .json⟩] = some [.build 1, .check 1, .build 2, .check 2] ∧
+    (runAll sample).map (builtFirst []) = some true := by
+  sorry
+
+end ChallengeDiscovery
