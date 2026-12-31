@@ -66,6 +66,27 @@ if (common.fsprofile.readLustreStripeFd(fd)) |stripe| {
 }
 #+end_src
 
+** Find where a path lies on its device
+
+=mountinfo.entries= parses the text of =/proc/self/mountinfo=.
+The =device= field of each entry is the =major:minor= number of its filesystem, kept as written.
+=mountinfo.devicePath= selects the mount with =holdingMount= and returns that mount with the location of the path on its device.
+The location is the =root= of that mount, without trailing slashes, followed by the part of the normalized path below the normalized =target=.
+A path equal to the mount point adds nothing after that root.
+An empty location becomes =/=.
+
+#+begin_src zig
+const list = try common.mountinfo.entries(arena, mountinfo_text);
+if (try common.mountinfo.devicePath(allocator, list, path)) |found| {
+    defer allocator.free(found.path);
+    // found.mount.device names the device and found.path the location on it.
+}
+#+end_src
+
+The lookup resolves dot and dot-dot components in the text of the path and follows no symbolic link.
+Resolve symbolic links first, for example with =fsx.realpath=, when the path may pass through one.
+=devicePath= returns =null= for a relative path, for a path that no entry covers, and when the normalized path grows past 4096 bytes.
+
 ** Related
 
 - [[file:../explanation/filesystem-profiles.org][Per-filesystem Linux profiling and metadata scaling]]

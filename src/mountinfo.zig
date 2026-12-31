@@ -9,6 +9,9 @@ const Allocator = std.mem.Allocator;
 /// the ` - ` separator.
 pub const Entry = struct {
     mount_id: u64 = 0,
+    /// The `major:minor` device number as written, or empty in an `Entry`
+    /// built without one.
+    device: []const u8 = "",
     root: []const u8,
     target: []const u8,
     options: ?[]const u8,
@@ -74,6 +77,7 @@ pub fn entries(a: Allocator, text: []const u8) Allocator.Error![]const Entry {
         const source = tail.next() orelse continue;
         try list.append(a, .{
             .mount_id = std.fmt.parseInt(u64, fields[0], 10) catch 0,
+            .device = fields[2],
             .root = try unescape(a, fields[3]),
             .target = try unescape(a, fields[4]),
             .options = if (n >= 6) fields[5] else null,
@@ -150,6 +154,45 @@ pub fn holdingMount(list: []const Entry, path: []const u8) ?Entry {
         }
     }
     return best;
+}
+
+/// Where a path lies on the device of the mount that covers it.
+pub const DevicePath = struct {
+    /// The mount entry that `holdingMount` selects for the path.
+    mount: Entry,
+    /// The location on the mount's device. The caller owns this slice.
+    path: []u8,
+};
+
+/// Return the mount that `holdingMount` selects for `path` and the location
+/// of `path` on that mount's device.
+/// Returns null for a relative path, a path that no entry covers, and a
+/// normalized path past 4096 bytes.
+/// The location is the mount's `root` without trailing slashes, followed by
+/// the part of the normalized `path` below the normalized `target`.
+/// A path equal to that target adds nothing after `root`.
+/// An empty location is returned as `/`.
+/// `root` is otherwise kept as written, so a root such as `net:[4026531840]`
+/// or `/gone//deleted` stays in the result.
+/// The caller owns the returned `path`.
+pub fn devicePath(a: Allocator, list: []const Entry, path: []const u8) Allocator.Error!?DevicePath {
+    const held = holdingMount(list, path) orelse return null;
+    var pbuf: [norm_cap]u8 = undefined;
+    var tbuf: [norm_cap]u8 = undefined;
+    const np = normalizeAbs(path, &pbuf) orelse unreachable;
+    const nt = normalizeAbs(held.target, &tbuf) orelse unreachable;
+    const below: []const u8 = if (np.len == nt.len)
+        ""
+    else if (nt.len == 1)
+        np
+    else
+        np[nt.len..];
+    const root = std.mem.trimEnd(u8, held.root, "/");
+    const joined = if (root.len == 0 and below.len == 0)
+        try a.dupe(u8, "/")
+    else
+        try std.mem.concat(a, u8, &.{ root, below });
+    return .{ .mount = held, .path = joined };
 }
 
 /// Return the mount entry whose `mount_id` equals `mnt_id` (matching
@@ -246,4 +289,159 @@ test "fuzz mountinfo entries" {
             }
         }
     }.run, .{});
+}
+
+test "unescape keeps a plain string, a doubled backslash and a full buffer" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain: []const u8 = "fuse";
+    const same = try unescape(a, plain);
+    try std.testing.expectEqualStrings("fuse", same);
+    try std.testing.expect(plain.ptr == same.ptr);
+    try std.testing.expectEqualStrings("\\ ", try unescape(a, "\\\\040"));
+    var small: [1]u8 = undefined;
+    try std.testing.expect(unescapeInto("\\040\\040", &small) == null);
+    var room: [4]u8 = undefined;
+    try std.testing.expectEqualStrings(" ", unescapeInto("\\040", &room).?);
+    try std.testing.expectEqualStrings("a b", unescapeInto("a\\040b", &room).?);
+}
+
+test "entries keeps the device field as written" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text =
+        \\22 1 8:1 / / rw - ext4 /dev/sda1 rw
+        \\40 22 0:52 /data /apps rw shared:3 - nfs4 server:/export rw
+        \\41 22 259:65535 / /five - tmpfs tmpfs rw
+        \\42 22 0\0727 / /odd rw - tmpfs tmpfs rw
+        \\43 22 0:9 / /no-separator rw tmpfs tmpfs rw
+        \\
+    ;
+    const list = try entries(a, text);
+    try std.testing.expectEqual(@as(usize, 4), list.len);
+    try std.testing.expectEqualStrings("8:1", list[0].device);
+    try std.testing.expectEqualStrings("0:52", list[1].device);
+    try std.testing.expectEqualStrings("259:65535", list[2].device);
+    try std.testing.expectEqualStrings("0\\0727", list[3].device);
+    try std.testing.expectEqualStrings("0:52", holdingMount(list, "/apps/x").?.device);
+    try std.testing.expectEqualStrings("259:65535", findById(list, 41).?.device);
+    const built: Entry = .{ .root = "/", .target = "/", .options = null, .fstype = "tmpfs", .source = "tmpfs" };
+    try std.testing.expectEqualStrings("", built.device);
+}
+
+fn expectDevicePath(list: []const Entry, path: []const u8, device: []const u8, want: []const u8) !void {
+    const got = (try devicePath(std.testing.allocator, list, path)) orelse return error.TestUnexpectedResult;
+    defer std.testing.allocator.free(got.path);
+    try std.testing.expectEqualStrings(device, got.mount.device);
+    try std.testing.expectEqualStrings(want, got.path);
+}
+
+test "devicePath maps a path through the mount that covers it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const text =
+        \\22 1 8:1 / / rw - ext4 /dev/sda1 rw
+        \\40 22 0:52 /data /apps rw - nfs4 server:/export rw
+        \\41 22 0:52 /data/software/my\040tree /mnt/a\134b rw - nfs4 server:/export rw
+        \\42 22 0:60 / /over rw - tmpfs tmpfs rw
+        \\43 42 0:61 /top /over rw - tmpfs tmpfs rw
+        \\44 22 0:4 net:[4026531840] /run/netns/one rw - nsfs nsfs rw
+        \\45 22 0:62 /gone//deleted /stale rw - tmpfs tmpfs rw
+        \\46 22 0:63 /\377 /raw\377 rw - tmpfs tmpfs rw
+        \\
+    ;
+    const list = try entries(arena.allocator(), text);
+    try expectDevicePath(list, "/apps/software/my tree", "0:52", "/data/software/my tree");
+    try expectDevicePath(list, "/apps", "0:52", "/data");
+    try expectDevicePath(list, "/mnt/a\\b/x", "0:52", "/data/software/my tree/x");
+    try expectDevicePath(list, "/appsx", "8:1", "/appsx");
+    try expectDevicePath(list, "/", "8:1", "/");
+    try expectDevicePath(list, "/over/x", "0:61", "/top/x");
+    try expectDevicePath(list, "/run/netns/one", "0:4", "net:[4026531840]");
+    try expectDevicePath(list, "/stale/x", "0:62", "/gone//deleted/x");
+    try expectDevicePath(list, "/raw\xff/\xfe", "0:63", "/\xff/\xfe");
+    try std.testing.expect((try devicePath(std.testing.allocator, &.{}, "/etc")) == null);
+    try std.testing.expect((try devicePath(std.testing.allocator, list[1..2], "/etc")) == null);
+    try std.testing.expect((try devicePath(std.testing.allocator, list, "apps/x")) == null);
+    try std.testing.expect((try devicePath(std.testing.allocator, list, "")) == null);
+}
+
+test "devicePath takes the remainder from the normalized path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const text =
+        \\22 1 8:1 / / rw - ext4 /dev/sda1 rw
+        \\40 22 0:52 /data/ /apps/ rw - nfs4 server:/export rw
+        \\
+    ;
+    const list = try entries(arena.allocator(), text);
+    try expectDevicePath(list, "/apps/../etc", "8:1", "/etc");
+    try expectDevicePath(list, "/etc/../apps/x", "0:52", "/data/x");
+    try expectDevicePath(list, "//apps/./x/", "0:52", "/data/x");
+    try expectDevicePath(list, "/apps/x/..", "0:52", "/data");
+    try expectDevicePath(list, "/../../etc//y", "8:1", "/etc/y");
+    try expectDevicePath(list, "/apps/..", "8:1", "/");
+}
+
+test "devicePath joins a mount at / without adding a slash" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const text =
+        \\22 1 8:1 /data/ / rw - ext4 /dev/sda1 rw
+        \\23 22 0:4 net:[1] /// rw - nsfs nsfs rw
+        \\24 23 8:2 /new/ / rw - ext4 /dev/sdb1 rw
+        \\30 22 0:52 /sub/ /apps/ rw - nfs4 server:/export rw
+        \\
+    ;
+    const list = try entries(arena.allocator(), text);
+    try expectDevicePath(list, "/", "8:2", "/new");
+    try expectDevicePath(list, "/./", "8:2", "/new");
+    try expectDevicePath(list, "///", "8:2", "/new");
+    try expectDevicePath(list, "/x", "8:2", "/new/x");
+    try expectDevicePath(list, "/../../x", "8:2", "/new/x");
+    try expectDevicePath(list, "/apps", "0:52", "/sub");
+    try expectDevicePath(list, "/apps/", "0:52", "/sub");
+    try expectDevicePath(list, "//apps/./y/", "0:52", "/sub/y");
+    const only_root = list[0..1];
+    try expectDevicePath(only_root, "/", "8:1", "/data");
+    try expectDevicePath(only_root, "/\xff", "8:1", "/data/\xff");
+    const ns = [_]Entry{.{ .device = "0:4", .root = "net:[1]", .target = "/", .options = null, .fstype = "nsfs", .source = "nsfs" }};
+    try expectDevicePath(&ns, "/", "0:4", "net:[1]");
+    try expectDevicePath(&ns, "/a", "0:4", "net:[1]/a");
+    try expectDevicePath(&ns, "/./a/..", "0:4", "net:[1]");
+    const deleted = [_]Entry{.{ .device = "0:62", .root = "/gone//deleted", .target = "/", .options = null, .fstype = "tmpfs", .source = "tmpfs" }};
+    try expectDevicePath(&deleted, "/", "0:62", "/gone//deleted");
+    try expectDevicePath(&deleted, "/y", "0:62", "/gone//deleted/y");
+    const ff = [_]Entry{.{ .device = "0:63", .root = "/\xff/", .target = "/", .options = null, .fstype = "tmpfs", .source = "tmpfs" }};
+    try expectDevicePath(&ff, "/", "0:63", "/\xff");
+    try expectDevicePath(&ff, "/\xfe", "0:63", "/\xff/\xfe");
+    try expectDevicePath(&ff, "/../../\xfe", "0:63", "/\xff/\xfe");
+    const slashy = [_]Entry{.{ .device = "9:9", .root = "///", .target = "///", .options = null, .fstype = "tmpfs", .source = "tmpfs" }};
+    try expectDevicePath(&slashy, "/", "9:9", "/");
+    try expectDevicePath(&slashy, "/a", "9:9", "/a");
+}
+
+test "devicePath refuses a path longer than the lookup buffer" {
+    const root = [_]Entry{.{ .device = "8:1", .root = "/", .target = "/", .options = null, .fstype = "ext4", .source = "/dev/sda1" }};
+    var long: [norm_cap + 1]u8 = @splat('a');
+    long[0] = '/';
+    try expectDevicePath(&root, long[0..norm_cap], "8:1", long[0..norm_cap]);
+    try std.testing.expect((try devicePath(std.testing.allocator, &root, &long)) == null);
+    const data = [_]Entry{.{ .device = "8:1", .root = "/data/", .target = "/", .options = null, .fstype = "ext4", .source = "/dev/sda1" }};
+    var slashes: [norm_cap + 8]u8 = @splat('/');
+    try expectDevicePath(&data, &slashes, "8:1", "/data");
+}
+
+fn devicePathTwice(a: Allocator) !void {
+    const list = [_]Entry{.{ .device = "8:1", .root = "/", .target = "/mnt", .options = null, .fstype = "ext4", .source = "/dev/sda1" }};
+    for ([_][]const u8{ "/mnt", "/mnt/x" }) |path| {
+        const got = (try devicePath(a, &list, path)) orelse return error.TestUnexpectedResult;
+        a.free(got.path);
+    }
+}
+
+test "devicePath reports a failed allocation" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, devicePathTwice, .{});
 }

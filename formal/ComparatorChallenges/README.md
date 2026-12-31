@@ -12,10 +12,11 @@
 `formal/ComparatorChallenges/SwapDirectoriesModel.lean` is the vocabulary of `formal/SwapDirectories.lean`.
 `formal/ComparatorChallenges/TreeBufferModel.lean` is the vocabulary of `formal/TreeBuffer.lean`.
 `formal/ComparatorChallenges/FrontDoorModel.lean` is the vocabulary of `formal/FrontDoor.lean`.
+`formal/ComparatorChallenges/MountInfoModel.lean` is the vocabulary of `formal/MountInfo.lean`.
 Each challenge module imports its vocabulary and states its theorems with `sorry`.
 `formal/FuzzInputs.lean` imports `formal/ComparatorChallenges/Model.lean`.
 It is the solution module of `Gzip.lean`, `Paths.lean` and `FuzzStep.lean`.
-`formal/FsyncDir.lean`, `formal/DeferredSeal.lean`, `formal/ModeOrder.lean`, `formal/HeldOpen.lean`, `formal/FuzzSeeds.lean`, `formal/InventoryBuffer.lean`, `formal/RecoverBuffer.lean`, `formal/IntentOpen.lean`, `formal/SwapDirectories.lean`, `formal/TreeBuffer.lean` and `formal/FrontDoor.lean` import their own vocabulary modules.
+`formal/FsyncDir.lean`, `formal/DeferredSeal.lean`, `formal/ModeOrder.lean`, `formal/HeldOpen.lean`, `formal/FuzzSeeds.lean`, `formal/InventoryBuffer.lean`, `formal/RecoverBuffer.lean`, `formal/IntentOpen.lean`, `formal/SwapDirectories.lean`, `formal/TreeBuffer.lean`, `formal/FrontDoor.lean` and `formal/MountInfo.lean` import their own vocabulary modules.
 Each of them is the solution module of the challenge module with the same name.
 [Comparator](https://github.com/leanprover/comparator) checks that both modules state the same theorems and that the solution uses only `propext`, `Quot.sound` and `Classical.choice`.
 
@@ -35,6 +36,7 @@ Each of them is the solution module of the challenge module with the same name.
 | `SwapDirectories.lean` | `id_eql_both_fields`, `id_eql_needs_inode`, `id_eql_needs_device`, `absent_intent_proceeds`, `landed_pair_is_already_landed`, `original_pair_proceeds`, `foreign_pair_is_mismatch`, `aside_is_live_missing`, `swapped_is_staged_missing`, `hold_not_dir_is_none`, `both_dirs_with_hold_is_none`, `landed_retry_sync_is_intervention`, `landed_retry_sync_continues`, `recovery_aside_is_intervention`, `recovery_swapped_is_intervention`, `recovery_original_stays_failed`, `recovery_keeps_intervention`, `fallback_landed_is_intervention`, `fallback_unlanded_is_failed` |
 | `TreeBuffer.lean` | `copied_name_ignores_refill`, `copied_handle_ignores_buffer`, `one_buffer_is_reused`, `fresh_buffer_adds_one`, `map_read_copied`, `copied_walk_survives_refill`, `record_copied_stays`, `record_copied_all`, `copied_walk_keeps_name`, `copied_walk_one_buffer`, `borrowed_walk_loses_name`, `child_buffer_is_second`, `rec_len_is_224`, `dot_records_are_24`, `fit_is_292`, `first_batch_bytes`, `second_batch_bytes`, `record_bytes_are_71728`, `names_need_a_refill`, `raw_names_fit_without_headers` |
 | `FrontDoor.lean` | `only_known_tools_dispatch`, `args_pass_through`, `status_passes_through`, `unlisted_call_refused`, `arguments_refused`, `closed_session_refused`, `listed_call_runs`, `frame_bounded`, `output_bounded`, `time_bounded` |
+| `MountInfo.lean` | `octal_escape_decodes`, `high_byte_survives`, `bad_escape_stays`, `device_kept`, `unseparated_line_skipped`, `deepest_mount_wins`, `later_equal_mount_wins`, `device_path_joins_root`, `device_path_resolves_up`, `uncovered_path_is_none` |
 
 Each `.json` file names the challenge module, the solution module, the theorem names and the permitted axioms.
 

@@ -74,4 +74,5 @@ test {
     _ = @import("fuzz_corpus_test.zig");
     _ = @import("frontdoor_test.zig");
     _ = @import("fuzz_frontdoor_test.zig");
+    _ = @import("fuzz_mountinfo_test.zig");
 }

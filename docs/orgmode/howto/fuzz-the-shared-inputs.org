@@ -9,6 +9,8 @@ The tests feed arbitrary bytes to gzip, to path and descriptor handling, and to 
 The path tests keep unguarded opens inside their scratch tree.
 The tests in =src/fuzz_frontdoor_test.zig= feed the dispatcher and the JSON-RPC handling of the [[file:../reference/stackhands.org][stackhands command]].
 Their seed inputs are strings in that file.
+The tests in =src/fuzz_mountinfo_test.zig= compare the mount table parser and =devicePath= with separate reference functions.
+Their seed inputs are strings in that file.
 
 ** Steps
 

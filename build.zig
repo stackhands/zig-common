@@ -513,6 +513,25 @@ pub fn build(b: *std.Build) void {
     addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor-broken-output.cfg", ".zig-cache/tlc-frontdoor-output", 12, "Invariant OutputCapped is violated");
     addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor-broken-time.cfg", ".zig-cache/tlc-frontdoor-time", 12, "Invariant TimeCapped is violated");
     addSpecTlc(b, formal, tla_jar, "formal/FrontDoor.tla", "formal/FrontDoor-broken-type.cfg", ".zig-cache/tlc-frontdoor-type", 12, "Invariant TypeOK is violated");
+    addLakeLeanFile(b, formal, &lean_pin.step, &lakes, "MountInfo.lean");
+    addLeanFile(b, formal, &lean_pin.step, "broken/OctalEscapeDecodes.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/HighByteSurvives.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/BadEscapeStays.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/DeviceKept.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/UnseparatedLineSkipped.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/DeepestMountWins.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/LaterEqualMountWins.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/DevicePathJoinsRoot.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/DevicePathResolvesUp.lean", true);
+    addLeanFile(b, formal, &lean_pin.step, "broken/UncoveredPathIsNone.lean", true);
+    addSpecTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo.cfg", ".zig-cache/tlc-mountinfo", 0, "Model checking completed. No error has been found.");
+    addSpecTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-device.cfg", ".zig-cache/tlc-mountinfo-device", 12, "Invariant DeviceKept is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-separator.cfg", ".zig-cache/tlc-mountinfo-separator", 12, "Invariant SeparatorNeeded is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-up.cfg", ".zig-cache/tlc-mountinfo-up", 12, "Invariant UpResolved is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-deep.cfg", ".zig-cache/tlc-mountinfo-deep", 12, "Invariant DeepestChosen is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-later.cfg", ".zig-cache/tlc-mountinfo-later", 12, "Invariant LaterChosen is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-root.cfg", ".zig-cache/tlc-mountinfo-root", 12, "Invariant RootJoined is violated");
+    addSpecTlc(b, formal, tla_jar, "formal/MountInfo.tla", "formal/MountInfo-broken-type.cfg", ".zig-cache/tlc-mountinfo-type", 12, "Invariant TypeOK is violated");
 
     const comparator_mode = b.option([]const u8, "comparator-mode", "auto, comparator or fallback") orelse "auto";
     const comparator_mod = b.createModule(.{

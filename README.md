@@ -51,7 +51,7 @@ the entry and its hash.
 | `landlock` | Linux Landlock filesystem sandboxing (ABI v1–v6) with best-effort graceful downgrade on older kernels |
 | `mount` | new Linux mount API helpers (`open_tree`, `mount_setattr`, `move_mount`) for FD-anchored read-only bind protection |
 | `userns` | unprivileged Linux user + mount namespace entry and direct `mount(2)` helpers |
-| `mountinfo` | `/proc/self/mountinfo` parser, octal unescaping, and mount-id / longest-prefix lookup |
+| `mountinfo` | `/proc/self/mountinfo` parser, octal unescaping, mount-id / longest-prefix lookup, and the location of a path on its device |
 | `proc` | run a program by absolute path with an empty signal mask, default handlers and no descriptors above 2, by default in its own session; `pidfd_open(2)` + `poll(2)` waiting (zero busy-wait), `pidfd_send_signal`, `close_range` with `/proc/self/fd` fallback, stdin/stdout/stderr caps, optional deadline and cancel flag; `which` looks a name up in an explicit PATH |
 | `lmod` | direct, shell-free Lmod client (`lmod python <op>` and `--terse avail`) with `fsx.Stat.isReg` binary checks |
 | `logs` | `gzip -9` in place with gzip's header (name, mtime, OS byte), owner, mode and times kept; the temporary archive is closed before it is renamed; rewrite of `.licensed-logs` entries |

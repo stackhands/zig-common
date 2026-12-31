@@ -510,6 +510,7 @@ Error set: [[zig:zig_common.landlock.Error]].
 | Function | Error set |
 |---|---|
 | [[zig:zig_common.mountinfo.unescape]] | =Allocator.Error= |
+| [[zig:zig_common.mountinfo.devicePath]] | =Allocator.Error= |
 | [[zig:zig_common.mountinfo.entries]] | =Allocator.Error= |
 | [[zig:zig_common.mountinfo.findById]] | none |
 | [[zig:zig_common.mountinfo.holdingMount]] | none |

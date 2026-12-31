@@ -1,0 +1,23 @@
+{
+  "challenge_module": "ComparatorChallenges.MountInfo",
+  "solution_module": "MountInfo",
+  "theorem_names": [
+    "MountInfo.octal_escape_decodes",
+    "MountInfo.high_byte_survives",
+    "MountInfo.bad_escape_stays",
+    "MountInfo.device_kept",
+    "MountInfo.unseparated_line_skipped",
+    "MountInfo.deepest_mount_wins",
+    "MountInfo.later_equal_mount_wins",
+    "MountInfo.device_path_joins_root",
+    "MountInfo.device_path_resolves_up",
+    "MountInfo.uncovered_path_is_none"
+  ],
+  "definition_names": [],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ],
+  "enable_nanoda": false
+}

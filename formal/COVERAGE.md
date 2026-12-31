@@ -452,3 +452,45 @@ That run generates 617 states, finds 197 distinct states, and reaches depth 11.
 `formal/FrontDoor-broken-output.cfg` sets `CapOutput` false and violates `OutputCapped`.
 `formal/FrontDoor-broken-time.cfg` sets `CapTime` false and violates `TimeCapped`.
 `formal/FrontDoor-broken-type.cfg` sets `LoseType` true and violates `TypeOK`.
+
+`formal/MountInfo.lean` has ten theorems over Lean 4 definitions written after `unescapeInto`, `entries`, `holdingMount` and `devicePath` in `src/mountinfo.zig`.
+Each theorem checks fixed sample values with `decide`, and the function names in the lines below are those Lean 4 definitions.
+Bytes are numbers, a path is a list of components after its leading slash, and a line of the mount table comes already split into fields.
+The model leaves out relative paths, the 4096-byte limit and roots that are not paths.
+`octal_escape_decodes` states that `unescape` turns the octal escape 040 after the letter `a` into a space, and keeps one extra backslash written before that escape.
+`high_byte_survives` states that `unescape` turns the octal escape 377 followed by the byte 255 into two bytes of value 255.
+`bad_escape_stays` states that `unescape` leaves the escape 400, the escape 080 and the two-digit escape 04 as written.
+`device_kept` states that `entries` gives two sample lines the devices 5 and 6 they were written with, in order.
+`unseparated_line_skipped` states that `entries` skips a sample line marked as lacking the separator and keeps the next line.
+`deepest_mount_wins` states that `holding` picks the deepest of three covering mounts in either table order.
+`later_equal_mount_wins` states that `holding` picks the later of two mounts on the same target in two lookups.
+`device_path_joins_root` states that `devicePath` returns the device and the mount's root followed by the rest of the path, for three sample paths.
+`device_path_resolves_up` states that `devicePath` resolves parent components before it picks the mount and takes the rest, for two sample paths.
+`uncovered_path_is_none` states that `devicePath` returns nothing for a sample path outside every mount and for an empty table.
+`formal/ComparatorChallenges/MountInfoModel.lean` defines the vocabulary of `formal/MountInfo.lean`.
+`formal/ComparatorChallenges/MountInfo.lean` states its ten theorems for Comparator.
+
+`formal/broken/OctalEscapeDecodes.lean` keeps `octal_escape_decodes` with a model that decodes no escape.
+`formal/broken/HighByteSurvives.lean` keeps `high_byte_survives` with a model that replaces an escape that starts with 3 by 63.
+`formal/broken/BadEscapeStays.lean` keeps `bad_escape_stays` with a model that accepts a first digit above 3.
+`formal/broken/DeviceKept.lean` keeps `device_kept` with a model that stores device 0 for every line.
+`formal/broken/UnseparatedLineSkipped.lean` keeps `unseparated_line_skipped` with a model that accepts every line.
+`formal/broken/DeepestMountWins.lean` keeps `deepest_mount_wins` with a model that takes the last covering mount.
+`formal/broken/LaterEqualMountWins.lean` keeps `later_equal_mount_wins` with a model that keeps the earlier of two equal mounts.
+`formal/broken/DevicePathJoinsRoot.lean` keeps `device_path_joins_root` with a model that leaves out the root of the mount.
+`formal/broken/DevicePathResolvesUp.lean` keeps `device_path_resolves_up` with a model that ignores a parent component.
+`formal/broken/UncoveredPathIsNone.lean` keeps `uncovered_path_is_none` with a model that lets every mount cover every path.
+Lean rejects each of those ten files.
+
+`formal/MountInfo.tla` is the Temporal Logic of Actions model of one lookup.
+It parses a table of three lines, normalizes a path of three components, scans the parsed entries and builds the location on the device.
+The expected mount is the deepest covering mount among the lines with the separator, and the last such line on a tie.
+`formal/MountInfo.cfg` satisfies `TypeOK`, `DeviceKept`, `SeparatorNeeded`, `UpResolved`, `DeepestChosen`, `LaterChosen` and `RootJoined`.
+That run generates 46656 states, finds 43200 distinct states, and reaches depth 13.
+`formal/MountInfo-broken-device.cfg` sets `KeepDevice` false and violates `DeviceKept`.
+`formal/MountInfo-broken-separator.cfg` sets `NeedSeparator` false and violates `SeparatorNeeded`.
+`formal/MountInfo-broken-up.cfg` sets `ResolveUp` false and violates `UpResolved`.
+`formal/MountInfo-broken-deep.cfg` sets `PreferDeep` false and violates `DeepestChosen`.
+`formal/MountInfo-broken-later.cfg` sets `PreferLater` false and violates `LaterChosen`.
+`formal/MountInfo-broken-root.cfg` sets `JoinRoot` false and violates `RootJoined`.
+`formal/MountInfo-broken-type.cfg` sets `LoseType` true and violates `TypeOK`.
