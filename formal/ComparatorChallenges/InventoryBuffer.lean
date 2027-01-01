@@ -25,20 +25,35 @@ theorem map_read_copied (buf later : List Nm) (hs : List Handle)
     (hall : ∀ h, h ∈ hs → h.owned = true) :
     List.map (readName later) hs = List.map (readName buf) hs := by
   induction hs with
+  | nil => rfl
+  | cons h hs ih =>
+    have hh : h.owned = true := hall h (by simp)
+    have ht : ∀ x, x ∈ hs → x.owned = true := fun x hx => hall x (by simp [hx])
+    simp [readName, hh, ih ht]
 
 theorem copied_walk_survives_reuse (w : Walk) (batch : List Nm)
     (hall : AllCopied w) (hstay : NamesStay w) :
     NamesStay (listInto true w batch) := by
   unfold NamesStay at *
+  simp only [listInto, ite_true]
+  rw [map_read_copied w.buf batch w.recorded hall]
+  exact hstay
 
 theorem record_copied_stays (w : Walk) (slot : Nat)
     (_hall : AllCopied w) (hstay : NamesStay w) :
     NamesStay (record true w slot) := by
   unfold NamesStay at *
+  simp only [record, List.map_append, List.map_cons, List.map_nil]
+  rw [hstay]
+  rfl
 
 theorem record_copied_all (w : Walk) (slot : Nat) (hall : AllCopied w) :
     AllCopied (record true w slot) := by
   intro h hh
+  simp only [record, List.mem_append, List.mem_singleton] at hh
+  rcases hh with hh | hh
+  · exact hall h hh
+  · rw [hh]; rfl
 
 theorem copied_walk_keeps_name :
     List.map (readName copiedWalk.buf) copiedWalk.recorded = copiedWalk.listed := by
