@@ -539,3 +539,13 @@ That run generates 578 states, finds 478 distinct states, and reaches depth 12.
 `formal/ChallengeDiscovery-broken-checked.cfg` sets `CheckAll` false and violates `CheckedEqualsDisk`.
 `formal/ChallengeDiscovery-broken-build.cfg` sets `BuildFirst` false and violates `BuiltBeforeCheck`.
 `formal/ChallengeDiscovery-broken-type.cfg` sets `LoseType` true and violates `TypeOK`.
+
+The progress check uses the same 64 directories.
+`ChallengeDiscovery-progress.cfg` assumes weak fairness of `Next`.
+A continuously enabled non-stuttering step eventually runs.
+On a valid directory the checker must reach `done` with every challenge built and checked.
+On an invalid directory it must reach `refused`.
+`ChallengeDiscovery-stalled.cfg` checks the same property without fairness.
+The checker can then stay at its first entry forever.
+TLC must report a temporal violation on that control.
+The safety checks retain the original specification.
