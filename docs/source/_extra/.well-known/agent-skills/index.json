@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+  "skills": [
+    {
+      "name": "zig-common",
+      "type": "skill-md",
+      "description": "The shared Zig library under the Zig tools: system calls, checked files, ELF/relocation/swap primitives, and child processes",
+      "url": "https://stackhands.github.io/zig-common/.well-known/agent-skills/zig-common/SKILL.md",
+      "digest": "sha256:1e361263e410eea8112ce3e2ff0051eeba20dbf24ceb46599f0081e460c97885"
+    }
+  ]
+}

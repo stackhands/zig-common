@@ -10,3 +10,5 @@
 - [Reference](https://stackhands.github.io/zig-common/reference/index.html)
 - [Design](https://stackhands.github.io/zig-common/explanation/index.html)
 - [Source](https://github.com/stackhands/zig-common)
+- [Agent Skills Manifest](https://stackhands.github.io/zig-common/.well-known/agent-skills/index.json)
+- [Security Policy](https://stackhands.github.io/zig-common/.well-known/security.txt)
