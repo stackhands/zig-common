@@ -541,8 +541,11 @@ pub fn build(b: *std.Build) void {
     addLeanFile(b, formal, &lean_pin.step, "broken/CheckedEqualsFound.lean", true);
     addLeanFile(b, formal, &lean_pin.step, "broken/BuildBeforeCheck.lean", true);
     addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery.cfg", ".zig-cache/tlc-challengediscovery", 0, "Model checking completed. No error has been found.");
-    addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-progress.cfg", ".zig-cache/tlc-discovery-progress", 0, "Model checking completed. No error has been found.");
-    addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-stalled.cfg", ".zig-cache/tlc-discovery-stalled", 13, "Temporal properties were violated");
+    // Each configuration checks only EventuallyDecided. TLC returns 13
+    // for a liveness violation, independently of its diagnostic wording.
+    addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-progress.cfg", ".zig-cache/tlc-discovery-progress", 0, "");
+    addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-stalled.cfg", ".zig-cache/tlc-discovery-stalled", 13, "");
+    addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-skipped.cfg", ".zig-cache/tlc-discovery-skipped", 13, "");
     addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-broken-found.cfg", ".zig-cache/tlc-challengediscovery-found", 12, "Invariant EveryChallengeFound is violated");
     addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-broken-others.cfg", ".zig-cache/tlc-challengediscovery-others", 12, "Invariant OnlyChallengesFound is violated");
     addSpecTlc(b, formal, tla_jar, "formal/ChallengeDiscovery.tla", "formal/ChallengeDiscovery-broken-empty.cfg", ".zig-cache/tlc-challengediscovery-empty", 12, "Invariant EmptyRefused is violated");

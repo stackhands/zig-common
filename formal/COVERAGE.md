@@ -547,5 +547,8 @@ On a valid directory the checker must reach `done` with every challenge built an
 On an invalid directory it must reach `refused`.
 `ChallengeDiscovery-stalled.cfg` checks the same property without fairness.
 The checker can then stay at its first entry forever.
-TLC must report a temporal violation on that control.
+A second control, `ChallengeDiscovery-skipped.cfg`, keeps fairness and skips the last check.
+The run can then reach `done` with an unchecked challenge.
+Each configuration checks only `EventuallyDecided`.
+TLC must accept the normal run and return its liveness violation status (13) for each control.
 The safety checks retain the original specification.
