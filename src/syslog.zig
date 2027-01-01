@@ -16,8 +16,8 @@ pub const Scheme = enum {
     rfc5424_tcp,
 };
 
-/// IANA documentation Private Enterprise Number (RFC 5398 / RFC 5424 section 6.3.2),
-/// used as the default SD-ID suffix until a site or project PEN is assigned.
+/// RFC 5612 reserves 32473 for examples. Set the site's registered Private
+/// Enterprise Number for production SD-IDs (RFC 5424 section 6.3.2).
 pub const default_pen = "32473";
 
 pub const Target = struct {
