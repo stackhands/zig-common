@@ -7,53 +7,53 @@ import ComparatorChallenges.TreeBufferModel
 
 theorem copied_name_ignores_refill (buf later : Nm) :
     readName later (capture true buf) = buf := by
-  sorry
+  rfl
 
 theorem copied_handle_ignores_buffer (h : Handle) (buf later : Nm) (hown : h.owned = true) :
     readName later h = readName buf h := by
-  sorry
+  simp [readName, hown]
 
 theorem one_buffer_is_reused (w : Walk) (batch : Nm) (h : w.buffers = 1) :
     (listInto true w batch).buffers = 1 := by
-  sorry
+  simp [listInto, h]
 
 theorem fresh_buffer_adds_one (w : Walk) (batch : Nm) :
     (listInto false w batch).buffers = w.buffers + 1 := by
-  sorry
+  simp [listInto]
 
 theorem map_read_copied (buf later : Nm) (hs : List Handle)
     (hall : ∀ h, h ∈ hs → h.owned = true) :
     List.map (readName later) hs = List.map (readName buf) hs := by
-  sorry
+  induction hs with
 
 theorem copied_walk_survives_refill (w : Walk) (batch : Nm)
     (hall : AllCopied w) (hstay : NamesStay w) :
     NamesStay (listInto true w batch) := by
-  sorry
+  unfold NamesStay at *
 
 theorem record_copied_stays (w : Walk) (hstay : NamesStay w) :
     NamesStay (record true w) := by
-  sorry
+  unfold NamesStay at *
 
 theorem record_copied_all (w : Walk) (hall : AllCopied w) :
     AllCopied (record true w) := by
-  sorry
+  intro h hh
 
 theorem copied_walk_keeps_name :
     List.map (readName copiedWalk.buf) copiedWalk.recorded = copiedWalk.listed := by
-  sorry
+  decide
 
 theorem copied_walk_one_buffer :
     copiedWalk.buffers = 1 := by
-  sorry
+  decide
 
 theorem borrowed_walk_loses_name :
     List.map (readName borrowedWalk.buf) borrowedWalk.recorded ≠ borrowedWalk.listed := by
-  sorry
+  decide
 
 theorem child_buffer_is_second :
     (listInto false parentListed .inner).buffers = 2 := by
-  sorry
+  decide
 
 theorem rec_len_is_224 : recLen = 224 := by sorry
 theorem dot_records_are_24 : dotRec = 24 ∧ dotDotRec = 24 := by sorry
