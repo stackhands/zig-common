@@ -10,6 +10,33 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  formal:
+    name: Lean proofs and TLA+ models
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+          use-cache: true
+      - name: Verify Lean and TLC before running the models
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLO --retry 3 https://github.com/leanprover/lean4/releases/download/v4.34.1/lean-4.34.1-linux.tar.zst
+          echo '47bf4bbd78f70c2e9670598ab7124d92b6efb7330ff33e5fbb4030f6fd72e4e4  lean-4.34.1-linux.tar.zst' | sha256sum --check
+          tar --zstd -xf lean-4.34.1-linux.tar.zst
+          echo "$RUNNER_TEMP/lean-4.34.1-linux/bin" >> "$GITHUB_PATH"
+          curl -fsSLO --retry 3 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          echo '660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  tla2tools.jar' | sha256sum --check
+      - name: Check the proofs, models and negative controls
+        run: |
+          grep -Fx 'leanprover/lean4:v4.34.1' formal/lean-toolchain
+          lean --version
+          zig build formal -j2 -Dtla2tools="$RUNNER_TEMP/tla2tools.jar" --summary all
+
   test:
     strategy:
       matrix:
