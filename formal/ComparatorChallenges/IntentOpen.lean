@@ -6,45 +6,45 @@ import ComparatorChallenges.IntentOpenModel
 -/
 
 theorem intent_open_returns (i : Intent) : loadIntent true i ≠ .blocked := by
-  sorry
+  cases i <;> decide
 
 theorem fifo_intent_is_refused : loadIntent true .fifo = .refused := by
-  sorry
+  decide
 
 theorem fifo_intent_stops_swap : swapContinues true .fifo = false := by
-  sorry
+  decide
 
 theorem absent_intent_continues : swapContinues true .absent = true := by
-  sorry
+  decide
 
 theorem regular_intent_is_accepted : loadIntent true .regular = .accepted := by
-  sorry
+  decide
 
 theorem opath_refuses_regular_intent : loadKind .opath .regular = .refused := by
-  sorry
+  decide
 
 theorem opath_refuses_fifo_intent : loadKind .opath .fifo = .refused := by
-  sorry
+  decide
 
 theorem symlink_intent_is_refused : loadIntent true .symlink = .refused := by
-  sorry
+  decide
 
 theorem path_then_read_agrees (i : Intent) (readable : Bool) :
     loadProbe .pathThenRead i readable = loadProbe .nonblock i readable := by
-  sorry
+  cases i <;> cases readable <;> decide
 
 theorem path_only_refuses_readable_regular :
     loadProbe .pathOnly .regular true = .refused := by
-  sorry
+  decide
 
 theorem blocking_readable_intent_waits :
     loadProbe .blocking .fifo true = .blocked := by
-  sorry
+  decide
 
 theorem stat_does_not_wait :
     waitsOnReadableFifo .stat = false := by
-  sorry
+  decide
 
 theorem exclusive_create_does_not_wait :
     waitsOnReadableFifo .createExcl = false := by
-  sorry
+  decide

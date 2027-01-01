@@ -6,7 +6,7 @@ import ComparatorChallenges.DeferredSealModel
 -/
 
 theorem sealed_once (order : Order) : (deferred true order).chmods = 4 := by
-  sorry
+  cases order <;> decide
 
 theorem no_early_flush (order : Order) : (deferred true order).flushes = 0 := by
-  sorry
+  cases order <;> decide

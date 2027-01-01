@@ -8,33 +8,33 @@ import ComparatorChallenges.FrontDoorModel
 namespace FrontDoor
 
 theorem only_known_tools_dispatch : onlyKnownDispatch = true := by
-  sorry
+  decide
 
 theorem args_pass_through : argsPassThrough = true := by
-  sorry
+  decide
 
 theorem status_passes_through : statusPassThrough = true := by
-  sorry
+  decide
 
 theorem unlisted_call_refused : unlistedRefused = true := by
-  sorry
+  decide
 
 theorem arguments_refused : argumentsRefused = true := by
-  sorry
+  decide
 
 theorem closed_session_refused : closedRefused = true := by
-  sorry
+  decide
 
 theorem listed_call_runs : listedRuns = true := by
-  sorry
+  decide
 
 theorem frame_bounded : frameBounded = true := by
-  sorry
+  decide
 
 theorem output_bounded : outputBounded = true := by
-  sorry
+  decide
 
 theorem time_bounded : timeBounded = true := by
-  sorry
+  decide
 
 end FrontDoor

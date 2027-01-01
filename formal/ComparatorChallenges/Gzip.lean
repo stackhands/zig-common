@@ -8,9 +8,9 @@ import ComparatorChallenges.Model
 namespace FuzzInputs
 
 theorem gzip_round_trip (p : Payload) : gunzip (gzip p) = some p := by
-  sorry
+  cases p <;> decide
 
 theorem damaged_gzip_refused (p : Payload) : gunzip ⟨p, false⟩ = none := by
-  sorry
+  cases p <;> decide
 
 end FuzzInputs

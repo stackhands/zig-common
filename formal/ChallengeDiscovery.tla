@@ -83,6 +83,14 @@ Next == Scan \/ Validate \/ Skip \/ Build \/ Check \/ Finish \/ Stop
 
 Spec == Init /\ [][Next]_vars
 
+\* A scan makes progress whenever the checker can take a non-stuttering step.
+\* The independent safety configurations still allow an arbitrary pause.
+FairScan == Spec /\ WF_vars(Next)
+
+EventuallyDecided ==
+    <> (IF Valid THEN phase = "done" /\ checked = OnDisk /\ built = OnDisk
+        ELSE phase = "refused")
+
 TypeOK ==
     /\ phase \in {"scan", "build", "check", "done", "refused"}
     /\ kinds \in [Ids -> Kinds]

@@ -6,10 +6,10 @@ import ComparatorChallenges.FsyncDirModel
 -/
 
 theorem open_returns (n : Node) : fsyncDir true true true n ≠ .blocked := by
-  sorry
+  cases n <;> decide
 
 theorem fifo_is_refused : fsyncDir true true true .fifo = .notDir := by
-  sorry
+  decide
 
 theorem directory_is_synced : fsyncDir true true true .directory = .synced := by
-  sorry
+  decide
